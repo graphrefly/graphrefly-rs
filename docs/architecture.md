@@ -63,6 +63,12 @@ and review reports are no longer kept in the active docs tree. Use git history
 for archaeology; current guidance lives in this file, [`development.md`](development.md),
 [`docs.jsonl`](docs.jsonl), rustdoc, and the language-neutral authority repo.
 
+The kernel's performance structure (the node arena, generation keys, the hand-rolled
+refcount, pins and borrowed views) is kept at the annotated tag
+`archive/kernel-performance-2026-11`, made before the kernel is re-ported from the root
+reference kernel. `git show archive/kernel-performance-2026-11` lists each technique with
+its lines, why it was added and what was measured; read it before optimizing the kernel again.
+
 ## Package capability catalog
 
 The following package descriptions moved from README under B142. For delivery
