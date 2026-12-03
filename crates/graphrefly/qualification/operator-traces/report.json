@@ -1,9 +1,8 @@
 {
   "by_kind": {
-    "fail: behavior": 4,
     "fail: refused": 5,
     "not run: the package's language cannot carry a value of the trace": 2,
-    "pass": 697
+    "pass": 701
   },
   "command": "GRAPHREFLY_RS_TRACE_REPORT=write cargo test -p graphrefly-rs --test operator_traces",
   "format": "graphrefly-rs/operator-trace-report@1",
@@ -726,10 +725,7 @@
       "trace": "OT-179"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",0]]] got k<-a: [[[\"PENDING\"],[\"ERROR\",\"0\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-180"
     },
     {
@@ -769,10 +765,7 @@
       "trace": "OT-189"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",0]]] got k<-a: [[[\"PENDING\"],[\"ERROR\",\"0\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-190"
     },
     {
@@ -832,10 +825,7 @@
       "trace": "OT-204"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",0]]] got k<-a: [[[\"PENDING\"],[\"ERROR\",\"0\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-205"
     },
     {
@@ -2587,10 +2577,7 @@
       "trace": "OT-642"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"r1\"]]]; l<-log: [[[\"PENDING\"],[\"DATA\",0]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"r1\"]]]; l<-log: [[[\"PENDING\"],[\"DATA\",\"0\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-643"
     },
     {
@@ -2918,11 +2905,11 @@
     "repeat",
     "latestAsync"
   ],
-  "source_revision": "59c954236b4dbf73282b372d5f122ccb315d1a9f",
+  "source_revision": "a604a49b365ed58aa642c48df4e857c5d7277196",
   "totals": {
-    "fail": 9,
+    "fail": 5,
     "not_run": 2,
-    "pass": 697,
+    "pass": 701,
     "traces": 708
   }
 }
