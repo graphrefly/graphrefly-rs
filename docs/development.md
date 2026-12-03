@@ -199,6 +199,20 @@ GRAPHREFLY_SPEC_ROOT=../graphrefly/spec cargo run -p graphrefly-rs --example d79
 ```
 
 It compares the actual trace against the root `d797-rereview.v1.json` fixture.
+
+The root's canonical operator traces (`operators/traces.jsonl`) run on this package
+in `crates/graphrefly/tests/operator_traces.rs`, a runner written from the root
+`operators/README.md` alone. It reads the traces from the sibling root checkout at
+the commit pinned in that file (set `GRAPHREFLY_ROOT` for another checkout) and fails
+without it. Its results are kept in
+`crates/graphrefly/qualification/operator-traces/report.json`, which names the root
+commit and this package's revision; `cargo test` compares a run with it, and
+
+```sh
+GRAPHREFLY_RS_TRACE_REPORT=write cargo test -p graphrefly-rs --test operator_traces
+```
+
+writes it again.
 CI pins the authority checkout in `.github/workflows/ci.yml`
 and runs both the behavior probe and its `--reasons` mode. A missing fixture is a
 hard error. This shared probe does not replace D687 qualification.
