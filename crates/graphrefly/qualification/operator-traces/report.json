@@ -1,7 +1,6 @@
 {
   "by_kind": {
-    "fail: refused": 5,
-    "not run: the package's language cannot carry a value of the trace": 2,
+    "not run: the package's language cannot carry a value of the trace": 7,
     "pass": 701
   },
   "command": "GRAPHREFLY_RS_TRACE_REPORT=write cargo test -p graphrefly-rs --test operator_traces",
@@ -2825,38 +2824,33 @@
       "trace": "OT-704"
     },
     {
-      "category": "refused",
       "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-705"
     },
     {
-      "category": "refused",
       "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-706"
     },
     {
-      "category": "refused",
       "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-707"
     },
     {
-      "category": "refused",
       "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-708"
     },
     {
-      "category": "refused",
       "detail": "a Rust handler returns a Node; it cannot return what returnsOn gives",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-709"
     }
   ],
@@ -2905,10 +2899,10 @@
     "repeat",
     "latestAsync"
   ],
-  "source_revision": "a604a49b365ed58aa642c48df4e857c5d7277196",
+  "source_revision": "d310216e1b970683e0090b8a6ad0328a0fdefe7e",
   "totals": {
-    "fail": 5,
-    "not_run": 2,
+    "fail": 0,
+    "not_run": 7,
     "pass": 701,
     "traces": 708
   }
