@@ -756,8 +756,11 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
             if f_name("handler").as_deref() != Some("follow") {
                 return Err(refuse(format!("no handler {:?}", f_name("handler"))));
             }
+            // graphrefly-rs:D21: a Rust handler returns a Node, so a trace giving it a
+            // result that is no node is not run for the README's reason.
             if args.contains_key("returnsOn") {
-                return Err(refuse(
+                return Err(Outcome::NotRun(
+                    CANNOT_CARRY,
                     "a Rust handler returns a Node; it cannot return what returnsOn gives"
                         .to_owned(),
                 ));
@@ -796,8 +799,11 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                 Some("follow") => {}
                 other => return Err(refuse(format!("no project {other:?}"))),
             }
+            // graphrefly-rs:D21: a Rust project returns a Node, so a trace giving it a
+            // result that is no node is not run for the README's reason.
             if args.contains_key("returnsOn") {
-                return Err(refuse(
+                return Err(Outcome::NotRun(
+                    CANNOT_CARRY,
                     "a Rust project returns a Node; it cannot return what returnsOn gives"
                         .to_owned(),
                 ));
