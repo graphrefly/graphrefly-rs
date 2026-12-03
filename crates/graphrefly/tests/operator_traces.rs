@@ -49,7 +49,7 @@ use graphrefly::{
 use serde_json::{json, Value};
 
 /// The root commit whose traces this report reads (graphrefly-rs:D13).
-const ROOT_PIN: &str = "6548b0766dd529a097494cbdbacdebd37a620a2f";
+const ROOT_PIN: &str = "8bde25060511316a05ac0d6475a32b1773f1867d";
 const REPORT_PATH: &str = "qualification/operator-traces/report.json";
 const REPORT_FORMAT: &str = "graphrefly-rs/operator-trace-report@1";
 
