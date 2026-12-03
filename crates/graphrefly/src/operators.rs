@@ -451,6 +451,14 @@ pub(crate) fn init_node_with<T: 'static>(
 ///
 /// Contract: O-map@1. `f` returns its value; it has no way to return none
 /// (graphrefly-rs:D19 (6)).
+///
+/// A result that is no value, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D19 (6), D21): the callback's type returns a value.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::map;
+/// let _ = map(|v: &i32| if *v == 2 {} else { *v * 2 });
+/// ```
 pub fn map<S: 'static, T: 'static>(f: impl Fn(&S) -> T + 'static) -> Operator<T> {
     Operator::fixed("map", 1, NodeOpts::default(), move |ctx| {
         for wave in ctx.dep(0).waves::<S>() {
@@ -509,6 +517,14 @@ pub fn tap<S: Clone + 'static>(f: impl Fn(&S) + 'static) -> Operator<S> {
 ///
 /// Contract: O-scan@1. The accumulator is private state; restored, it is read back
 /// from its JSON.
+///
+/// A result that is no value, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D19 (6), D21): the callback's type returns a value.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::scan;
+/// let _ = scan(|acc: i32, v: &i32| if *v == 2 {} else { acc + *v }, 0);
+/// ```
 pub fn scan<S: 'static, T: Clone + 'static>(
     reducer: impl Fn(T, &S) -> T + 'static,
     seed: T,

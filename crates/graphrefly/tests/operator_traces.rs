@@ -54,7 +54,7 @@ use graphrefly::{
 use serde_json::{json, Value};
 
 /// The root commit whose traces this report reads (graphrefly-rs:D13).
-const ROOT_PIN: &str = "8bde25060511316a05ac0d6475a32b1773f1867d";
+const ROOT_PIN: &str = "7257785321179518e60e069bd6ca3fa887a7218f";
 const REPORT_PATH: &str = "qualification/operator-traces/report.json";
 const REPORT_FORMAT: &str = "graphrefly-rs/operator-trace-report@1";
 
@@ -577,13 +577,15 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
             call.returns.as_ref().expect("returns")
         )));
     }
-    // graphrefly-rs:D19 (6): a typed callback returns its value, so a trace that gives
-    // one nothing to return is not run for the README's reason.
+    // graphrefly-rs:D19 (6), D21: the trace gives the callback a result that is no
+    // value, which O-common calls an error, and a typed Rust callback cannot be
+    // written to return one: not run for the README's second reason.
     if call.nothing_on.is_some() && node.op != "derived" {
         return Err(Outcome::NotRun(
             CANNOT_CARRY,
             format!(
-                "{}'s Rust function returns a value; it cannot return no value",
+                "the trace has {}'s callback return no value, a result O-common calls an \
+                 error; a Rust callback's type returns a value, so no such callback can be written",
                 node.op
             ),
         ));
@@ -756,12 +758,15 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
             if f_name("handler").as_deref() != Some("follow") {
                 return Err(refuse(format!("no handler {:?}", f_name("handler"))));
             }
-            // graphrefly-rs:D21: a Rust handler returns a Node, so a trace giving it a
-            // result that is no node is not run for the README's reason.
+            // graphrefly-rs:D21: the trace gives the handler a result that is no node,
+            // which O-common calls an error, and a Rust handler cannot be written to
+            // return one: not run for the README's second reason.
             if args.contains_key("returnsOn") {
                 return Err(Outcome::NotRun(
                     CANNOT_CARRY,
-                    "a Rust handler returns a Node; it cannot return what returnsOn gives"
+                    "the trace has the handler return what returnsOn gives, no node, a result \
+                     O-common calls an error; a Rust handler's type returns a Node, so no such \
+                     handler can be written"
                         .to_owned(),
                 ));
             }
@@ -799,12 +804,15 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                 Some("follow") => {}
                 other => return Err(refuse(format!("no project {other:?}"))),
             }
-            // graphrefly-rs:D21: a Rust project returns a Node, so a trace giving it a
-            // result that is no node is not run for the README's reason.
+            // graphrefly-rs:D21: the trace gives the project a result that is no node,
+            // which O-common calls an error, and a Rust project cannot be written to
+            // return one: not run for the README's second reason.
             if args.contains_key("returnsOn") {
                 return Err(Outcome::NotRun(
                     CANNOT_CARRY,
-                    "a Rust project returns a Node; it cannot return what returnsOn gives"
+                    "the trace has the project return what returnsOn gives, no node, a result \
+                     O-common calls an error; a Rust project's type returns a Node, so no such \
+                     project can be written"
                         .to_owned(),
                 ));
             }

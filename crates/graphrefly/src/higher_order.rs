@@ -138,6 +138,17 @@ pub struct MergeMapOptions {
 /// ends it with ERROR. Only the last outer value of a wave is projected, and what the
 /// superseded inner delivers in the switching wave is not sent; an outer INVALIDATE
 /// releases the selected inner.
+///
+/// A result that is no node, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D21): the project's type returns a Node.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::higher_order::switch_map;
+/// use graphrefly::Node;
+/// let g = graphrefly::graph();
+/// let inner: Node<i32> = g.state(1i32).node().clone();
+/// let _ = switch_map(move |v: &i32| if *v == 0 {} else { inner.clone() });
+/// ```
 #[must_use]
 pub fn switch_map<TIn: 'static, TOut: 'static>(
     project: impl Fn(&TIn) -> Node<TOut> + 'static,
@@ -150,6 +161,17 @@ pub fn switch_map<TIn: 'static, TOut: 'static>(
 /// that projects to an inner it already holds adds none. After the outer's COMPLETE it
 /// ends when the accepted work is done. An inner's ERROR, the outer's ERROR or a panic
 /// of `project` ends it with ERROR. [`merge_map_with_options`] gives a capacity.
+///
+/// A result that is no node, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D21): the project's type returns a Node.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::higher_order::merge_map;
+/// use graphrefly::Node;
+/// let g = graphrefly::graph();
+/// let inner: Node<i32> = g.state(1i32).node().clone();
+/// let _ = merge_map(move |v: &i32| if *v == 0 {} else { inner.clone() });
+/// ```
 #[must_use]
 pub fn merge_map<TIn: 'static, TOut: 'static>(
     project: impl Fn(&TIn) -> Node<TOut> + 'static,
@@ -181,6 +203,17 @@ pub fn merge_map_with_options<TIn: 'static, TOut: 'static>(
 /// until the held inner ends. After the outer's COMPLETE it ends when the accepted work
 /// is done. An inner's ERROR, the outer's ERROR or a panic of `project` ends it with
 /// ERROR.
+///
+/// A result that is no node, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D21): the project's type returns a Node.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::higher_order::concat_map;
+/// use graphrefly::Node;
+/// let g = graphrefly::graph();
+/// let inner: Node<i32> = g.state(1i32).node().clone();
+/// let _ = concat_map(move |v: &i32| if *v == 0 {} else { inner.clone() });
+/// ```
 #[must_use]
 pub fn concat_map<TIn: 'static, TOut: 'static>(
     project: impl Fn(&TIn) -> Node<TOut> + 'static,
@@ -192,6 +225,17 @@ pub fn concat_map<TIn: 'static, TOut: 'static>(
 /// inner, and ignores outer values that arrive while one is held. After the outer's
 /// COMPLETE it ends when the held inner ends, or at once when none is held. An inner's
 /// ERROR, the outer's ERROR or a panic of `project` ends it with ERROR.
+///
+/// A result that is no node, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D21): the project's type returns a Node.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::higher_order::exhaust_map;
+/// use graphrefly::Node;
+/// let g = graphrefly::graph();
+/// let inner: Node<i32> = g.state(1i32).node().clone();
+/// let _ = exhaust_map(move |v: &i32| if *v == 0 {} else { inner.clone() });
+/// ```
 #[must_use]
 pub fn exhaust_map<TIn: 'static, TOut: 'static>(
     project: impl Fn(&TIn) -> Node<TOut> + 'static,

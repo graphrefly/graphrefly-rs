@@ -104,6 +104,16 @@ fn switched(ctx: &Ctx) -> bool {
 ///
 /// The node panics when its run asks to follow a node of another graph, the node
 /// itself or a node that depends on it; the panic is the node's ERROR (R-failure).
+///
+/// A result that is no node, which O-common calls an error, cannot be written
+/// (graphrefly-rs:D21): the handler's type returns a Node.
+///
+/// ```compile_fail,E0308
+/// use graphrefly::{catch_error, ErrorPayload, Node};
+/// let g = graphrefly::graph();
+/// let inner: Node<i32> = g.state(1i32).node().clone();
+/// let _ = catch_error(move |e: &ErrorPayload| if e.as_str() == Some("x") {} else { inner.clone() });
+/// ```
 pub fn catch_error<T: 'static>(
     handler: impl Fn(&ErrorPayload) -> Node<T> + 'static,
 ) -> Operator<T> {

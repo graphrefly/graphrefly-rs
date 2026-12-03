@@ -624,7 +624,7 @@ fn an_error_payload_crosses_as_bytes_and_any_other_is_a_throw_of_the_outbound_no
     assert!(text.contains("not bytes"), "{text}");
 }
 
-/// R-bridge@2 and the root's C-1b addition: a bytes ERROR ends only its edge and the
+/// R-bridge@2 and C-1b (graphrefly 1d8e7aa): a bytes ERROR ends only its edge and the
 /// group goes on; a payload that is not bytes, a throw's own included, is a throw of
 /// the outbound node, and after it no edge crosses.
 #[test]
