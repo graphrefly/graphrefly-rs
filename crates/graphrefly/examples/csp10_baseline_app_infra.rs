@@ -19,9 +19,10 @@ use graphrefly::process::work_queue::{
     process_work_queue_recipe, ProcessQueuedEffectPayload, ProcessWorkQueueRecipeOptions,
 };
 use graphrefly::{
-    cqrs_command_handler, cqrs_with_options, graph, message_bus, scheduled_readiness_projector,
-    work_queue, work_queue_readiness_handoff_projector, work_queue_scheduled_readiness_projector,
-    CqrsCommand, CqrsEventDraft, CqrsOptions, Message, MessageBusOptions, ScheduledReadinessClock,
+    cqrs_command_handler, cqrs_with_options, graph_opts, message_bus,
+    scheduled_readiness_projector, work_queue, work_queue_readiness_handoff_projector,
+    work_queue_scheduled_readiness_projector, CqrsCommand, CqrsEventDraft, CqrsOptions,
+    EnvironmentDrivers, GraphOptions, Message, MessageBusOptions, ScheduledReadinessClock,
     ScheduledReadinessOptions, WorkQueueClaimOptions, WorkQueueOptions,
     WorkQueueReadinessHandoffOptions, WorkQueueRecord, WorkQueueScheduledReadinessOptions,
     WorkQueueSubmitOptions,
@@ -63,8 +64,15 @@ fn collect_data<T: Clone + 'static>(node: &graphrefly::Node<T>) -> Collected<T> 
 }
 
 fn main() {
-    let graph = graph();
+    // The graph clock times the bus, queue and CQRS facts (graphrefly-rs:D19 (8)).
     let now = Rc::new(Cell::new(0_u64));
+    let graph = graph_opts(GraphOptions {
+        environment: EnvironmentDrivers::new().with_clock({
+            let now = now.clone();
+            move || now.get()
+        }),
+        ..GraphOptions::default()
+    });
 
     let cqrs = cqrs_with_options::<String, String>(
         &graph,
@@ -79,19 +87,11 @@ fn main() {
     );
     let bus = message_bus(
         &graph,
-        MessageBusOptions::named("example/bus")
-            .with_topics(["cqrs-work"])
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            }),
+        MessageBusOptions::named("example/bus").with_topics(["cqrs-work"]),
     );
     let queue = work_queue(
         &graph,
-        WorkQueueOptions::new("cqrs-q", bus, "cqrs-work", "cqrs-admit").with_now({
-            let now = now.clone();
-            move || now.get()
-        }),
+        WorkQueueOptions::new("cqrs-q", bus, "cqrs-work", "cqrs-admit"),
     );
     let cqrs_queue = cqrs_work_queue_recipe(
         &graph,

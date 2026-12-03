@@ -2,8 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use graphrefly::{
-    graph, message_bus, work_queue, BackoffPolicy, DataIssue, Message, MessageBusOptions,
-    RetryPolicy, WorkQueue, WorkQueueAvailableParams, WorkQueueClaimOptions, WorkQueueDerivedState,
+    message_bus, work_queue, BackoffPolicy, DataIssue, Message, MessageBusOptions, RetryPolicy,
+    WorkQueue, WorkQueueAvailableParams, WorkQueueClaimOptions, WorkQueueDerivedState,
     WorkQueueOptions, WorkQueueRecord, WorkQueueSubmit, WorkQueueSubmitOptions,
 };
 
@@ -12,27 +12,27 @@ struct Payload {
     id: &'static str,
 }
 
-fn test_bus(
-    g: &graphrefly::Graph,
-    now: Rc<Cell<u64>>,
-) -> graphrefly::MessageBus<WorkQueueSubmit<Payload>> {
+/// A graph whose clock reads `now` (graphrefly-rs:D19 (8)).
+fn graph_at(now: &Rc<Cell<u64>>) -> graphrefly::Graph {
+    let now = now.clone();
+    graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(move || now.get()),
+        ..graphrefly::GraphOptions::default()
+    })
+}
+
+fn test_bus(g: &graphrefly::Graph) -> graphrefly::MessageBus<WorkQueueSubmit<Payload>> {
     message_bus::<WorkQueueSubmit<Payload>>(
         g,
-        MessageBusOptions::named("bus")
-            .with_topics(["work"])
-            .with_now(move || now.get()),
+        MessageBusOptions::named("bus").with_topics(["work"]),
     )
 }
 
 fn test_queue(
     g: &graphrefly::Graph,
     bus: graphrefly::MessageBus<WorkQueueSubmit<Payload>>,
-    now: Rc<Cell<u64>>,
 ) -> WorkQueue<Payload> {
-    work_queue(
-        g,
-        WorkQueueOptions::new("q", bus, "work", "q-admit").with_now(move || now.get()),
-    )
+    work_queue(g, WorkQueueOptions::new("q", bus, "work", "q-admit"))
 }
 
 fn collect_data<T: Clone + 'static>(node: &graphrefly::Node<T>) -> Rc<RefCell<Vec<T>>> {
@@ -73,10 +73,10 @@ fn default_lease_id(work_id: &str, lease_seq: u64) -> String {
 
 #[test]
 fn admits_submitted_work_through_message_bus_and_acks_after_record() {
-    let g = graph();
     let now = Rc::new(Cell::new(100));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus.clone(), now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus.clone());
     let records = collect_data(&queue.records);
     let cursor = collect_data(
         &bus.subscription(graphrefly::MessageBusSubscriptionOptions::new(
@@ -120,9 +120,9 @@ fn admits_submitted_work_through_message_bus_and_acks_after_record() {
 
 #[test]
 fn admits_retained_backlog_through_subscription_available() {
-    let g = graph();
     let now = Rc::new(Cell::new(101));
-    let bus = test_bus(&g, now.clone());
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
     bus.publish(
         "work",
         WorkQueueSubmit::new(Payload { id: "before" }),
@@ -130,7 +130,7 @@ fn admits_retained_backlog_through_subscription_available() {
         Some("pre".to_owned()),
         None,
     );
-    let queue = test_queue(&g, bus.clone(), now);
+    let queue = test_queue(&g, bus.clone());
     let records = collect_data(&queue.records);
     let cursor = collect_data(
         &bus.subscription(graphrefly::MessageBusSubscriptionOptions::new(
@@ -152,10 +152,10 @@ fn admits_retained_backlog_through_subscription_available() {
 
 #[test]
 fn claim_race_emits_issue_and_lease_lifecycle_records() {
-    let g = graph();
     let now = Rc::new(Cell::new(10));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus, now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus);
     let records = collect_data(&queue.records);
     let issues = collect_data::<DataIssue>(&queue.issues);
 
@@ -211,16 +211,12 @@ fn claim_race_emits_issue_and_lease_lifecycle_records() {
 
 #[test]
 fn explicit_expiry_retry_and_dead_letter_are_recorded() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let bus = test_bus(&g, now.clone());
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
     let queue = work_queue(
         &g,
         WorkQueueOptions::new("q", bus, "work", "q-admit")
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            })
             .with_lease_duration_ms(5)
             .with_retry(RetryPolicy::new(2, BackoffPolicy::Constant { delay_ms: 5 })),
     );
@@ -253,10 +249,10 @@ fn explicit_expiry_retry_and_dead_letter_are_recorded() {
 
 #[test]
 fn read_projections_are_pull_only_and_do_not_mutate_lifecycle() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus, now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus);
     queue.submit(
         Payload { id: "later" },
         WorkQueueSubmitOptions {
@@ -304,10 +300,10 @@ fn read_projections_are_pull_only_and_do_not_mutate_lifecycle() {
 
 #[test]
 fn claim_defaults_to_fifo_admission_order_not_work_id_order() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus, now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus);
     let records = collect_data(&queue.records);
 
     queue.submit(
@@ -339,10 +335,10 @@ fn claim_defaults_to_fifo_admission_order_not_work_id_order() {
 
 #[test]
 fn available_pagination_uses_the_same_admission_order_cursor_as_pages() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus, now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus);
     queue.submit(
         Payload { id: "first" },
         WorkQueueSubmitOptions {
@@ -381,10 +377,10 @@ fn available_pagination_uses_the_same_admission_order_cursor_as_pages() {
 
 #[test]
 fn leased_work_cannot_be_scheduled_and_clock_overflow_is_visible_issue() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus, now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus);
     let issues = collect_data::<DataIssue>(&queue.issues);
 
     queue.submit(Payload { id: "a" }, WorkQueueSubmitOptions::default());
@@ -416,10 +412,10 @@ fn leased_work_cannot_be_scheduled_and_clock_overflow_is_visible_issue() {
 
 #[test]
 fn duplicate_and_wrong_queue_commands_emit_issues_without_records() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let bus = test_bus(&g, now.clone());
-    let queue = test_queue(&g, bus, now);
+    let g = graph_at(&now);
+    let bus = test_bus(&g);
+    let queue = test_queue(&g, bus);
     let issues = collect_data::<DataIssue>(&queue.issues);
     let records = collect_data(&queue.records);
 

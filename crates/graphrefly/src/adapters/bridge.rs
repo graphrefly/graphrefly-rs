@@ -314,12 +314,14 @@ pub struct WireBridgeStatus {
     pub last_delay_ms: Option<u64>,
 }
 
+/// Options of the wire bridge. Envelope and retry timestamps come from the graph
+/// clock ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)),
+/// not from an option (graphrefly-rs:D19 (8)).
 #[derive(Clone)]
 pub struct WireBridgeOptions {
     pub name: Option<String>,
     pub session_id: String,
     pub retry: RetryPolicy,
-    pub now_ms: Option<Rc<dyn Fn() -> u64>>,
 }
 
 impl WireBridgeOptions {
@@ -328,7 +330,6 @@ impl WireBridgeOptions {
             name: None,
             session_id: session_id.into(),
             retry: RetryPolicy::default(),
-            now_ms: None,
         }
     }
 
@@ -2151,10 +2152,8 @@ where
 {
     let session_id = opts.session_id.clone();
     let policy = opts.retry.clone();
-    let now = opts
-        .now_ms
-        .clone()
-        .unwrap_or_else(|| Rc::new(|| 0_u64) as Rc<dyn Fn() -> u64>);
+    // Envelope and retry timestamps come from the graph clock (graphrefly-rs:D19 (8)).
+    let now = graph.domain().environment().clock();
     let event_opts = GraphNodeOpts {
         name: Some(format!("{name}/events")),
         node: NodeOpts {
@@ -3332,6 +3331,14 @@ mod tests {
     use super::*;
     use crate::graph::graph;
 
+    /// A graph whose clock reads `now_ms` (graphrefly-rs:D19 (8)).
+    fn graph_at(now_ms: u64) -> Graph {
+        crate::graph::graph_opts(crate::graph::GraphOptions {
+            environment: crate::environment::EnvironmentDrivers::new().with_clock(move || now_ms),
+            ..crate::graph::GraphOptions::default()
+        })
+    }
+
     fn envelope<T>(
         session_id: &str,
         envelope_type: WireBridgeEnvelopeType,
@@ -3449,13 +3456,12 @@ mod tests {
 
     #[test]
     fn wire_bridge_commands_emit_ordered_outbound_facts_and_describe_topology() {
-        let g = graph();
+        let g = graph_at(42);
         let bridge = wire_bridge::<String, String>(
             &g,
             WireBridgeOptions {
                 name: Some("bridge".to_owned()),
                 session_id: "session-a".to_owned(),
-                now_ms: Some(Rc::new(|| 42)),
                 ..WireBridgeOptions::new("session-a")
             },
         );
@@ -3831,7 +3837,7 @@ mod tests {
 
     #[test]
     fn explicit_ack_timeout_command_retries_and_exhausts_without_hidden_driver() {
-        let g = graph();
+        let g = graph_at(1000);
         let bridge = wire_bridge::<String, String>(
             &g,
             WireBridgeOptions {
@@ -3841,7 +3847,6 @@ mod tests {
                     2,
                     crate::resilience::BackoffPolicy::Constant { delay_ms: 10 },
                 ),
-                now_ms: Some(Rc::new(|| 1000)),
             },
         );
         let _outbound = bridge.outbound.subscribe(|_| {});

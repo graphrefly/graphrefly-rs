@@ -294,7 +294,6 @@ pub struct Core {
 /// A change a ctx.rewire asks for, applied to the list current when it runs.
 pub(crate) enum LifetimeRewire {
     Set(Vec<Core>),
-    Add(Core),
     Remove(Core),
 }
 
@@ -512,17 +511,6 @@ impl Core {
                 self.check_new_deps("rewire", &deps);
                 let deps: Vec<usize> = deps.iter().map(|d| d.idx).collect();
                 (Some(deps.clone()), Box::new(move |_| deps))
-            }
-            LifetimeRewire::Add(dep) => {
-                self.check_new_deps("rewire", std::slice::from_ref(&dep));
-                (
-                    None,
-                    Box::new(move |cur| {
-                        let mut v = cur.to_vec();
-                        v.push(dep.idx);
-                        v
-                    }),
-                )
             }
             LifetimeRewire::Remove(dep) => (
                 None,

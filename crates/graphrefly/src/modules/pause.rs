@@ -37,7 +37,7 @@ pub const PAUSABLE_REF: &str = "pause.pausable";
 /// The arrays a pausable holds: its private state.
 struct Held(Vec<Vec<AnyValue>>);
 
-fn register_encoders() {
+pub(crate) fn register_encoders() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         register_checkpoint_json_encoder::<Held>(|held, path| arrays_json(&held.0, path));
@@ -71,7 +71,7 @@ fn errored(dep: &DepView<'_>) -> bool {
 }
 
 /// The pausable's function (R-pause@2; the reference's `pausableFn`).
-fn pausable_fn(ctx: &Ctx) {
+pub(crate) fn pausable_fn(ctx: &Ctx) {
     let input = ctx.dep(0);
     let control = ctx.dep(1);
     let mut held = held_of(ctx);
@@ -121,7 +121,7 @@ fn pausable_fn(ctx: &Ctx) {
 /// The pausable's policies (R-pause@2): manual COMPLETE and ERROR, so the input's
 /// terminal passes with the array it came in and the lock state's COMPLETE ends
 /// nothing; manual INVALIDATE, so the input's INVALIDATE is the function's input.
-fn pausable_node_opts() -> NodeOpts {
+pub(crate) fn pausable_node_opts() -> NodeOpts {
     NodeOpts {
         complete: Policy::Manual,
         error: Policy::Manual,

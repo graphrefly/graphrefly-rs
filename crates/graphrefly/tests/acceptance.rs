@@ -39,6 +39,14 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::time::Duration;
 
+/// A graph whose clock is `clock` (graphrefly-rs:D19 (8)).
+fn graph_with_clock(clock: impl Fn() -> u64 + 'static) -> graphrefly::Graph {
+    graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(clock),
+        ..graphrefly::GraphOptions::default()
+    })
+}
+
 fn collect_data<T: Clone + 'static>(node: &graphrefly::Node<T>) -> Rc<RefCell<Vec<T>>> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
@@ -760,28 +768,21 @@ fn public_crate_root_b70_b71_composition_and_reactive_view_acceptance() {
 
 #[test]
 fn public_crate_root_d566_app_infra_acceptance() {
-    let g = graph();
     let now = Rc::new(Cell::new(0_u64));
+    let g = graph_with_clock({
+        let now = now.clone();
+        move || now.get()
+    });
     let bus = message_bus::<WorkQueueSubmit<String>>(
         &g,
-        MessageBusOptions::named("acceptance/d566Bus")
-            .with_topics(["work"])
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            }),
+        MessageBusOptions::named("acceptance/d566Bus").with_topics(["work"]),
     );
     let queue = work_queue(
         &g,
-        WorkQueueOptions::new("q", bus, "work", "q-admit")
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            })
-            .with_retry(RetryPolicy::new(
-                3,
-                BackoffPolicy::Constant { delay_ms: 10 },
-            )),
+        WorkQueueOptions::new("q", bus, "work", "q-admit").with_retry(RetryPolicy::new(
+            3,
+            BackoffPolicy::Constant { delay_ms: 10 },
+        )),
     );
     let schedules = work_queue_scheduled_readiness_projector(
         &g,
@@ -1029,8 +1030,5 @@ fn public_crate_root_d566_timeout_bundle_acceptance() {
 
     assert_eq!(values.borrow().as_slice(), &["slow".to_owned()]);
     assert_eq!(timeout.status.cache(), Some(TimeoutStatus::Errored));
-    assert!(errors
-        .borrow()
-        .iter()
-        .any(|error| error.contains("timeout: no value within 5ms")));
+    assert!(errors.borrow().iter().any(|error| error == "timeout"));
 }

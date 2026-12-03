@@ -1,531 +1,843 @@
-//! Wall-clock time operator factories (D52/D111/B53).
+//! The time operators debounce, throttle, auditTime, delay, bufferTime and timeout,
+//! written from their contracts (root `operators/contracts.jsonl`: O-debounce,
+//! O-throttle, O-auditTime, O-delay, O-bufferTime, O-timeout, with O-common@2) and the
+//! root reference's `reference/operators/time.mjs`.
 //!
-//! Operators stay graph-layer sugar over visible helper deps. Raw time work lives
-//! only in [`crate::sources::timer`]; helper timer nodes are created in the owning
-//! node's graph through a crate-private `Ctx` initializer.
+//! Each is one node over its source with a positive `ms`, refused when the operator is
+//! built otherwise. Its timers come only from its graph's environment driver
+//! (graphrefly:D832, graphrefly-rs:D19): it starts a timer and cancels it, and never
+//! reads the time. A graph without a driver ends the operator with ERROR when it needs a
+//! timer. A timer's firing sends through a [`crate::DeferredCtx`] of the lifetime that
+//! started it, so each firing is a wave of its own (O-common), and the lifetime's
+//! cleanup cancels what is still running (R-lifetime).
+//!
+//! What is pending is private state, as JSON a checkpoint carries (graphrefly-rs:D19
+//! (3)); a running timer is not, and the setup starts it again in full at a restored
+//! operator's first activation (R-checkpoint):
+//!
+//! - debounce `{ candidate }`: the latest DATA, sent once `ms` passed without another;
+//! - auditTime `{ candidate }`: the latest DATA, sent when the window an input opened ends;
+//! - delay `{ queue }`: one item per source wave, `{ invalidate, arrays, complete }`;
+//! - bufferTime `{ items }`: the payloads of the window that is open;
+//! - throttle and timeout keep nothing (`{}`): a deadline is not kept.
+//!
+//! Policies: manual INVALIDATE (debounce and auditTime drop their candidate at it, delay
+//! sends it on later, the others retract at once), manual COMPLETE (delay sends it
+//! later, the others end in the function) and manual ERROR (the source's ERROR ends the
+//! operator at once and drops what is pending). A restored debounce or auditTime whose
+//! source no longer holds a value had its source invalidated while the graph was saved,
+//! and drops its candidate. Each has a recipe `{ ref: <name>, config: { ms } }` that the
+//! default restore registry rebuilds.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
+use std::sync::Once;
+use std::time::Duration;
 
-use crate::ctx::{Ctx, DepTerminal};
-use crate::higher_order::{merge_map_with_ctx, switch_map_with_ctx};
-use crate::node::{Core, Node, NodeOpts, Policy};
+use serde_json::{json, Value};
+
+use crate::async_driver::{DriverCancel, LocalAsyncDriver};
+use crate::checkpoint::{register_checkpoint_json_encoder, value_json, GraphRestoreResult};
+use crate::ctx::{Ctx, DeferredCtx, DepTerminal, DepView};
+use crate::lifetime::{cleanup, Cleanup};
+use crate::node::{NodeOpts, Policy};
 use crate::operators::Operator;
-use crate::protocol::Message;
-use crate::sources::{interval, timer};
+use crate::protocol::{AnyValue, Message, Wave};
 
-type Body = Rc<dyn Fn(&Ctx)>;
-type AuditProject<S> = Rc<dyn Fn(&Ctx, &S) -> Core>;
-
-fn delayed_value<S: Clone + 'static>(ctx: &Ctx, value: S, ms: u64) -> Node<S> {
-    let tick = ctx.init_node_in_scope(timer(ms), vec![]);
-    ctx.init_node_in_scope(
-        Operator::fixed(
-            "delayedValue",
-            1,
-            crate::node::NodeOpts {
-                error: Policy::Manual,
-                complete: Policy::Manual,
-                ..crate::node::NodeOpts::default()
-            },
-            move |ctx| {
-                if let Some(DepTerminal::Error(error)) =
-                    ctx.deps().next().and_then(|d| d.terminal())
-                {
-                    ctx.down(vec![Message::Error(error.to_string().into())]);
-                } else if dep_has_data(ctx, 0)
-                    || is_complete(ctx.deps().next().and_then(|d| d.terminal()))
-                {
-                    ctx.down(vec![
-                        Message::Data(Rc::new(value.clone())),
-                        Message::Complete,
-                    ]);
-                }
-            },
-        ),
-        vec![tick.erased()],
-    )
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Debounce,
+    Throttle,
+    AuditTime,
+    Delay,
+    BufferTime,
+    Timeout,
 }
 
-/// delay: shift every DATA value by `ms`, preserving every occurrence.
-pub fn delay<S: Clone + 'static>(ms: u64) -> Operator<S> {
-    merge_map_with_ctx("delay", move |ctx, value: &S| {
-        delayed_value(ctx, value.clone(), ms)
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Debounce => "debounce",
+            Kind::Throttle => "throttle",
+            Kind::AuditTime => "auditTime",
+            Kind::Delay => "delay",
+            Kind::BufferTime => "bufferTime",
+            Kind::Timeout => "timeout",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The timers of one lifetime
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct TimerSet {
+    next: u64,
+    running: Vec<(u64, DriverCancel)>,
+}
+
+/// The timers one lifetime runs: its setup makes them, its cleanup cancels them.
+#[derive(Clone, Default)]
+struct Timers(Rc<RefCell<TimerSet>>);
+
+impl Timers {
+    fn running(&self) -> usize {
+        self.0.borrow().running.len()
+    }
+
+    fn stop_all(&self) {
+        let cancels: Vec<_> = self.0.borrow_mut().running.drain(..).collect();
+        for (_, cancel) in cancels {
+            cancel();
+        }
+    }
+
+    fn id(&self) -> u64 {
+        let mut set = self.0.borrow_mut();
+        set.next += 1;
+        set.next
+    }
+
+    /// Starts a timer that fires `f` once after `ms`, unless it is stopped first.
+    fn start(&self, driver: &Rc<dyn LocalAsyncDriver>, ms: u64, f: impl FnOnce() + 'static) {
+        let id = self.id();
+        let weak: Weak<RefCell<TimerSet>> = Rc::downgrade(&self.0);
+        let cancel = driver.sleep(
+            Duration::from_millis(ms),
+            Box::new(move || {
+                let Some(set) = weak.upgrade() else { return };
+                let removed = {
+                    let mut set = set.borrow_mut();
+                    let at = set.running.iter().position(|(i, _)| *i == id);
+                    at.map(|at| set.running.remove(at))
+                };
+                // A stopped timer whose driver fires it anyway does nothing.
+                if removed.is_some() {
+                    f();
+                }
+            }),
+        );
+        self.0.borrow_mut().running.push((id, cancel));
+    }
+
+    /// Starts a timer that fires `f` every `ms` until it is stopped.
+    fn every(&self, driver: &Rc<dyn LocalAsyncDriver>, ms: u64, f: Rc<dyn Fn()>) {
+        let id = self.id();
+        let cancel = driver.interval(Duration::from_millis(ms), f);
+        self.0.borrow_mut().running.push((id, cancel));
+    }
+}
+
+/// The graph's driver; without one the operator ends with ERROR (a panic of its run).
+fn driver(ctx: &Ctx, kind: Kind) -> Rc<dyn LocalAsyncDriver> {
+    ctx.local_async_driver().unwrap_or_else(|| {
+        panic!(
+            "{}: the graph has no local async driver for its timers",
+            kind.name()
+        )
     })
 }
 
-/// debounce: emit the latest value after `ms` of quiet.
-pub fn debounce<S: Clone + 'static>(ms: u64) -> Operator<S> {
-    switch_map_with_ctx("debounce", move |ctx, value: &S| {
-        delayed_value(ctx, value.clone(), ms)
-    })
+// ---------------------------------------------------------------------------
+// Private state
+// ---------------------------------------------------------------------------
+
+/// One source wave that delay holds.
+#[derive(Clone, Default)]
+struct DelayItem {
+    invalidate: bool,
+    arrays: Vec<Vec<AnyValue>>,
+    complete: bool,
 }
 
-/// throttle: leading-edge throttle. Emit immediately, then ignore source DATA for `ms`.
-pub fn throttle<S: Clone + 'static>(ms: u64) -> Operator<S> {
-    throttle_with_factory("throttle", ms)
-}
-
+/// A time operator's private state: what is pending, and the lifetime's timers, which
+/// a checkpoint does not carry.
 #[derive(Clone)]
-struct AuditState<S> {
-    window_open: bool,
-    latest: Option<S>,
-    notifier: Option<Core>,
-    suppress_next_notifier: bool,
+struct TimeState {
+    kind: Kind,
+    /// debounce and auditTime: the candidate (none or one value); bufferTime: the
+    /// payloads collected in the open window.
+    values: Vec<AnyValue>,
+    /// delay: the queue.
+    queue: VecDeque<DelayItem>,
+    timers: Timers,
 }
 
-#[derive(Clone)]
-struct TimeoutState {
-    timer: Option<Core>,
-}
-
-#[derive(Clone)]
-struct BufferTimeState<S> {
-    buffer: Vec<S>,
-    interval: Option<Core>,
-}
-
-#[derive(Clone)]
-struct ThrottleState {
-    timer: Option<Core>,
-    source_done: bool,
-}
-
-fn throttle_with_factory<S: Clone + 'static>(factory: &'static str, ms: u64) -> Operator<S> {
-    let body: Body = Rc::new(move |ctx| {
-        run_throttle_body::<S>(ctx, ms);
-    });
-
-    Operator::fixed(
-        factory,
-        1,
-        crate::node::NodeOpts {
-            error: Policy::Manual,
-            complete: Policy::Manual,
-            ..crate::node::NodeOpts::default()
-        },
-        move |ctx| body(ctx),
-    )
-}
-
-fn run_throttle_body<S: Clone + 'static>(ctx: &Ctx, ms: u64) {
-    let mut st = ctx
-        .state_get::<ThrottleState>()
-        .map(|v| (*v).clone())
-        .unwrap_or(ThrottleState {
-            timer: None,
-            source_done: false,
-        });
-
-    let timer_dep = if st.source_done { 0 } else { 1 };
-    let mut to_remove = Vec::new();
-    let mut to_add = None;
-    let mut set_to_timer_only = false;
-    let mut complete = false;
-
-    if st.timer.is_some()
-        && (dep_has_data(ctx, timer_dep)
-            || is_complete(ctx.deps().nth(timer_dep).and_then(|d| d.terminal())))
-    {
-        if let Some(timer) = st.timer.take() {
-            to_remove.push(timer);
-        }
-        if st.source_done {
-            complete = true;
+impl TimeState {
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            values: Vec::new(),
+            queue: VecDeque::new(),
+            timers: Timers::default(),
         }
     }
 
-    if let Some(error) = first_error(ctx) {
-        if let Some(timer) = st.timer.take() {
-            to_remove.push(timer);
-        }
-        ctx.state_set(ThrottleState {
-            timer: None,
-            source_done: true,
-        });
-        for timer in to_remove {
-            ctx.rewire_remove(timer);
-        }
-        ctx.down(vec![Message::error(error)]);
-        return;
-    }
-
-    if !st.source_done {
-        let source_batch = ctx.deps().next().map_or_else(Vec::new, |d| d.values::<S>());
-        if st.timer.is_none() {
-            if let Some(value) = source_batch.first() {
-                ctx.down(vec![Message::Data(Rc::new((**value).clone()))]);
-                let timer = ctx.init_node_in_scope(timer(ms), vec![]).erased();
-                st.timer = Some(timer.clone());
-                to_add = Some(timer);
+    fn json(&self, path: &str) -> GraphRestoreResult<Value> {
+        let list = |values: &[AnyValue], at: &str| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| value_json(v.as_ref(), &format!("{at}[{i}]")))
+                .collect::<GraphRestoreResult<Vec<_>>>()
+        };
+        Ok(match self.kind {
+            Kind::Debounce | Kind::AuditTime => {
+                json!({ "candidate": list(&self.values, &format!("{path}.candidate"))? })
             }
-        }
-
-        if is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
-            st.source_done = true;
-            if st.timer.is_some() {
-                set_to_timer_only = true;
-            } else {
-                complete = true;
+            Kind::BufferTime => json!({ "items": list(&self.values, &format!("{path}.items"))? }),
+            Kind::Delay => {
+                let queue = self
+                    .queue
+                    .iter()
+                    .enumerate()
+                    .map(|(i, item)| {
+                        let arrays = item
+                            .arrays
+                            .iter()
+                            .enumerate()
+                            .map(|(j, a)| list(a, &format!("{path}.queue[{i}].arrays[{j}]")))
+                            .collect::<GraphRestoreResult<Vec<_>>>()?;
+                        Ok(json!({
+                            "invalidate": item.invalidate,
+                            "arrays": arrays,
+                            "complete": item.complete,
+                        }))
+                    })
+                    .collect::<GraphRestoreResult<Vec<_>>>()?;
+                json!({ "queue": queue })
             }
-        }
+            Kind::Throttle | Kind::Timeout => json!({}),
+        })
     }
 
-    ctx.state_set(st.clone());
-    for timer in to_remove {
-        ctx.rewire_remove(timer);
-    }
-    if set_to_timer_only {
-        let timer = st
-            .timer
-            .clone()
-            .expect("source_done with live throttle timer");
-        ctx.rewire(vec![timer]);
-    } else if let Some(timer) = to_add {
-        ctx.rewire_add(timer);
-    }
-    if complete {
-        ctx.down(vec![Message::Complete]);
-    }
-}
-
-/// audit: value-triggered trailing throttle. The selector returns the duration notifier node.
-pub fn audit<S: Clone + 'static, N: 'static>(
-    duration_selector: impl Fn(&S) -> Node<N> + 'static,
-) -> Operator<S> {
-    let project: AuditProject<S> = Rc::new(move |_ctx, value| duration_selector(value).erased());
-    audit_with_ctx("audit", project)
-}
-
-/// audit_time: `audit` specialized to a graph-scoped `timer(ms)` duration.
-pub fn audit_time<S: Clone + 'static>(ms: u64) -> Operator<S> {
-    let project: AuditProject<S> =
-        Rc::new(move |ctx, _value| ctx.init_node_in_scope(timer(ms), vec![]).erased());
-    audit_with_ctx("auditTime", project)
-}
-
-fn audit_with_ctx<S: Clone + 'static>(
-    factory: &'static str,
-    duration_selector: AuditProject<S>,
-) -> Operator<S> {
-    let body: Body = Rc::new(move |ctx| {
-        run_audit_body(ctx, &duration_selector);
-    });
-
-    Operator::fixed(
-        factory,
-        1,
-        crate::node::NodeOpts {
-            error: Policy::Manual,
-            complete: Policy::Manual,
-            ..crate::node::NodeOpts::default()
-        },
-        move |ctx| body(ctx),
-    )
-}
-
-fn run_audit_body<S: Clone + 'static>(ctx: &Ctx, duration_selector: &AuditProject<S>) {
-    let mut st = ctx
-        .state_get::<AuditState<S>>()
-        .map(|v| (*v).clone())
-        .unwrap_or(AuditState {
-            window_open: false,
-            latest: None,
-            notifier: None,
-            suppress_next_notifier: false,
-        });
-
-    let source_batch = ctx.deps().next().map_or_else(Vec::new, |d| d.values::<S>());
-    let notifier_signaled =
-        dep_has_data(ctx, 1) || is_complete(ctx.deps().nth(1).and_then(|d| d.terminal()));
-    let notifier_fired = st.window_open && notifier_signaled && !st.suppress_next_notifier;
-    let fired_notifier = notifier_fired.then(|| st.notifier.clone()).flatten();
-    if st.window_open && notifier_signaled && st.suppress_next_notifier {
-        st.suppress_next_notifier = false;
-    }
-    if notifier_fired {
-        if let Some(value) = st.latest.clone() {
-            ctx.down(vec![Message::Data(Rc::new(value))]);
-        }
-        let old = st.notifier.take();
-        st.window_open = false;
-        st.latest = None;
-        st.suppress_next_notifier = false;
-        if let Some(old) = old {
-            ctx.rewire_remove(old);
-        }
-    }
-
-    if let Some(error) = first_error(ctx) {
-        if let Some(old) = st.notifier.take() {
-            ctx.rewire_remove(old);
-        }
-        ctx.state_set(AuditState::<S> {
-            window_open: false,
-            latest: None,
-            notifier: None,
-            suppress_next_notifier: false,
-        });
-        ctx.down(vec![Message::error(error)]);
-        return;
-    }
-
-    for value in &source_batch {
-        st.latest = Some((**value).clone());
-    }
-
-    if is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
-        if let Some(value) = st.latest.clone() {
-            ctx.down(vec![Message::Data(Rc::new(value))]);
-        }
-        if let Some(old) = st.notifier.take() {
-            ctx.rewire_remove(old);
-        }
-        ctx.state_set(AuditState::<S> {
-            window_open: false,
-            latest: None,
-            notifier: None,
-            suppress_next_notifier: false,
-        });
-        ctx.down(vec![Message::Complete]);
-        return;
-    }
-
-    if !st.window_open && !source_batch.is_empty() {
-        if let Some(value) = st.latest.as_ref() {
-            match catch_unwind(AssertUnwindSafe(|| duration_selector(ctx, value))) {
-                Ok(notifier) => {
-                    st.window_open = true;
-                    st.suppress_next_notifier = fired_notifier
-                        .as_ref()
-                        .is_some_and(|old| old.ptr_eq(&notifier));
-                    st.notifier = Some(notifier.clone());
-                    ctx.rewire_add(notifier);
-                }
-                Err(payload) => {
-                    ctx.state_set(AuditState::<S> {
-                        window_open: false,
-                        latest: None,
-                        notifier: None,
-                        suppress_next_notifier: false,
-                    });
-                    ctx.down(vec![Message::Error(panic_payload(payload).into())]);
-                    return;
-                }
+    /// The state a restore brought back as JSON; its values are `serde_json::Value`.
+    fn from_json(kind: Kind, saved: &Value) -> Self {
+        let values = |v: &Value| -> Vec<AnyValue> {
+            v.as_array()
+                .map(|l| l.iter().map(|v| Rc::new(v.clone()) as AnyValue).collect())
+                .unwrap_or_default()
+        };
+        let mut st = Self::new(kind);
+        match kind {
+            Kind::Debounce | Kind::AuditTime => st.values = values(&saved["candidate"]),
+            Kind::BufferTime => st.values = values(&saved["items"]),
+            Kind::Delay => {
+                st.queue = saved["queue"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .map(|item| DelayItem {
+                                invalidate: item["invalidate"].as_bool().unwrap_or(false),
+                                arrays: item["arrays"]
+                                    .as_array()
+                                    .map(|a| a.iter().map(values).collect())
+                                    .unwrap_or_default(),
+                                complete: item["complete"].as_bool().unwrap_or(false),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
             }
+            Kind::Throttle | Kind::Timeout => {}
         }
+        st
     }
 
-    ctx.state_set(st);
+    /// The lifetime's state: its own, or the JSON a restore brought back.
+    fn load(ctx: &Ctx, kind: Kind) -> Self {
+        if let Some(st) = ctx.state_get::<TimeState>() {
+            return (*st).clone();
+        }
+        ctx.state_get::<Value>()
+            .map(|saved| Self::from_json(kind, &saved))
+            .unwrap_or_else(|| Self::new(kind))
+    }
 }
 
-/// timeout: subscribe-armed idle watchdog. The helper is a free node constructor,
-/// not an operator factory or graph method (D114).
-pub fn timeout<S: Clone + 'static>(source: &Node<S>, ms: u64) -> Node<S> {
-    let source_core = source.erased();
-    let initial_timer = scoped_timer(&source_core, ms).erased();
-    let initial_for_body = initial_timer.clone();
-    let source_for_body = source_core.clone();
-    let body: Body = Rc::new(move |ctx| {
-        run_timeout_body::<S>(ctx, ms, &initial_for_body, &source_for_body);
+fn register_encoder() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        register_checkpoint_json_encoder::<TimeState>(|st, path| st.json(path));
     });
-
-    crate::operators::init_node_in_graph(
-        Operator::fixed("timeout", 2, time_helper_opts(), move |ctx| {
-            body(ctx);
-        }),
-        &source_core.graph_kernel(),
-        vec![initial_timer, source_core.clone()],
-        NodeOpts::default(),
-    )
 }
 
-fn run_timeout_body<S: Clone + 'static>(ctx: &Ctx, ms: u64, initial_timer: &Core, source: &Core) {
-    let mut st = ctx
-        .state_get::<TimeoutState>()
-        .map(|v| (*v).clone())
-        .unwrap_or_else(|| TimeoutState {
-            timer: Some(initial_timer.clone()),
-        });
+// ---------------------------------------------------------------------------
+// Shared pieces
+// ---------------------------------------------------------------------------
 
-    // A failed clock (no driver) ends the helper before anything is forwarded: at a
-    // first run the clock's ERROR and the source's snapshot arrive together.
-    if let Some(DepTerminal::Error(error)) = ctx.deps().next().and_then(|d| d.terminal()) {
-        ctx.state_set(TimeoutState { timer: None });
-        ctx.down(vec![Message::Error(error.to_string().into())]);
-        return;
-    }
-
-    let source_batch = ctx.deps().nth(1).map_or_else(Vec::new, |d| d.values::<S>());
-    for value in &source_batch {
-        ctx.down(vec![Message::Data(Rc::new((**value).clone()))]);
-    }
-
-    if is_complete(ctx.deps().nth(1).and_then(|d| d.terminal())) {
-        if let Some(timer) = st.timer.take() {
-            ctx.rewire_remove(timer);
-        }
-        ctx.state_set(TimeoutState { timer: None });
-        ctx.down(vec![Message::Complete]);
-        return;
-    }
-
-    if let Some(DepTerminal::Error(error)) = ctx.deps().nth(1).and_then(|d| d.terminal()) {
-        if let Some(timer) = st.timer.take() {
-            ctx.rewire_remove(timer);
-        }
-        ctx.state_set(TimeoutState { timer: None });
-        ctx.down(vec![Message::Error(error.to_string().into())]);
-        return;
-    }
-
-    if !source_batch.is_empty() {
-        let old = st.timer.take();
-        let next = ctx.init_node_in_scope(timer(ms), vec![]).erased();
-        st.timer = Some(next.clone());
-        ctx.state_set(st);
-        if old.is_some() {
-            ctx.rewire(vec![next, source.clone()]);
-        } else {
-            ctx.rewire_add(next);
-        }
-        return;
-    }
-
-    if dep_has_data(ctx, 0) || is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
-        ctx.state_set(TimeoutState { timer: None });
-        ctx.down(vec![Message::Error(
-            format!("timeout: no value within {ms}ms").into(),
-        )]);
-        return;
-    }
-
-    ctx.state_set(st);
+fn data(values: &[AnyValue]) -> Wave<AnyValue> {
+    values.iter().cloned().map(Message::Data).collect()
 }
 
-/// buffer_time: subscribe-armed interval buffer helper (D114).
-pub fn buffer_time<S: Clone + 'static>(source: &Node<S>, ms: u64) -> Node<Vec<S>> {
-    let source_core = source.erased();
-    let interval_node = scoped_interval(&source_core, ms).erased();
-    let interval_for_body = interval_node.clone();
-    let body: Body = Rc::new(move |ctx| {
-        run_buffer_time_body::<S>(ctx, &interval_for_body);
-    });
-
-    crate::operators::init_node_in_graph(
-        Operator::fixed("bufferTime", 2, time_helper_opts(), move |ctx| {
-            body(ctx);
-        }),
-        &source_core.graph_kernel(),
-        vec![interval_node, source_core.clone()],
-        NodeOpts::default(),
-    )
+fn occurrences(source: &DepView<'_>) -> Vec<AnyValue> {
+    source.raw_waves().iter().flatten().cloned().collect()
 }
 
-fn run_buffer_time_body<S: Clone + 'static>(ctx: &Ctx, initial_interval: &Core) {
-    let mut st = ctx
-        .state_get::<BufferTimeState<S>>()
-        .map(|v| (*v).clone())
-        .unwrap_or_else(|| BufferTimeState {
-            buffer: Vec::new(),
-            interval: Some(initial_interval.clone()),
-        });
-
-    for value in ctx.deps().nth(1).map_or_else(Vec::new, |d| d.values::<S>()) {
-        st.buffer.push((*value).clone());
-    }
-
-    if is_complete(ctx.deps().nth(1).and_then(|d| d.terminal())) {
-        if !st.buffer.is_empty() {
-            ctx.down(vec![Message::Data(Rc::new(st.buffer.clone()))]);
-        }
-        if let Some(interval) = st.interval.take() {
-            ctx.rewire_remove(interval);
-        }
-        ctx.state_set(BufferTimeState::<S> {
-            buffer: Vec::new(),
-            interval: None,
-        });
-        ctx.down(vec![Message::Complete]);
-        return;
-    }
-
-    if let Some(DepTerminal::Error(error)) = ctx.deps().nth(1).and_then(|d| d.terminal()) {
-        if let Some(interval) = st.interval.take() {
-            ctx.rewire_remove(interval);
-        }
-        ctx.state_set(BufferTimeState::<S> {
-            buffer: Vec::new(),
-            interval: None,
-        });
-        ctx.down(vec![Message::Error(error.to_string().into())]);
-        return;
-    }
-
-    if let Some(DepTerminal::Error(error)) = ctx.deps().next().and_then(|d| d.terminal()) {
-        ctx.state_set(BufferTimeState::<S> {
-            buffer: Vec::new(),
-            interval: None,
-        });
-        ctx.down(vec![Message::Error(error.to_string().into())]);
-        return;
-    }
-
-    if dep_has_data(ctx, 0) {
-        ctx.down(vec![Message::Data(Rc::new(st.buffer.clone()))]);
-        st.buffer.clear();
-    }
-
-    ctx.state_set(st);
-}
-
-fn scoped_timer(anchor: &Core, ms: u64) -> Node<u64> {
-    scoped_time_source(anchor, timer(ms))
-}
-
-fn scoped_interval(anchor: &Core, ms: u64) -> Node<u64> {
-    scoped_time_source(anchor, interval(ms))
-}
-
-fn scoped_time_source(anchor: &Core, op: Operator<u64>) -> Node<u64> {
-    crate::operators::init_node_in_graph(op, &anchor.graph_kernel(), vec![], NodeOpts::default())
-}
-
-fn time_helper_opts() -> NodeOpts {
-    NodeOpts {
-        complete: Policy::Manual,
-        error: Policy::Manual,
-        ..NodeOpts::default()
-    }
-}
-
-fn dep_has_data(ctx: &Ctx, dep: usize) -> bool {
-    dep < ctx.dep_len()
-        && ctx
-            .deps()
-            .nth(dep)
-            .map_or(&[][..], |d| d.raw_waves())
-            .iter()
-            .any(|wave| !wave.is_empty())
-}
-
-fn is_complete(term: Option<&DepTerminal>) -> bool {
-    matches!(term, Some(DepTerminal::Complete))
-}
-
-fn first_error(ctx: &Ctx) -> Option<String> {
-    (0..ctx.dep_len()).find_map(|i| match ctx.deps().nth(i).and_then(|d| d.terminal()) {
-        Some(DepTerminal::Error(error)) => Some(error.to_string()),
+fn errored(source: &DepView<'_>) -> Option<Rc<str>> {
+    match source.terminal() {
+        Some(DepTerminal::Error(e)) => Some(e.clone()),
         _ => None,
+    }
+}
+
+fn completed(source: &DepView<'_>) -> bool {
+    matches!(source.terminal(), Some(DepTerminal::Complete))
+}
+
+/// A restored operator's first run (its seed), whose source no longer holds a value.
+fn lost_its_value(ctx: &Ctx, source: &DepView<'_>) -> bool {
+    ctx.seed.is_some() && !source.has()
+}
+
+/// Sends the candidate, if there is one, and forgets it: a debounce's quiet interval or
+/// an auditTime's window has ended.
+fn send_candidate(out: &DeferredCtx) {
+    let Some(st) = out.state_get::<TimeState>() else {
+        return;
+    };
+    if st.values.is_empty() {
+        return;
+    }
+    let mut st = (*st).clone();
+    let candidate = std::mem::take(&mut st.values);
+    out.state_set(st);
+    out.down(data(&candidate));
+}
+
+/// debounce's quiet interval, started again in full.
+fn wait(ctx: &Ctx, st: &TimeState, ms: u64) {
+    st.timers.stop_all();
+    let out = ctx.defer();
+    st.timers.start(&driver(ctx, Kind::Debounce), ms, move || {
+        send_candidate(&out)
+    });
+}
+
+/// auditTime's window.
+fn open_window(ctx: &Ctx, st: &TimeState, ms: u64) {
+    let out = ctx.defer();
+    st.timers.start(&driver(ctx, Kind::AuditTime), ms, move || {
+        send_candidate(&out)
+    });
+}
+
+/// delay's timer for one queued item: its firing sends the head of the queue, whichever
+/// timer it is, so source order does not rest on which of two timers due together
+/// fires first. The item's INVALIDATE goes first, then its arrays as they came, then
+/// its COMPLETE as an array of its own, each a wave.
+fn later(ctx: &Ctx, st: &TimeState, ms: u64) {
+    let out = ctx.defer();
+    st.timers.start(&driver(ctx, Kind::Delay), ms, move || {
+        let Some(st) = out.state_get::<TimeState>() else {
+            return;
+        };
+        let mut st = (*st).clone();
+        let Some(item) = st.queue.pop_front() else {
+            return;
+        };
+        out.state_set(st);
+        if item.invalidate {
+            out.down(vec![Message::Invalidate]);
+        }
+        for values in &item.arrays {
+            out.down(data(values));
+        }
+        if item.complete {
+            out.down(vec![Message::Complete]);
+        }
+    });
+}
+
+/// bufferTime's windows, one after another from the activation: the end of one sends
+/// the payloads collected in it, if any, as one DATA.
+fn windows<S: Clone + 'static>(ctx: &Ctx, st: &TimeState, ms: u64) {
+    let out = ctx.defer();
+    st.timers.every(
+        &driver(ctx, Kind::BufferTime),
+        ms,
+        Rc::new(move || {
+            let Some(st) = out.state_get::<TimeState>() else {
+                return;
+            };
+            if st.values.is_empty() {
+                return;
+            }
+            let mut st = (*st).clone();
+            let items = std::mem::take(&mut st.values);
+            out.state_set(st);
+            out.down(vec![Message::Data(Rc::new(typed::<S>(&items)))]);
+        }),
+    );
+}
+
+/// timeout's deadline, started again in full.
+fn watch(ctx: &Ctx, st: &TimeState, ms: u64) {
+    st.timers.stop_all();
+    let out = ctx.defer();
+    st.timers.start(&driver(ctx, Kind::Timeout), ms, move || {
+        out.down(vec![Message::error("timeout")]);
+    });
+}
+
+/// The collected payloads as the window's list. A payload that is not an `S` is one a
+/// restore brought back as JSON for an operator over another type, and is left out.
+fn typed<S: Clone + 'static>(items: &[AnyValue]) -> Vec<S> {
+    items
+        .iter()
+        .filter_map(|v| v.as_ref().downcast_ref::<S>().cloned())
+        .collect()
+}
+
+/// The setup of each lifetime: its timers, the state a restore brought back made the
+/// lifetime's own, and the timers a restored operator starts again in full.
+fn setup<S: Clone + 'static>(kind: Kind, ms: u64) -> impl Fn(&Ctx) -> Option<Cleanup> {
+    move |ctx| {
+        let mut st = TimeState::load(ctx, kind);
+        st.timers = Timers::default();
+        ctx.state_set(st.clone());
+        match kind {
+            Kind::Debounce if !st.values.is_empty() => wait(ctx, &st, ms),
+            Kind::AuditTime if !st.values.is_empty() => open_window(ctx, &st, ms),
+            Kind::Delay => {
+                for _ in &st.queue {
+                    later(ctx, &st, ms);
+                }
+            }
+            Kind::BufferTime => windows::<S>(ctx, &st, ms),
+            Kind::Timeout => watch(ctx, &st, ms),
+            _ => {}
+        }
+        let timers = st.timers;
+        cleanup(move |_| timers.stop_all())
+    }
+}
+
+fn time_operator<S: Clone + 'static, T: 'static>(
+    kind: Kind,
+    ms: u64,
+    body: impl Fn(&Ctx, TimeState) + 'static,
+) -> Operator<T> {
+    assert!(ms > 0, "{}: ms is a positive integer", kind.name());
+    register_encoder();
+    Operator::fixed(
+        kind.name(),
+        1,
+        NodeOpts {
+            complete: Policy::Manual,
+            error: Policy::Manual,
+            invalidate: Policy::Manual,
+            ..NodeOpts::default()
+        }
+        .with_setup(setup::<S>(kind, ms)),
+        move |ctx| body(ctx, TimeState::load(ctx, kind)),
+    )
+    .with_recipe(kind.name(), Some(json!({ "ms": ms })))
+}
+
+// ---------------------------------------------------------------------------
+// The operators
+// ---------------------------------------------------------------------------
+
+/// debounce (contract O-debounce@1): sends the latest DATA once a full quiet interval of
+/// `ms` has passed since the last occurrence. The source's COMPLETE sends a pending
+/// candidate at once, in the terminal's array; its ERROR discards it; its INVALIDATE
+/// retracts the output and drops the candidate and its timer.
+///
+/// # Panics
+///
+/// Panics when `ms` is 0: it is a positive integer.
+#[must_use]
+pub fn debounce<S: Clone + 'static>(ms: u64) -> Operator<S> {
+    time_operator::<S, S>(Kind::Debounce, ms, move |ctx, mut st| {
+        let source = ctx.dep(0);
+        if source.invalidated() || lost_its_value(ctx, &source) {
+            st.values.clear();
+            st.timers.stop_all();
+        }
+        if source.invalidated() {
+            ctx.down(vec![Message::Invalidate]);
+        }
+        if let Some(e) = errored(&source) {
+            st.values.clear();
+            ctx.state_set(st);
+            ctx.down(vec![Message::Error(e)]);
+            return;
+        }
+        let values = occurrences(&source);
+        if let Some(last) = values.last() {
+            st.values = vec![last.clone()];
+        }
+        if completed(&source) {
+            let mut out = data(&std::mem::take(&mut st.values));
+            out.push(Message::Complete);
+            ctx.state_set(st);
+            ctx.down(out);
+            return;
+        }
+        ctx.state_set(st.clone());
+        if !values.is_empty() {
+            wait(ctx, &st, ms);
+        }
     })
 }
 
-fn panic_payload(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        (*s).to_owned()
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.clone()
-    } else {
-        "time operator panicked".to_owned()
+/// throttle (contract O-throttle@1): sends a DATA and then drops DATA for `ms`; there is
+/// no trailing emission. A source INVALIDATE retracts the output and keeps the running
+/// suppression; nothing is pending, so a restored throttle admits the next occurrence.
+///
+/// # Panics
+///
+/// Panics when `ms` is 0: it is a positive integer.
+#[must_use]
+pub fn throttle<S: Clone + 'static>(ms: u64) -> Operator<S> {
+    time_operator::<S, S>(Kind::Throttle, ms, move |ctx, st| {
+        let source = ctx.dep(0);
+        if source.invalidated() {
+            ctx.down(vec![Message::Invalidate]);
+        }
+        if let Some(e) = errored(&source) {
+            ctx.down(vec![Message::Error(e)]);
+            return;
+        }
+        let values = occurrences(&source);
+        if let Some(first) = values.first() {
+            if st.timers.running() == 0 {
+                let driver = driver(ctx, Kind::Throttle);
+                ctx.down(vec![Message::Data(first.clone())]);
+                st.timers.start(&driver, ms, || {});
+            }
+        }
+        if completed(&source) {
+            ctx.down(vec![Message::Complete]);
+        }
+    })
+}
+
+/// auditTime (contract O-auditTime@1): an input opens a fixed window of `ms`, and the
+/// latest candidate is sent at that window's deadline; later inputs in the window do
+/// not move it. The source's COMPLETE sends a pending candidate at once, in the
+/// terminal's array; its ERROR discards it; its INVALIDATE retracts the output, drops
+/// the candidate and keeps the window's end. There is no generic audit.
+///
+/// # Panics
+///
+/// Panics when `ms` is 0: it is a positive integer.
+#[must_use]
+pub fn audit_time<S: Clone + 'static>(ms: u64) -> Operator<S> {
+    time_operator::<S, S>(Kind::AuditTime, ms, move |ctx, mut st| {
+        let source = ctx.dep(0);
+        if source.invalidated() || lost_its_value(ctx, &source) {
+            st.values.clear();
+        }
+        if source.invalidated() {
+            ctx.down(vec![Message::Invalidate]);
+        }
+        if let Some(e) = errored(&source) {
+            st.values.clear();
+            ctx.state_set(st);
+            ctx.down(vec![Message::Error(e)]);
+            return;
+        }
+        let values = occurrences(&source);
+        if let Some(last) = values.last() {
+            st.values = vec![last.clone()];
+        }
+        if completed(&source) {
+            let mut out = data(&std::mem::take(&mut st.values));
+            out.push(Message::Complete);
+            ctx.state_set(st);
+            ctx.down(out);
+            return;
+        }
+        ctx.state_set(st.clone());
+        if !values.is_empty() && st.timers.running() == 0 {
+            open_window(ctx, &st, ms);
+        }
+    })
+}
+
+/// delay (contract O-delay@1): sends its source's DATA, in the arrays they came in, and
+/// its INVALIDATE and normal COMPLETE `ms` later, in source order. A source ERROR ends
+/// delay at once and what is queued is not sent.
+///
+/// # Panics
+///
+/// Panics when `ms` is 0: it is a positive integer.
+#[must_use]
+pub fn delay<S: Clone + 'static>(ms: u64) -> Operator<S> {
+    time_operator::<S, S>(Kind::Delay, ms, move |ctx, mut st| {
+        let source = ctx.dep(0);
+        if let Some(e) = errored(&source) {
+            st.timers.stop_all();
+            st.queue.clear();
+            ctx.state_set(st);
+            ctx.down(vec![Message::Error(e)]);
+            return;
+        }
+        let item = DelayItem {
+            invalidate: source.invalidated(),
+            arrays: source
+                .raw_waves()
+                .iter()
+                .filter(|values| !values.is_empty())
+                .cloned()
+                .collect(),
+            complete: completed(&source),
+        };
+        if !item.invalidate && item.arrays.is_empty() && !item.complete {
+            return;
+        }
+        st.queue.push_back(item);
+        ctx.state_set(st.clone());
+        later(ctx, &st, ms);
+    })
+}
+
+/// bufferTime (contract O-bufferTime@1): collects the source's DATA payloads in fixed
+/// windows of `ms` that start at activation and sends each window's payloads as one
+/// DATA; an empty window sends nothing. The source's COMPLETE sends a nonempty tail in
+/// the terminal's array; its INVALIDATE retracts the output and keeps the collected
+/// payloads and the window's end.
+///
+/// # Panics
+///
+/// Panics when `ms` is 0: it is a positive integer.
+#[must_use]
+pub fn buffer_time<S: Clone + 'static>(ms: u64) -> Operator<Vec<S>> {
+    buffer_time_as::<S, Vec<S>>(ms)
+}
+
+/// bufferTime over JSON values, as the default restore registry rebuilds it: an
+/// operator of `serde_json::Value`s whose windows are `Vec<serde_json::Value>`.
+pub(crate) fn buffer_time_restored(ms: u64) -> Operator<Value> {
+    buffer_time_as::<Value, Value>(ms)
+}
+
+fn buffer_time_as<S: Clone + 'static, T: 'static>(ms: u64) -> Operator<T> {
+    time_operator::<S, T>(Kind::BufferTime, ms, move |ctx, mut st| {
+        let source = ctx.dep(0);
+        st.values.extend(occurrences(&source));
+        if source.invalidated() {
+            ctx.down(vec![Message::Invalidate]);
+        }
+        if let Some(e) = errored(&source) {
+            st.values.clear();
+            ctx.state_set(st);
+            ctx.down(vec![Message::Error(e)]);
+            return;
+        }
+        if completed(&source) {
+            let items = std::mem::take(&mut st.values);
+            ctx.state_set(st);
+            let mut out = Vec::new();
+            if !items.is_empty() {
+                out.push(Message::Data(Rc::new(typed::<S>(&items)) as AnyValue));
+            }
+            out.push(Message::Complete);
+            ctx.down(out);
+            return;
+        }
+        ctx.state_set(st);
+    })
+}
+
+/// timeout (contract O-timeout@1): sends its source's arrays as they came and ends with
+/// an ERROR whose payload is "timeout" when the source stays silent for `ms`, measured
+/// from activation and from each DATA, an activation snapshot included. Only DATA
+/// resets it; a source INVALIDATE retracts the output and keeps the running deadline.
+/// Recovery from the ERROR is catchError's or retry's.
+///
+/// # Panics
+///
+/// Panics when `ms` is 0: it is a positive integer.
+#[must_use]
+pub fn timeout<S: Clone + 'static>(ms: u64) -> Operator<S> {
+    time_operator::<S, S>(Kind::Timeout, ms, move |ctx, st| {
+        let source = ctx.dep(0);
+        if source.invalidated() {
+            ctx.down(vec![Message::Invalidate]);
+        }
+        if let Some(e) = errored(&source) {
+            ctx.down(vec![Message::Error(e)]);
+            return;
+        }
+        let mut any = false;
+        for values in source.raw_waves() {
+            if !values.is_empty() {
+                any = true;
+                ctx.down(data(values));
+            }
+        }
+        if any {
+            watch(ctx, &st, ms);
+        }
+        if completed(&source) {
+            ctx.down(vec![Message::Complete]);
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use serde_json::{json, Value};
+
+    use super::{audit_time, buffer_time, debounce, delay, throttle, timeout};
+    use crate::async_driver::{DriverCancel, LocalAsyncDriver};
+    use crate::checkpoint::{default_restore_registry, restore_graph, RestoreGraphOptions};
+    use crate::environment::EnvironmentDrivers;
+    use crate::graph::{Graph, GraphNodeOpts, GraphOptions};
+    use crate::protocol::{AnyValue, Message};
+
+    type Sleeper = (Rc<Cell<bool>>, Option<Box<dyn FnOnce()>>);
+
+    /// A driver whose one-shot timers fire only when the test says so.
+    #[derive(Default)]
+    struct Timers {
+        sleepers: RefCell<Vec<Sleeper>>,
+    }
+
+    impl Timers {
+        fn fire(&self) {
+            let sleepers = std::mem::take(&mut *self.sleepers.borrow_mut());
+            for (active, f) in sleepers {
+                if active.get() {
+                    if let Some(f) = f {
+                        f();
+                    }
+                }
+            }
+        }
+    }
+
+    impl LocalAsyncDriver for Timers {
+        fn sleep(&self, _: Duration, callback: Box<dyn FnOnce()>) -> DriverCancel {
+            let active = Rc::new(Cell::new(true));
+            self.sleepers
+                .borrow_mut()
+                .push((active.clone(), Some(callback)));
+            Box::new(move || active.set(false))
+        }
+
+        fn interval(&self, _: Duration, _: Rc<dyn Fn()>) -> DriverCancel {
+            Box::new(|| {})
+        }
+
+        fn spawn_local(
+            &self,
+            _: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+        ) -> DriverCancel {
+            Box::new(|| {})
+        }
+    }
+
+    fn graph_on(timers: &Rc<Timers>) -> Graph {
+        Graph::new(GraphOptions {
+            environment: EnvironmentDrivers::new().with_local_async(timers.clone()),
+            ..GraphOptions::default()
+        })
+    }
+
+    fn data_of(seen: &Rc<RefCell<Vec<Value>>>) -> impl Fn(&[Message<AnyValue>]) {
+        let seen = seen.clone();
+        move |msgs| {
+            for m in msgs {
+                if let Message::Data(v) = m {
+                    if let Some(v) = v.downcast_ref::<Value>() {
+                        seen.borrow_mut().push(v.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ms_is_a_positive_integer_and_zero_is_refused_when_built() {
+        // O-debounce .. O-timeout: ms is a positive integer.
+        let refused = |f: &dyn Fn()| catch_unwind(AssertUnwindSafe(f)).is_err();
+        assert!(refused(&|| drop(debounce::<i32>(0))));
+        assert!(refused(&|| drop(throttle::<i32>(0))));
+        assert!(refused(&|| drop(audit_time::<i32>(0))));
+        assert!(refused(&|| drop(delay::<i32>(0))));
+        assert!(refused(&|| drop(buffer_time::<i32>(0))));
+        assert!(refused(&|| drop(timeout::<i32>(0))));
+        assert!(!refused(&|| drop(debounce::<i32>(1))));
+    }
+
+    #[test]
+    fn a_debounce_candidate_is_json_private_state_and_restores_from_the_default_registry() {
+        // O-debounce recovery, graphrefly-rs:D19 (3): the candidate is JSON private
+        // state; the built-in recipe { ms } restores it with a full quiet interval.
+        let timers = Rc::new(Timers::default());
+        let g = graph_on(&timers);
+        let s = g.state_empty_opts::<Value>(GraphNodeOpts::named("s"));
+        let d = g.init_node(
+            debounce::<Value>(10),
+            vec![s.erased()],
+            GraphNodeOpts::named("d"),
+        );
+        let _sub = d.subscribe(|_| {});
+        s.set(json!(1));
+        let checkpoint = g.checkpoint().expect("capture");
+        let saved = checkpoint
+            .nodes
+            .iter()
+            .find(|n| n.id == "d")
+            .expect("d is saved");
+        assert_eq!(saved.private_state, Some(json!({ "candidate": [1] })));
+
+        let restored_timers = Rc::new(Timers::default());
+        let mut options = RestoreGraphOptions::new(default_restore_registry());
+        options.graph.environment =
+            EnvironmentDrivers::new().with_local_async(restored_timers.clone());
+        let restored = restore_graph(checkpoint, options).expect("restore");
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _sub = restored
+            .find("d")
+            .expect("d")
+            .as_node::<Value>()
+            .subscribe(data_of(&seen));
+        assert!(
+            seen.borrow().is_empty(),
+            "the candidate waits a full interval"
+        );
+        restored_timers.fire();
+        assert_eq!(*seen.borrow(), vec![json!(1)]);
+    }
+
+    #[test]
+    fn a_delay_queue_keeps_its_arrays_invalidate_and_complete_as_json() {
+        // O-delay recovery: the queue, with its INVALIDATE and COMPLETE, is private state.
+        let timers = Rc::new(Timers::default());
+        let g = graph_on(&timers);
+        let s = g.state_opts::<Value>(json!(0), GraphNodeOpts::named("s"));
+        let d = g.init_node(
+            delay::<Value>(5),
+            vec![s.erased()],
+            GraphNodeOpts::named("d"),
+        );
+        let _sub = d.subscribe(|_| {});
+        s.invalidate();
+        s.set(json!(2));
+        s.complete();
+        let checkpoint = g.checkpoint().expect("capture");
+        let saved = checkpoint.nodes.iter().find(|n| n.id == "d").expect("d");
+        assert_eq!(
+            saved.private_state,
+            Some(json!({ "queue": [
+                { "invalidate": false, "arrays": [[0]], "complete": false },
+                { "invalidate": true, "arrays": [], "complete": false },
+                { "invalidate": false, "arrays": [[2]], "complete": false },
+                { "invalidate": false, "arrays": [], "complete": true },
+            ] }))
+        );
     }
 }

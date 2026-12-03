@@ -1,8 +1,8 @@
 //! Graph-owned environment driver bag (D130/D131).
 //!
-//! Environment drivers host wall-clock, process, network, messaging, and similar
-//! boundary work outside the synchronous wave core. The bag is graph-local and
-//! is attached to node ctx for source/adapter bodies.
+//! Environment drivers host the clock, wall-clock timers, process, network,
+//! messaging, and similar boundary work outside the synchronous wave core. The bag
+//! is graph-local and is attached to node ctx for source/adapter bodies.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -998,11 +998,12 @@ fn websocket_close_frame(
 
 /// Graph-local environment capabilities for source/adapter boundaries.
 ///
-/// First slice carries the existing local async/time driver. Process, network,
-/// messaging, and resilience driver groups grow here (D131). The graph is their only
-/// source: no node or operator has its own (graphrefly-rs:D15 (3)).
+/// Carries the graph's clock, its local async/time driver and the process, network
+/// and messaging drivers (D131). The graph is their only source: no node, operator
+/// or module has its own (graphrefly:D832, graphrefly-rs:D15 (3), graphrefly-rs:D19 (8)).
 #[derive(Clone, Default)]
 pub struct EnvironmentDrivers {
+    clock: Option<Rc<dyn Fn() -> u64>>,
     local_async: Option<Rc<dyn LocalAsyncDriver>>,
     process: Option<Rc<dyn LocalProcessDriver>>,
     http: Option<Rc<dyn LocalHttpDriver>>,
@@ -1015,6 +1016,33 @@ pub struct EnvironmentDrivers {
 impl EnvironmentDrivers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Gives the graph a clock: `clock()` returns milliseconds since the Unix epoch.
+    ///
+    /// Without one the graph reads the system clock. Every node, operator and module
+    /// that needs the time reads this clock, none has its own (graphrefly-rs:D19 (8),
+    /// graphrefly:D832); tests give a manual clock here, through
+    /// [`GraphOptions::environment`](crate::GraphOptions::environment).
+    pub fn with_clock(mut self, clock: impl Fn() -> u64 + 'static) -> Self {
+        self.clock = Some(Rc::new(clock));
+        self
+    }
+
+    /// The graph's clock: the one given by [`with_clock`](Self::with_clock), or the
+    /// system clock (milliseconds since the Unix epoch).
+    pub fn clock(&self) -> Rc<dyn Fn() -> u64> {
+        self.clock
+            .clone()
+            .unwrap_or_else(|| Rc::new(system_now_ms) as Rc<dyn Fn() -> u64>)
+    }
+
+    /// The graph clock's current time, in milliseconds since the Unix epoch.
+    pub fn now_ms(&self) -> u64 {
+        match &self.clock {
+            Some(clock) => clock(),
+            None => system_now_ms(),
+        }
     }
 
     pub fn with_local_async(mut self, driver: Rc<dyn LocalAsyncDriver>) -> Self {
@@ -1081,9 +1109,19 @@ impl EnvironmentDrivers {
     }
 }
 
+/// The system clock in milliseconds since the Unix epoch; 0 before the epoch.
+fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
 impl fmt::Debug for EnvironmentDrivers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvironmentDrivers")
+            .field("clock", &self.clock.as_ref().map(|_| "<installed>"))
             .field(
                 "local_async",
                 &self.local_async.as_ref().map(|_| "<installed>"),

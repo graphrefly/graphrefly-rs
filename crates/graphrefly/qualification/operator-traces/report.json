@@ -1,20 +1,13 @@
 {
   "by_kind": {
-    "fail: behavior": 154,
-    "fail: error": 96,
-    "fail: grouping": 29,
-    "fail: refused": 11,
-    "not run: the package does not ship an operator of the trace": 183,
-    "pass": 235
+    "fail: behavior": 4,
+    "fail: refused": 5,
+    "not run: the package's language cannot carry a value of the trace": 2,
+    "pass": 697
   },
   "command": "GRAPHREFLY_RS_TRACE_REPORT=write cargo test -p graphrefly-rs --test operator_traces",
   "format": "graphrefly-rs/operator-trace-report@1",
-  "not_the_contracts": [
-    {
-      "operator": "repeat",
-      "why": "graphrefly::higher_order::repeat(factory, count) repeats a factory's node count times; the contract's repeat takes the inner's dependencies, of, rounds and a retry policy"
-    }
-  ],
+  "not_the_contracts": [],
   "results": [
     {
       "result": "pass",
@@ -33,17 +26,11 @@
       "trace": "OT-4"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-d: [[[\"PENDING\"],[\"DATA\",\"A\"]]] got k<-d: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-5"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-d: [[[\"PENDING\"],[\"DATA\",2]]] got k<-d: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-6"
     },
     {
@@ -55,24 +42,15 @@
       "trace": "OT-8"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-b: [[[\"PENDING\"],[\"DATA\",[]]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-9"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-sa: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-sa: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-10"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-sa: [[[\"PENDING\"],[\"RESOLVED\"]]]; late<-sa: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-sa: [[[\"PENDING\"],[\"DATA\",\"B\"]]]; late<-sa: [[[\"PENDING\"],[\"DATA\",\"B\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-11"
     },
     {
@@ -108,10 +86,7 @@
       "trace": "OT-19"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"B\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",[\"viewB\",1]]],[[\"PENDING\"],[\"DATA\",\"B\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-20"
     },
     {
@@ -119,23 +94,15 @@
       "trace": "OT-21"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-22"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: d: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-23"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: d: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-24"
     },
     {
@@ -151,10 +118,7 @@
       "trace": "OT-27"
     },
     {
-      "category": "behavior",
-      "detail": "expected k1<-sa1: [[[\"PENDING\"],[\"RESOLVED\"]]] got k1<-sa1: [[[\"PENDING\"],[\"DATA\",\"A\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-28"
     },
     {
@@ -162,31 +126,19 @@
       "trace": "OT-29"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-u: [[[\"START\"]]] got k<-u: [[[\"START\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 0,
+      "result": "pass",
       "trace": "OT-30"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"DATA\",[1,2]],[\"COMPLETE\"]]]; k3<-b3: [[[\"PENDING\"],[\"DATA\",[1,2]],[\"COMPLETE\"]]] got k<-b: [[[\"PENDING\"],[\"DATA\",[1,2]]],[[\"PENDING\"],[\"COMPLETE\"]]]; k3<-b3: [[[\"PENDING\"],[\"DATA\",[1,2]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-31"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-32"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-c: [[[\"PENDING\"],[\"DATA\",[5]],[\"COMPLETE\"]]] got k<-c: [[[\"PENDING\"],[\"DATA\",[5]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-33"
     },
     {
@@ -194,45 +146,27 @@
       "trace": "OT-34"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-u: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-u: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-35"
     },
     {
-      "category": "behavior",
-      "detail": "expected k1<-sa: [[[\"START\"]]] got k1<-sa: [[[\"START\"],[\"DATA\",\"A\"]]]",
-      "result": "fail",
-      "step": 0,
+      "result": "pass",
       "trace": "OT-36"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: sa: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-37"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-c: [[[\"PENDING\"],[\"DATA\",[1,2]]],[[\"PENDING\"],[\"DATA\",[3,4]]]] got k<-c: [[[\"PENDING\"],[\"DATA\",[1,2]],[\"DATA\",[3,4]]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-38"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-sa: [[[\"PENDING\"],[\"DATA\",\"B\"]]] got k<-sa: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",\"B\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-39"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-u: [[[\"PENDING\"],[\"COMPLETE\"]]] got k<-u: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-40"
     },
     {
@@ -244,38 +178,23 @@
       "trace": "OT-42"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-c: [[[\"PENDING\"],[\"DATA\",[4,5]]],[[\"PENDING\"],[\"DATA\",[6]],[\"COMPLETE\"]]] got k<-c: [[[\"PENDING\"],[\"DATA\",[4,5]],[\"DATA\",[6]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-43"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",[\"C\"]],[\"COMPLETE\"]]] got k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",[\"C\"]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-44"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: c: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-45"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: sa: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-46"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-tp: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]; kl<-log: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-tp: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2],[\"DATA\",3]]]; kl<-log: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-47"
     },
     {
@@ -311,10 +230,7 @@
       "trace": "OT-55"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: sa: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-56"
     },
     {
@@ -334,38 +250,25 @@
       "trace": "OT-60"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-b: [[[\"PENDING\"],[\"RESOLVED\"]]]; k<-u: [[[\"PENDING\"],[\"RESOLVED\"]]] got j<-b: [[[\"PENDING\"],[\"RESOLVED\"]]]; k<-u: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-61"
     },
     {
-      "category": "refused",
       "detail": "scan's Rust function returns a value; it cannot return no value",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-62"
     },
     {
-      "category": "behavior",
-      "detail": "expected k2<-u: [[[\"START\"]]] got k2<-u: [[[\"START\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-63"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-d2: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",6]]] got j<-d2: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-64"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: pw: its retained values are not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-65"
     },
     {
@@ -377,10 +280,7 @@
       "trace": "OT-68"
     },
     {
-      "category": "behavior",
-      "detail": "expected u<-t5: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2],[\"COMPLETE\"]]] got u<-t5: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-69"
     },
     {
@@ -388,17 +288,11 @@
       "trace": "OT-70"
     },
     {
-      "category": "behavior",
-      "detail": "expected r<-w4: [[[\"PENDING\"],[\"DATA\",1],[\"COMPLETE\"]]] got r<-w4: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 11,
+      "result": "pass",
       "trace": "OT-71"
     },
     {
-      "category": "behavior",
-      "detail": "expected r<-f4: [[[\"PENDING\"],[\"DATA\",1],[\"COMPLETE\"]]] got r<-f4: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 9,
+      "result": "pass",
       "trace": "OT-72"
     },
     {
@@ -414,10 +308,7 @@
       "trace": "OT-75"
     },
     {
-      "category": "behavior",
-      "detail": "expected j1<-d2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j2<-pw2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j3<-sk2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j4<-w2: [[[\"PENDING\"],[\"COMPLETE\"]]]; j5<-f2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]] got j1<-d2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j2<-pw2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j3<-sk2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j4<-w2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; j5<-f2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 13,
+      "result": "pass",
       "trace": "OT-76"
     },
     {
@@ -433,10 +324,7 @@
       "trace": "OT-79"
     },
     {
-      "category": "behavior",
-      "detail": "expected c<-w4: [[[\"PENDING\"],[\"DATA\",1],[\"COMPLETE\"]]] got c<-w4: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 10,
+      "result": "pass",
       "trace": "OT-80"
     },
     {
@@ -444,10 +332,7 @@
       "trace": "OT-81"
     },
     {
-      "category": "behavior",
-      "detail": "expected k1<-f: [[[\"START\"],[\"DATA\",4],[\"COMPLETE\"]]] got k1<-f: [[[\"START\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-82"
     },
     {
@@ -455,24 +340,15 @@
       "trace": "OT-83"
     },
     {
-      "category": "behavior",
-      "detail": "expected b<-te: [[[\"START\"],[\"COMPLETE\"]]] got b<-te: [[[\"START\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-84"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-pw: [[[\"PENDING\"],[\"DATA\",[8,8]]]] got k<-pw: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-85"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: pw: its retained values are not JSON",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-86"
     },
     {
@@ -492,38 +368,23 @@
       "trace": "OT-90"
     },
     {
-      "category": "refused",
-      "detail": "withLatestFrom takes 2 dependencies here, the trace gives 3",
-      "result": "fail",
-      "step": null,
+      "result": "pass",
       "trace": "OT-91"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-z: [[[\"PENDING\"],[\"DATA\",[3,30]],[\"COMPLETE\"]]] got k<-z: [[[\"PENDING\"],[\"DATA\",[3,30]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-92"
     },
     {
-      "category": "refused",
-      "detail": "concat takes 2 dependencies here, the trace gives 3",
-      "result": "fail",
-      "step": null,
+      "result": "pass",
       "trace": "OT-93"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-r: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-94"
     },
     {
-      "category": "refused",
-      "detail": "concat takes 2 dependencies here, the trace gives 3",
-      "result": "fail",
-      "step": null,
+      "result": "pass",
       "trace": "OT-95"
     },
     {
@@ -531,10 +392,7 @@
       "trace": "OT-96"
     },
     {
-      "category": "behavior",
-      "detail": "expected k1<-m: [[[\"PENDING\"],[\"DATA\",[7,8]]]]; k2<-z: [[[\"PENDING\"],[\"DATA\",[0,[7,8]]]]]; k3<-w: [[[\"PENDING\"],[\"RESOLVED\"]]]; k4<-d: [[[\"PENDING\"],[\"DATA\",[0,[7,8]]]]] got k1<-m: [[[\"PENDING\"],[\"DATA\",[7,8]]]]; k2<-z: [[[\"PENDING\"],[\"DATA\",[0,[7,8]]]]]; k3<-w: [[[\"PENDING\"],[\"RESOLVED\"]]]; k4<-d: [[[\"PENDING\"],[\"DATA\",[0,[7,8]]]]]; k5<-r: [[[\"PENDING\"],[\"RESOLVED\"]]]; k6<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-97"
     },
     {
@@ -546,66 +404,41 @@
       "trace": "OT-99"
     },
     {
-      "category": "grouping",
-      "detail": "expected k3<-z3: [[[\"PENDING\"],[\"DATA\",[1,10]],[\"COMPLETE\"]]] got k3<-z3: [[[\"PENDING\"],[\"DATA\",[1,10]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 10,
+      "result": "pass",
       "trace": "OT-100"
     },
     {
-      "category": "behavior",
-      "detail": "expected k6<-z2: [[[\"PENDING\"],[\"DATA\",[1,10]],[\"COMPLETE\"]]] got k6<-z2: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 15,
+      "result": "pass",
       "trace": "OT-101"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got s4<-x2: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 14,
+      "result": "pass",
       "trace": "OT-102"
     },
     {
-      "category": "refused",
-      "detail": "concat takes 2 dependencies here, the trace gives 3",
-      "result": "fail",
-      "step": null,
+      "result": "pass",
       "trace": "OT-103"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got j<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-104"
     },
     {
-      "category": "refused",
       "detail": "map's Rust function returns a value; it cannot return no value",
-      "result": "fail",
-      "step": null,
+      "reason": "the package's language cannot carry a value of the trace",
+      "result": "not run",
       "trace": "OT-105"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-r: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"RESOLVED\"]]]; kt<-tp: [[[\"PENDING\"],[\"DATA\",1]]] got k<-r: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"INVALIDATE\"]]]; kt<-tp: [[[\"PENDING\"],[\"DATA\",1]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-106"
     },
     {
-      "category": "behavior",
-      "detail": "expected k1<-sa: [[[\"PENDING\"],[\"DATA\",\"A\"]]] got k1<-sa: [[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-107"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: b: its private state is not JSON",
-      "result": "fail",
-      "step": 10,
+      "result": "pass",
       "trace": "OT-108"
     },
     {
@@ -613,17 +446,11 @@
       "trace": "OT-109"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-110"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-z: [[[\"START\"],[\"DATA\",[1,2]],[\"COMPLETE\"]]] got k<-z: [[[\"START\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-111"
     },
     {
@@ -631,10 +458,7 @@
       "trace": "OT-112"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: b: its private state is not JSON",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-113"
     },
     {
@@ -642,10 +466,7 @@
       "trace": "OT-114"
     },
     {
-      "category": "refused",
-      "detail": "concat takes 2 dependencies here, the trace gives 3",
-      "result": "fail",
-      "step": null,
+      "result": "pass",
       "trace": "OT-115"
     },
     {
@@ -657,66 +478,39 @@
       "trace": "OT-117"
     },
     {
-      "category": "behavior",
-      "detail": "expected j1<-a1: [[[\"START\"],[\"COMPLETE\"]]] got j1<-a1: [[[\"START\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-118"
     },
     {
-      "category": "behavior",
-      "detail": "expected k3<-w1: [[[\"START\"],[\"DATA\",[1,2]],[\"COMPLETE\"]]] got k3<-w1: [[[\"START\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-119"
     },
     {
-      "category": "behavior",
-      "detail": "expected l1<-m2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l2<-w2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l3<-z2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l4<-d2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l5<-r2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]] got l1<-m2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l2<-w2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l3<-z2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l4<-d2: [[[\"PENDING\"],[\"ERROR\",\"EA\"]]]; l5<-r2: [[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 15,
+      "result": "pass",
       "trace": "OT-120"
     },
     {
-      "category": "behavior",
-      "detail": "expected k_w<-w: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]; kw<-lw: [[[\"PENDING\"],[\"DATA\",1]]] got k_w<-w: [[[\"PENDING\"],[\"ERROR\",\"boom\"]]]",
-      "result": "fail",
-      "step": 13,
+      "result": "pass",
       "trace": "OT-121"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: c: its private state is not JSON",
-      "result": "fail",
-      "step": 15,
+      "result": "pass",
       "trace": "OT-122"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: sa: its private state is not JSON",
-      "result": "fail",
-      "step": 32,
+      "result": "pass",
       "trace": "OT-123"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: z: its private state is not JSON",
-      "result": "fail",
-      "step": 27,
+      "result": "pass",
       "trace": "OT-124"
     },
     {
-      "category": "grouping",
-      "detail": "expected k_x<-x: [[[\"START\"],[\"DATA\",2],[\"DATA\",4],[\"DATA\",5]],[[\"PENDING\"],[\"DATA\",9]]] got k_x<-x: [[[\"START\"],[\"DATA\",2],[\"DATA\",4],[\"DATA\",5],[\"DATA\",9]]]",
-      "result": "fail",
-      "step": 17,
+      "result": "pass",
       "trace": "OT-125"
     },
     {
-      "category": "behavior",
-      "detail": "expected k_rc<-rc: [[[\"START\"],[\"ERROR\",\"EX\"]]] got k_rc<-rc: [[[\"START\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 9,
+      "result": "pass",
       "trace": "OT-126"
     },
     {
@@ -724,24 +518,15 @@
       "trace": "OT-127"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: c: its private state is not JSON",
-      "result": "fail",
-      "step": 24,
+      "result": "pass",
       "trace": "OT-128"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: z: its retained values are not JSON",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-129"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-r: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-130"
     },
     {
@@ -761,10 +546,7 @@
       "trace": "OT-134"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-m: [[[\"PENDING\"],[\"DATA\",[1]],[\"COMPLETE\"]]] got k<-m: [[[\"PENDING\"],[\"DATA\",[1]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-135"
     },
     {
@@ -772,80 +554,47 @@
       "trace": "OT-136"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-r: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2],[\"DATA\",3]]] got k<-r: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-137"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-z: [[[\"PENDING\"],[\"DATA\",[1,10]]]] got k<-z: [[[\"PENDING\"],[\"DATA\",[1,10]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-138"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: z: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-139"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-z: [[[\"PENDING\"],[\"DATA\",[7,20]]]] got k<-z: [[[\"PENDING\"],[\"DATA\",[7,20]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-140"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",3]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-141"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-open: [[[\"START\"],[\"DATA\",7]]] got k<-open: [[[\"START\"]]]",
-      "result": "fail",
-      "step": 0,
+      "result": "pass",
       "trace": "OT-142"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-143"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-open: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"COMPLETE\"]]] got k<-open: [[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-144"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-open: [[[\"PENDING\"],[\"DATA\",1]]] got k<-open: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-145"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-146"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-147"
     },
     {
@@ -857,198 +606,123 @@
       "trace": "OT-149"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-done: [[[\"START\"],[\"DATA\",7],[\"COMPLETE\"]]] got k<-done: [[[\"START\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-150"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"START\"],[\"DATA\",1],[\"DATA\",2],[\"DATA\",3]]] got k<-v: [[[\"START\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-151"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-152"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"DATA\",1]]] got k<-a: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-153"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-154"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-155"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-156"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-157"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-158"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-159"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-160"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-161"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-162"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-163"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-164"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-165"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-166"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-167"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",0]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-168"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2],[\"DATA\",3]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-169"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-170"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-171"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-172"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",2]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-173"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-174"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-175"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-176"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"DATA\",1]]] got k<-a: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-177"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-178"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-179"
     },
     {
@@ -1059,69 +733,50 @@
       "trace": "OT-180"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-181"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-182"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-183"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-184"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-185"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-186"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-187"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-188"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-189"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "category": "behavior",
+      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",0]]] got k<-a: [[[\"PENDING\"],[\"ERROR\",\"0\"]]]",
+      "result": "fail",
+      "step": 3,
       "trace": "OT-190"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-191"
     },
     {
@@ -1129,144 +784,94 @@
       "trace": "OT-192"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-193"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-194"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-195"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",[1,2]]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-196"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"DATA\",1]]] got k<-a: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-197"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"COMPLETE\"]]] got k<-v: [[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-198"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-199"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-200"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-201"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-202"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-203"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-204"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "category": "behavior",
+      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",0]]] got k<-a: [[[\"PENDING\"],[\"ERROR\",\"0\"]]]",
+      "result": "fail",
+      "step": 3,
       "trace": "OT-205"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-206"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"RESOLVED\"]]]; k<-b: [[[\"PENDING\"],[\"DATA\",1]]] got k<-a: [[[\"PENDING\"],[\"RESOLVED\"]]]; k<-b: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-207"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-open: [[[\"PENDING\"],[\"DATA\",1]]] got k<-open: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-208"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-v: [[[\"PENDING\"],[\"DATA\",1]]] got k<-v: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-209"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-210"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-211"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-212"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-213"
     },
     {
-      "detail": "pause is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-214"
     },
     {
@@ -1282,24 +887,15 @@
       "trace": "OT-217"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got k<-b: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-218"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",\"inner\"]]] got k<-a: [[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"ERROR\",\"inner\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-219"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\"]]]; k<-b: [[[\"PENDING\"],[\"DATA\",\"a2\"]]] got k<-a: [[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"B\\\"\"]]]; k<-b: [[[\"PENDING\"],[\"DATA\",\"a2\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-220"
     },
     {
@@ -1307,17 +903,11 @@
       "trace": "OT-221"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"n1\"]]] got k<-a: [[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"DATA\",\"n1\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-222"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"B\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",[\"viewB\",2]]],[[\"PENDING\"],[\"DATA\",\"B\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-223"
     },
     {
@@ -1329,17 +919,11 @@
       "trace": "OT-225"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-a: [[[\"PENDING\"],[\"DATA\",\"a2\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-226"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-227"
     },
     {
@@ -1351,24 +935,15 @@
       "trace": "OT-229"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-230"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-231"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-232"
     },
     {
@@ -1376,10 +951,7 @@
       "trace": "OT-233"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-234"
     },
     {
@@ -1395,31 +967,19 @@
       "trace": "OT-237"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",\"a3\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"B\\\"\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-238"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"b2\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 11,
+      "result": "pass",
       "trace": "OT-239"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",\"b\"]]] got k<-a: [[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"ERROR\",\"b\"]]]",
-      "result": "fail",
-      "step": 10,
+      "result": "pass",
       "trace": "OT-240"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"C\\\"\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-241"
     },
     {
@@ -1427,10 +987,7 @@
       "trace": "OT-242"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",\"b2\"]],[[\"PENDING\"],[\"DATA\",\"a2\"],[\"DATA\",\"a3\"]],[[\"PENDING\"],[\"DATA\",\"c2\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",\"b2\"]],[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"DATA\",\"a3\"]],[[\"PENDING\"],[\"DATA\",\"c2\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-243"
     },
     {
@@ -1442,17 +999,11 @@
       "trace": "OT-245"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-246"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-247"
     },
     {
@@ -1460,10 +1011,7 @@
       "trace": "OT-248"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"c1\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-249"
     },
     {
@@ -1475,17 +1023,11 @@
       "trace": "OT-251"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",\"b2\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"C\\\"\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-252"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"ERROR\",\"waiting\"]]] got k<-a: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]],[[\"PENDING\"],[\"ERROR\",\"waiting\"]]]",
-      "result": "fail",
-      "step": 9,
+      "result": "pass",
       "trace": "OT-253"
     },
     {
@@ -1501,17 +1043,11 @@
       "trace": "OT-256"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-257"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-258"
     },
     {
@@ -1531,10 +1067,7 @@
       "trace": "OT-262"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"ERROR\",\"outer\"]]] got k<-b: [[[\"PENDING\"],[\"DATA\",\"c2\"]],[[\"PENDING\"],[\"ERROR\",\"outer\"]]]",
-      "result": "fail",
-      "step": 9,
+      "result": "pass",
       "trace": "OT-263"
     },
     {
@@ -1550,17 +1083,11 @@
       "trace": "OT-266"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-267"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-268"
     },
     {
@@ -1604,10 +1131,7 @@
       "trace": "OT-278"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]]] got k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"inner\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-279"
     },
     {
@@ -1615,17 +1139,11 @@
       "trace": "OT-280"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-b: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"c1\"]]]; k<-log: [[[\"PENDING\"],[\"DATA\",\"C\"]]] got k<-b: [[[\"PENDING\"],[\"ERROR\",\"inner\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-281"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"X\\\"\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-282"
     },
     {
@@ -1633,24 +1151,15 @@
       "trace": "OT-283"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-284"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-285"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-286"
     },
     {
@@ -1674,10 +1183,7 @@
       "trace": "OT-291"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"X\\\"\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-292"
     },
     {
@@ -1685,38 +1191,23 @@
       "trace": "OT-293"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-294"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-295"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-296"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-297"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-298"
     },
     {
@@ -1740,10 +1231,7 @@
       "trace": "OT-303"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"X\\\"\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-304"
     },
     {
@@ -1755,38 +1243,23 @@
       "trace": "OT-306"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-307"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-308"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-309"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-310"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-311"
     },
     {
@@ -1810,10 +1283,7 @@
       "trace": "OT-316"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"the trace's callback throws on \\\"X\\\"\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-317"
     },
     {
@@ -1825,31 +1295,19 @@
       "trace": "OT-319"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-320"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-321"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-322"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-323"
     },
     {
@@ -1861,10 +1319,7 @@
       "trace": "OT-325"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-326"
     },
     {
@@ -1888,10 +1343,7 @@
       "trace": "OT-331"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"b2\"]],[[\"PENDING\"],[\"DATA\",\"c1\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-332"
     },
     {
@@ -1899,17 +1351,11 @@
       "trace": "OT-333"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-334"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-335"
     },
     {
@@ -1937,38 +1383,23 @@
       "trace": "OT-341"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-log: [[[\"PENDING\"],[\"DATA\",\"A\"]]]; k<-x: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-342"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"n1\"]]] got k<-a: [[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"DATA\",\"n1\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-343"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"DATA\",\"a2\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-344"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"COMPLETE\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-345"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]]]; k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]; k<-c: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]; k<-b: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]; k<-c: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-346"
     },
     {
@@ -1976,31 +1407,19 @@
       "trace": "OT-347"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-348"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-349"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-350"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-351"
     },
     {
@@ -2036,10 +1455,7 @@
       "trace": "OT-359"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"a1\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-360"
     },
     {
@@ -2063,10 +1479,7 @@
       "trace": "OT-365"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-366"
     },
     {
@@ -2074,24 +1487,15 @@
       "trace": "OT-367"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-368"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-369"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-370"
     },
     {
@@ -2099,10 +1503,7 @@
       "trace": "OT-371"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-log: [[[\"PENDING\"],[\"DATA\",\"A\"]],[[\"PENDING\"],[\"DATA\",\"B\"]]]; k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"a1\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]]] got k<-log: [[[\"PENDING\"],[\"DATA\",\"A\"]]]; k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-372"
     },
     {
@@ -2118,17 +1519,11 @@
       "trace": "OT-375"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-376"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-377"
     },
     {
@@ -2148,10 +1543,7 @@
       "trace": "OT-381"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"a1\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-382"
     },
     {
@@ -2171,38 +1563,23 @@
       "trace": "OT-386"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: a: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-387"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]]] got k<-a: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",\"a2\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-388"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-a: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]]; k<-b: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"b1\"]]] got k<-a: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]]; k<-b: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-389"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-a: [[[\"PENDING\"],[\"DATA\",\"d1\"]]]; late<-a: [[[\"PENDING\"],[\"DATA\",\"d1\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-390"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-391"
     },
     {
@@ -2242,24 +1619,15 @@
       "trace": "OT-400"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-401"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-402"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-403"
     },
     {
@@ -2279,10 +1647,7 @@
       "trace": "OT-407"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-408"
     },
     {
@@ -2298,10 +1663,7 @@
       "trace": "OT-411"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",\"p1\"]],[[\"PENDING\"],[\"DATA\",\"p2\"],[\"DATA\",\"p3\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",\"p1\"]],[[\"PENDING\"],[\"DATA\",\"p2\"]],[[\"PENDING\"],[\"DATA\",\"p3\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-412"
     },
     {
@@ -2377,115 +1739,67 @@
       "trace": "OT-430"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-431"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-432"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-433"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-434"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-435"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-436"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-437"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-438"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-439"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-440"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-441"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-442"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-443"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-444"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-445"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-446"
     },
     {
@@ -2509,10 +1823,7 @@
       "trace": "OT-451"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-452"
     },
     {
@@ -2520,10 +1831,7 @@
       "trace": "OT-453"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",2],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-454"
     },
     {
@@ -2531,10 +1839,7 @@
       "trace": "OT-455"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-456"
     },
     {
@@ -2542,115 +1847,67 @@
       "trace": "OT-457"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got j<-y: [[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 10,
+      "result": "pass",
       "trace": "OT-458"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-459"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-460"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-461"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-462"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-463"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-464"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-465"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-466"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-467"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-468"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-469"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-470"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-471"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-472"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-473"
     },
     {
@@ -2670,10 +1927,7 @@
       "trace": "OT-477"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-478"
     },
     {
@@ -2681,10 +1935,7 @@
       "trace": "OT-479"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"DATA\",2]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-480"
     },
     {
@@ -2692,45 +1943,27 @@
       "trace": "OT-481"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",3]]] got j<-y: [[[\"PENDING\"],[\"DATA\",2]]]; k<-x: [[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 11,
+      "result": "pass",
       "trace": "OT-482"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-483"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-484"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-485"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-486"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-487"
     },
     {
@@ -2738,10 +1971,7 @@
       "trace": "OT-488"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-489"
     },
     {
@@ -2753,17 +1983,11 @@
       "trace": "OT-491"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-492"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"RESOLVED\"]]] got j<-y: [[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-493"
     },
     {
@@ -2775,73 +1999,43 @@
       "trace": "OT-495"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-x: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-496"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"INVALIDATE\"]]] got ",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-497"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-x: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-498"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-499"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]] got k<-x: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-500"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-501"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-502"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-503"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"DATA\",[]]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-504"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",[2]]]] got k<-x: [[[\"PENDING\"],[\"DATA\",[2]]],[[\"PENDING\"],[\"DATA\",[]]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-505"
     },
     {
@@ -2853,17 +2047,11 @@
       "trace": "OT-507"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",[1,2]],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",[1,2]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-508"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",[1]]]] got j<-y: [[[\"PENDING\"],[\"DATA\",[]]]]; k<-x: [[[\"PENDING\"],[\"DATA\",[1]]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-509"
     },
     {
@@ -2875,115 +2063,67 @@
       "trace": "OT-511"
     },
     {
-      "category": "error",
-      "detail": "no node x",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-512"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",[1]]]] got j<-y: [[[\"PENDING\"],[\"DATA\",[]]]]; k<-x: [[[\"PENDING\"],[\"DATA\",[1]]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-513"
     },
     {
-      "category": "error",
-      "detail": "no node x",
-      "result": "fail",
-      "step": 7,
+      "result": "pass",
       "trace": "OT-514"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-515"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-516"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-517"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got j<-y: [[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-518"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-519"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got j<-y: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-520"
     },
     {
-      "category": "behavior",
-      "detail": "expected early<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]]; k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got early<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]; k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-521"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 6,
+      "result": "pass",
       "trace": "OT-522"
     },
     {
-      "category": "error",
-      "detail": "no node x",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-523"
     },
     {
-      "category": "error",
-      "detail": "no node x",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-524"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-525"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"START\"],[\"DATA\",1],[\"COMPLETE\"]]] got k<-x: [[[\"START\"]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-526"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"START\"],[\"DATA\",1],[\"COMPLETE\"]]] got k<-x: [[[\"START\"],[\"DATA\",1]]]",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-527"
     },
     {
@@ -2995,31 +2135,19 @@
       "trace": "OT-529"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"START\"],[\"ERROR\",\"bad\"]]] got j<-y: [[[\"START\"],[\"DATA\",1],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-530"
     },
     {
-      "category": "behavior",
-      "detail": "expected i<-z: [[[\"START\"]]] got i<-z: [[[\"START\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-531"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-532"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1],[\"DATA\",2],[\"DATA\",3]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-533"
     },
     {
@@ -3027,66 +2155,39 @@
       "trace": "OT-534"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"START\"],[\"DATA\",1],[\"DATA\",2],[\"DATA\",3]]] got k<-x: [[[\"START\"],[\"DATA\",3]]]",
-      "result": "fail",
-      "step": 0,
+      "result": "pass",
       "trace": "OT-535"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-536"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 3,
+      "result": "pass",
       "trace": "OT-537"
     },
     {
-      "category": "error",
-      "detail": "no node x",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-538"
     },
     {
-      "category": "error",
-      "detail": "no node x",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-539"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"COMPLETE\"]]] got j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-540"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"COMPLETE\"]]] got j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-541"
     },
     {
-      "category": "grouping",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",[2]],[\"COMPLETE\"]]] got j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"DATA\",[2]]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-542"
     },
     {
-      "category": "behavior",
-      "detail": "expected j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"COMPLETE\"]]] got j<-y: [[[\"PENDING\"],[\"INVALIDATE\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-543"
     },
     {
@@ -3094,17 +2195,11 @@
       "trace": "OT-544"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"bad\"]]] got k<-x: [[[\"PENDING\"],[\"INVALIDATE\"]],[[\"PENDING\"],[\"ERROR\",\"bad\"]]]",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-545"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"COMPLETE\"]]]; late<-x: [[[\"PENDING\"],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]; late<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-546"
     },
     {
@@ -3112,10 +2207,7 @@
       "trace": "OT-547"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"COMPLETE\"]]]; late<-x: [[[\"PENDING\"],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"COMPLETE\"]]]; late<-x: [[[\"PENDING\"],[\"DATA\",2]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 8,
+      "result": "pass",
       "trace": "OT-548"
     },
     {
@@ -3127,17 +2219,11 @@
       "trace": "OT-550"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout\"]]] got k<-x: [[[\"PENDING\"],[\"ERROR\",\"timeout: no value within 100ms\"]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-551"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",1]],[[\"PENDING\"],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",1]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-552"
     },
     {
@@ -3145,10 +2231,7 @@
       "trace": "OT-553"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"DATA\",1]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-554"
     },
     {
@@ -3156,24 +2239,15 @@
       "trace": "OT-555"
     },
     {
-      "category": "behavior",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",3],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-556"
     },
     {
-      "category": "grouping",
-      "detail": "expected k<-x: [[[\"PENDING\"],[\"DATA\",3],[\"COMPLETE\"]]] got k<-x: [[[\"PENDING\"],[\"DATA\",3]],[[\"PENDING\"],[\"COMPLETE\"]]]",
-      "result": "fail",
-      "step": 1,
+      "result": "pass",
       "trace": "OT-557"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]]]",
-      "result": "fail",
-      "step": 2,
+      "result": "pass",
       "trace": "OT-558"
     },
     {
@@ -3185,869 +2259,582 @@
       "trace": "OT-560"
     },
     {
-      "category": "behavior",
-      "detail": "expected  got k<-x: [[[\"PENDING\"],[\"DATA\",[]]]]",
-      "result": "fail",
-      "step": 4,
+      "result": "pass",
       "trace": "OT-561"
     },
     {
-      "category": "error",
-      "detail": "capture: not restorable: x: its private state is not JSON",
-      "result": "fail",
-      "step": 5,
+      "result": "pass",
       "trace": "OT-562"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-563"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-564"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-565"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-566"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-567"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-568"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-569"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-570"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-571"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-572"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-573"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-574"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-575"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-576"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-577"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-578"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-579"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-580"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-581"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-582"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-583"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-584"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-585"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-586"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-587"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-588"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-589"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-590"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-591"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-592"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-593"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-594"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-595"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-596"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-597"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-598"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-599"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-600"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-601"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-602"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-603"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-604"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-605"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-606"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-607"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-608"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-609"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-610"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-611"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-612"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-613"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-614"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-615"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-616"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-617"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-618"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-619"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-620"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-621"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-622"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-623"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-624"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-625"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-626"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-627"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-628"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-629"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-630"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-631"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-632"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-633"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-634"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-635"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-636"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-637"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-638"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-639"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-640"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-641"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-642"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "category": "behavior",
+      "detail": "expected k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"r1\"]]]; l<-log: [[[\"PENDING\"],[\"DATA\",0]]] got k<-x: [[[\"PENDING\"],[\"RESOLVED\"]],[[\"PENDING\"],[\"DATA\",\"r1\"]]]; l<-log: [[[\"PENDING\"],[\"DATA\",\"0\"]]]",
+      "result": "fail",
+      "step": 6,
       "trace": "OT-643"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-644"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-645"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-646"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-647"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-648"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-649"
     },
     {
-      "detail": "repeat is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-650"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-651"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-652"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-653"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-654"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-655"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-656"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-657"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-658"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-659"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-660"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-661"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-662"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-663"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-664"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-665"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-666"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-667"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-668"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-669"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-670"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-671"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-672"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-673"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-674"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-675"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-676"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-677"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-678"
     },
     {
-      "detail": "retry is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-679"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-680"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-681"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-682"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-683"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-684"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-685"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-686"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-687"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-688"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-689"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-690"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-691"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-692"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-693"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-694"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-695"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-696"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-697"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-698"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-699"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-700"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-701"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-702"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-703"
     },
     {
-      "detail": "latestAsync is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "result": "pass",
       "trace": "OT-704"
     },
     {
@@ -4079,9 +2866,10 @@
       "trace": "OT-708"
     },
     {
-      "detail": "catchError is not shipped",
-      "reason": "the package does not ship an operator of the trace",
-      "result": "not run",
+      "category": "refused",
+      "detail": "a Rust handler returns a Node; it cannot return what returnsOn gives",
+      "result": "fail",
+      "step": null,
       "trace": "OT-709"
     }
   ],
@@ -4123,13 +2911,18 @@
     "delay",
     "bufferTime",
     "timeout",
-    "valve"
+    "valve",
+    "pause",
+    "catchError",
+    "retry",
+    "repeat",
+    "latestAsync"
   ],
-  "source_revision": "5dfba0b69212b40f1dfd70b0b06e48deb583ba46",
+  "source_revision": "0e4a9aefb967fc77735dcd60f71c95bf5b8c5161+uncommitted",
   "totals": {
-    "fail": 290,
-    "not_run": 183,
-    "pass": 235,
+    "fail": 9,
+    "not_run": 2,
+    "pass": 697,
     "traces": 708
   }
 }

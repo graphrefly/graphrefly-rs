@@ -13,19 +13,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use graphrefly::{
-    audit, audit_time, buffer, buffer_count, buffer_time, combine, concat, concat_map, debounce,
-    delay, distinct_until_changed, element_at, empty, exhaust_map, filter, find, first, first_any,
-    first_sync_value_from, from_cron, from_cron_with_options, from_fs_watch,
-    from_fs_watch_with_options, from_git_hook, from_git_hook_with_options, from_http, from_iter,
-    from_process, from_sse, from_sse_with_options, from_timer, from_webhook,
-    from_webhook_with_options, from_websocket, future_local, graph, interval, last, last_any, map,
-    matches_cron, merge_map, merge_map_with_options, never, of, on_first_data, on_first_data_where,
-    pairwise, parse_cron, race, reduce, repeat, rescue, run_process, sample, scan, settle,
-    settle_by, single_sync_value_from, skip, stream_local, switch_map, take, take_until,
-    take_while, tap, throttle, throw_error, timeout, timer, valve, with_latest_from, zip,
-    CronInstant, CronTick, EnvironmentDrivers, FromCronOptions, FromFsWatchOptions,
-    FromGitHookOptions, FsEvent, FsEventKind, GitEvent, GraphNodeOpts, GraphOptions, HttpRequest,
-    HttpResponse, HttpStreamDriverEvent, HttpStreamHead, LocalAsyncDriver, LocalHttpDriver,
+    audit_time, buffer, buffer_count, buffer_time, concat, concat_map, debounce, delay,
+    distinct_until_changed, empty, exhaust_map, filter, first, first_sync_value_from, from_cron,
+    from_cron_with_options, from_fs_watch, from_fs_watch_with_options, from_git_hook,
+    from_git_hook_with_options, from_http, from_iter, from_process, from_sse,
+    from_sse_with_options, from_timer, from_webhook, from_webhook_with_options, from_websocket,
+    future_local, graph, interval, last, map, matches_cron, merge_map, merge_map_with_options,
+    never, of, pairwise, parse_cron, race, reduce, run_process, sample, scan,
+    single_sync_value_from, skip, stream_local, switch_map, take, take_until, take_while, tap,
+    throttle, throw_error, timeout, timer, valve, with_latest_from, zip, CronInstant, CronTick,
+    EnvironmentDrivers, FromCronOptions, FromFsWatchOptions, FromGitHookOptions, FsEvent,
+    FsEventKind, GitEvent, GraphNodeOpts, GraphOptions, HttpRequest, HttpResponse,
+    HttpStreamDriverEvent, HttpStreamHead, LocalAsyncDriver, LocalHttpDriver,
     LocalHttpStreamDriver, LocalProcessDriver, LocalSseDriver, LocalWebSocketDriver,
     LocalWebhookDriver, MergeMapOptions, Message, Node, Operator, ProcessCommand, ProcessResult,
     SseDriverEvent, SseEvent, SseRequest, SyncValueFromError, WebSocketDriverEvent, WebSocketEvent,
@@ -1032,32 +1031,38 @@ fn cron_parser_supports_lists_ranges_steps_and_matching() {
 
 #[test]
 fn from_cron_emits_once_per_matching_minute_and_cleans_up_driver_interval() {
+    // The graph clock, in milliseconds since the Unix epoch (graphrefly-rs:D19 (8)):
+    // Monday 2026-03-30 08:30:00 UTC twice, 08:31, then the next two Mondays at 08:30.
+    const MONDAY_0830: u64 = 1_774_859_400_000;
+    const WEEK_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+    let times = Rc::new(RefCell::new(VecDeque::from([
+        MONDAY_0830,
+        MONDAY_0830 + 1_000,
+        MONDAY_0830 + 60_000,
+        MONDAY_0830 + WEEK_MS,
+        MONDAY_0830 + 2 * WEEK_MS,
+    ])));
+    let clock_times = times.clone();
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
-        environment: EnvironmentDrivers::new().with_local_async(driver.clone()),
+        environment: EnvironmentDrivers::new()
+            .with_local_async(driver.clone())
+            .with_clock(move || {
+                clock_times
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("test cron clock reading")
+            }),
         ..GraphOptions::default()
     });
-    let ticks = Rc::new(RefCell::new(VecDeque::from([
-        CronTick::new(CronInstant::new(2026, 3, 30, 8, 30, 1), "100"),
-        CronTick::new(CronInstant::new(2026, 3, 30, 8, 30, 1), "101"),
-        CronTick::new(CronInstant::new(2026, 3, 30, 8, 31, 1), "102"),
-        CronTick::new(CronInstant::new(2026, 4, 6, 8, 30, 1), "103"),
-        CronTick::new(CronInstant::new(2026, 4, 13, 8, 30, 1), "104"),
-    ])));
-    let now_ticks = ticks.clone();
+    let ns = |ms: u64| (u128::from(ms) * 1_000_000).to_string();
     let cron = g.init_node(
-        from_cron_with_options(
-            "30 8 * * 1",
-            FromCronOptions {
-                tick_ms: 1_000,
-                now: Some(Rc::new(move || {
-                    now_ticks.borrow_mut().pop_front().expect("test cron tick")
-                })),
-            },
-        ),
+        from_cron_with_options("30 8 * * 1", FromCronOptions { tick_ms: 1_000 }),
         vec![],
         GraphNodeOpts::named("cron"),
     );
+    let instants = Rc::new(RefCell::new(Vec::<CronInstant>::new()));
+    let instants_sink = instants.clone();
     let seen = Rc::new(RefCell::new(Vec::<String>::new()));
     let seen_sink = seen.clone();
     let unsubscribe =
@@ -1066,6 +1071,7 @@ fn from_cron_emits_once_per_matching_minute_and_cleans_up_driver_interval() {
                 if let Message::Data(value) = msg {
                     if let Some(tick) = value.as_ref().downcast_ref::<CronTick>() {
                         seen_sink.borrow_mut().push(tick.timestamp_ns.clone());
+                        instants_sink.borrow_mut().push(tick.instant);
                     }
                 }
             };
@@ -1074,11 +1080,21 @@ fn from_cron_emits_once_per_matching_minute_and_cleans_up_driver_interval() {
             }
         });
 
-    assert_eq!(*seen.borrow(), vec!["100".to_owned()]);
+    assert_eq!(*seen.borrow(), vec![ns(MONDAY_0830)]);
     driver.tick_intervals();
     driver.tick_intervals();
     driver.tick_intervals();
-    assert_eq!(*seen.borrow(), vec!["100".to_owned(), "103".to_owned()]);
+    assert_eq!(
+        *seen.borrow(),
+        vec![ns(MONDAY_0830), ns(MONDAY_0830 + WEEK_MS)]
+    );
+    assert_eq!(
+        *instants.borrow(),
+        vec![
+            CronInstant::new(2026, 3, 30, 8, 30, 1),
+            CronInstant::new(2026, 4, 6, 8, 30, 1),
+        ]
+    );
     assert_eq!(
         driver
             .intervals
@@ -1108,7 +1124,11 @@ fn from_cron_emits_once_per_matching_minute_and_cleans_up_driver_interval() {
         0
     );
     driver.tick_intervals();
-    assert_eq!(*seen.borrow(), vec!["100".to_owned(), "103".to_owned()]);
+    assert_eq!(
+        *seen.borrow(),
+        vec![ns(MONDAY_0830), ns(MONDAY_0830 + WEEK_MS)]
+    );
+    assert_eq!(times.borrow().len(), 1, "the closed source reads no clock");
 }
 
 #[test]
@@ -1375,7 +1395,11 @@ fn time_helpers_cancel_armed_clock_on_unsubscribe() {
     });
 
     let src = g.state_empty::<i32>();
-    let timed = timeout(&src, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let timeout_seen = Rc::new(RefCell::new(Vec::<String>::new()));
     let timeout_sink = timeout_seen.clone();
     let unsubscribe =
@@ -1414,7 +1438,11 @@ fn time_helpers_cancel_armed_clock_on_unsubscribe() {
     assert!(timeout_seen.borrow().is_empty());
 
     let src = g.state_empty::<i32>();
-    let buffered = buffer_time(&src, 10);
+    let buffered = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let buffer_seen = Rc::new(RefCell::new(Vec::<String>::new()));
     let buffer_sink = buffer_seen.clone();
     let unsubscribe =
@@ -2473,11 +2501,11 @@ fn time_operators_compose_over_graph_scoped_timer_helpers() {
     assert!(delayed_seen.borrow().is_empty());
     assert_eq!(driver.sleepers.borrow().len(), 2);
     assert!(
-        graphrefly::topology::snapshot(&g)
+        !graphrefly::topology::snapshot(&g)
             .nodes
             .iter()
             .any(|n| n.factory == "timer"),
-        "time operators should expose pending helper timer nodes through describe discovery"
+        "time operators run their graph's driver timers, not helper timer nodes (D19)"
     );
     driver.fire_sleepers();
     assert_eq!(
@@ -2547,27 +2575,12 @@ fn time_operators_compose_over_graph_scoped_timer_helpers() {
     assert!(factories.contains(&"debounce".to_owned()));
     assert!(factories.contains(&"throttle".to_owned()));
     assert!(factories.contains(&"auditTime".to_owned()));
-
-    let audit_src = g.state_empty::<i32>();
-    let notifier = g.state_empty::<()>();
-    let _audit = g.init_node(
-        audit::<i32, ()>({
-            let notifier = notifier.clone();
-            move |_| notifier.node().clone()
-        }),
-        vec![audit_src.erased()],
-        GraphNodeOpts::named("audit"),
-    );
-    let audit_factories = graphrefly::topology::snapshot(&g)
-        .nodes
-        .into_iter()
-        .map(|n| n.factory)
-        .collect::<Vec<_>>();
-    assert!(audit_factories.contains(&"audit".to_owned()));
 }
 
 #[test]
-fn throttle_waits_for_open_window_before_source_complete() {
+fn throttle_completes_with_its_source_without_waiting_for_the_window() {
+    // O-throttle, O-common@2: the source's COMPLETE ends throttle at once; the DATA it
+    // sent anyway in that wave is an array of its own, and no window holds the end.
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
         environment: EnvironmentDrivers::new().with_local_async(driver.clone()),
@@ -2591,24 +2604,25 @@ fn throttle_waits_for_open_window_before_source_complete() {
     .unwrap();
 
     assert_eq!(*data.borrow(), vec![1]);
-    assert_eq!(
-        *seen.borrow(),
-        vec!["DATA"],
-        "throttle is exhaustMap-shaped: source COMPLETE waits for the live window dep"
-    );
-    assert_eq!(throttled.status().cache, graphrefly::CacheStatus::Ready);
-
-    driver.fire_sleepers();
-
     assert_eq!(*seen.borrow(), vec!["DATA", "COMPLETE"]);
     assert_eq!(
         throttled.status().output,
         graphrefly::OutputStatus::Completed
     );
+    assert_eq!(
+        driver
+            .sleepers
+            .borrow()
+            .iter()
+            .filter(|s| s.active.get())
+            .count(),
+        0,
+        "the end cancels the running window"
+    );
 }
 
 #[test]
-fn throttle_reactivation_starts_a_new_lifetime_on_the_completed_snapshot() {
+fn throttle_reactivation_starts_a_new_lifetime_on_the_source_snapshot() {
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
         environment: EnvironmentDrivers::new().with_local_async(driver.clone()),
@@ -2642,13 +2656,7 @@ fn throttle_reactivation_starts_a_new_lifetime_on_the_completed_snapshot() {
             }
         });
 
-    g.batch(|| -> Result<_, ()> {
-        src.set(1i32);
-        src.complete();
-
-        Ok(())
-    })
-    .unwrap();
+    src.set(1i32);
     assert_eq!(*first_events.borrow(), vec!["DATA:1"]);
     unsubscribe();
 
@@ -2680,19 +2688,18 @@ fn throttle_reactivation_starts_a_new_lifetime_on_the_completed_snapshot() {
             }
         });
 
-    // R-lifetime@2: deactivation dropped the private state, so the new lifetime runs
-    // on the completed source's snapshot and its leading DATA goes out again.
+    // R-lifetime@2: deactivation dropped the window, so the new lifetime runs on the
+    // source's snapshot and its leading DATA goes out again.
     assert_eq!(*second_events.borrow(), vec!["DATA:1"]);
-    driver.fire_sleepers();
+    src.set(2);
     assert_eq!(
         *second_events.borrow(),
-        vec!["DATA:1", "COMPLETE"],
-        "the new lifetime's timer closes the completion window"
+        vec!["DATA:1"],
+        "the new lifetime's window drops what comes in it"
     );
-    assert_eq!(
-        throttled.status().output,
-        graphrefly::OutputStatus::Completed
-    );
+    driver.fire_sleepers();
+    src.set(3);
+    assert_eq!(*second_events.borrow(), vec!["DATA:1", "DATA:3"]);
 }
 
 #[test]
@@ -2720,7 +2727,7 @@ fn audit_time_flushes_pending_value_on_source_complete() {
 }
 
 #[test]
-fn audit_flushes_same_wave_source_data_before_complete() {
+fn audit_time_flushes_same_wave_source_data_with_complete() {
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
         environment: EnvironmentDrivers::new().with_local_async(driver),
@@ -2748,115 +2755,6 @@ fn audit_flushes_same_wave_source_data_before_complete() {
 }
 
 #[test]
-fn audit_same_wave_notifier_close_uses_pre_wave_latest() {
-    let g = graph();
-    let src = g.state_empty::<i32>();
-    let notifier = g.state_empty::<()>();
-    let audited = g.init_node(
-        audit::<i32, ()>({
-            let notifier = notifier.clone();
-            move |_| notifier.node().clone()
-        }),
-        vec![src.erased()],
-        GraphNodeOpts::named("audit_same_wave_close"),
-    );
-    let data = collect_data(&audited);
-
-    src.set(1);
-    g.batch(|| -> Result<_, ()> {
-        notifier.set(());
-        src.set(2);
-
-        Ok(())
-    })
-    .unwrap();
-    assert_eq!(
-        *data.borrow(),
-        vec![1],
-        "a notifier close should flush the old window before same-wave source DATA opens a new one"
-    );
-
-    notifier.set(());
-    assert_eq!(*data.borrow(), vec![1, 2]);
-}
-
-#[test]
-fn audit_same_wave_reopen_only_suppresses_the_closed_notifier() {
-    let g = graph();
-    let src = g.state_empty::<i32>();
-    let old_notifier = g.state_empty::<()>();
-    let ready_notifier = g.state(());
-    let audited = g.init_node(
-        audit::<i32, ()>({
-            let old_notifier = old_notifier.clone();
-            let ready_notifier = ready_notifier.clone();
-            move |v| {
-                if *v == 1 {
-                    old_notifier.node().clone()
-                } else {
-                    ready_notifier.node().clone()
-                }
-            }
-        }),
-        vec![src.erased()],
-        GraphNodeOpts::named("audit_reopen_ready_notifier"),
-    );
-    let data = collect_data(&audited);
-
-    src.set(1);
-    g.batch(|| -> Result<_, ()> {
-        old_notifier.set(());
-        src.set(2);
-
-        Ok(())
-    })
-    .unwrap();
-
-    assert_eq!(
-        *data.borrow(),
-        vec![1, 2],
-        "only the old notifier's cached close is suppressed; a different ready notifier closes immediately"
-    );
-}
-
-#[test]
-fn audit_selector_panic_errors_and_seals_output() {
-    let g = graph();
-    let src = g.state_empty::<i32>();
-    let notifier = g.state_empty::<()>();
-    let audited = g.init_node(
-        audit::<i32, ()>({
-            let notifier = notifier.clone();
-            move |v| {
-                assert!(*v != 2, "audit selector boom");
-                notifier.node().clone()
-            }
-        }),
-        vec![src.erased()],
-        GraphNodeOpts::named("audit_selector_panic"),
-    );
-    let shapes = collect_shapes::<i32>(&audited);
-    let data = collect_data(&audited);
-
-    src.set(1);
-    notifier.set(());
-    src.set(2);
-
-    assert_eq!(audited.status().output, graphrefly::OutputStatus::Errored);
-    assert_eq!(*data.borrow(), vec![1]);
-    assert_eq!(*shapes.borrow(), vec!["DATA", "ERROR"]);
-
-    let after_error = shapes.borrow().len();
-    src.set(3);
-    notifier.set(());
-    assert_eq!(
-        shapes.borrow().len(),
-        after_error,
-        "terminal audit output should be sealed after selector panic"
-    );
-}
-
-#[test]
 fn timeout_arms_on_subscribe_resets_and_cleans_up() {
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
@@ -2864,7 +2762,11 @@ fn timeout_arms_on_subscribe_resets_and_cleans_up() {
         ..GraphOptions::default()
     });
     let src = g.state_empty::<i32>();
-    let timed = timeout(&src, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let seen = collect_shapes::<i32>(&timed);
     let data = collect_data(&timed);
 
@@ -2887,7 +2789,11 @@ fn timeout_arms_on_subscribe_resets_and_cleans_up() {
     assert_eq!(*seen.borrow(), vec!["DATA", "DATA", "ERROR"]);
 
     let src = g.state_empty::<i32>();
-    let completing = timeout(&src, 10);
+    let completing = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let completing_seen = collect_shapes::<i32>(&completing);
     g.batch(|| -> Result<_, ()> {
         src.set(3i32);
@@ -2913,7 +2819,11 @@ fn timeout_cached_source_forwards_cached_value_then_times_out_after_deadline() {
         ..GraphOptions::default()
     });
     let src = g.state(5i32);
-    let timed = timeout(&src, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let seen = collect_shapes::<i32>(&timed);
     let data = collect_data(&timed);
 
@@ -2948,7 +2858,11 @@ fn timeout_propagates_source_error_and_missing_driver_error() {
         ..GraphOptions::default()
     });
     let src = g.state_empty::<i32>();
-    let timed = timeout(&src, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let seen = collect_shapes::<i32>(&timed);
 
     src.error("source failed");
@@ -2962,27 +2876,40 @@ fn timeout_propagates_source_error_and_missing_driver_error() {
 
     let g = graph();
     let src = g.state_empty::<i32>();
-    let missing = timeout(&src, 10);
+    let missing = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     assert_eq!(*collect_shapes::<i32>(&missing).borrow(), vec!["ERROR"]);
 
     let cached_src = g.state(5i32);
-    let missing = timeout(&cached_src, 10);
+    let missing = g.init_node(
+        timeout::<i32>(10),
+        vec![cached_src.erased()],
+        GraphNodeOpts::default(),
+    );
     assert_eq!(
         *collect_shapes::<i32>(&missing).borrow(),
         vec!["ERROR"],
-        "D114 subscribe-armed timeout must activate the clock before cached source DATA"
+        "timeout needs its deadline at activation, before the cached source DATA"
     );
 }
 
 #[test]
-fn timeout_same_wave_data_then_error_forwards_data_then_error_and_clears_timer() {
+fn timeout_same_wave_data_then_error_ends_with_the_error_alone_and_clears_timer() {
+    // O-common@2: an input's ERROR ends the operator without that wave's DATA.
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
         environment: EnvironmentDrivers::new().with_local_async(driver.clone()),
         ..GraphOptions::default()
     });
     let src = g.state_empty::<i32>();
-    let timed = timeout(&src, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let seen = collect_shapes::<i32>(&timed);
     let data = collect_data(&timed);
 
@@ -2994,8 +2921,8 @@ fn timeout_same_wave_data_then_error_forwards_data_then_error_and_clears_timer()
     })
     .unwrap();
 
-    assert_eq!(*data.borrow(), vec![7]);
-    assert_eq!(*seen.borrow(), vec!["DATA", "ERROR"]);
+    assert!(data.borrow().is_empty());
+    assert_eq!(*seen.borrow(), vec!["ERROR"]);
     assert_eq!(
         driver
             .sleepers
@@ -3004,32 +2931,38 @@ fn timeout_same_wave_data_then_error_forwards_data_then_error_and_clears_timer()
             .filter(|s| s.active.get())
             .count(),
         0,
-        "source ERROR should clear the helper timer after same-wave DATA is forwarded"
+        "source ERROR should clear the deadline"
     );
     driver.fire_sleepers();
-    assert_eq!(*seen.borrow(), vec!["DATA", "ERROR"]);
+    assert_eq!(*seen.borrow(), vec!["ERROR"]);
 }
 
 #[test]
-fn buffer_time_flushes_empty_windows_values_and_terminal_remainder() {
+fn buffer_time_skips_empty_windows_and_flushes_values_and_terminal_remainder() {
+    // O-bufferTime: an empty window sends nothing; the COMPLETE sends a nonempty tail
+    // in its own array.
     let driver = Rc::new(ManualDriver::default());
     let g = graphrefly::graph_opts(GraphOptions {
         environment: EnvironmentDrivers::new().with_local_async(driver.clone()),
         ..GraphOptions::default()
     });
     let src = g.state_empty::<i32>();
-    let buffered = buffer_time(&src, 10);
+    let buffered = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let data = collect_data(&buffered);
     let seen = collect_shapes::<Vec<i32>>(&buffered);
 
     assert_eq!(driver.intervals.borrow().len(), 1);
     driver.tick_intervals();
-    assert_eq!(*data.borrow(), vec![Vec::<i32>::new()]);
+    assert!(data.borrow().is_empty());
 
     src.set(1);
     src.set(2);
     driver.tick_intervals();
-    assert_eq!(*data.borrow(), vec![Vec::<i32>::new(), vec![1, 2]]);
+    assert_eq!(*data.borrow(), vec![vec![1, 2]]);
 
     g.batch(|| -> Result<_, ()> {
         src.set(3i32);
@@ -3038,13 +2971,13 @@ fn buffer_time_flushes_empty_windows_values_and_terminal_remainder() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(*data.borrow(), vec![Vec::<i32>::new(), vec![1, 2], vec![3]]);
-    assert_eq!(*seen.borrow(), vec!["DATA", "DATA", "DATA", "COMPLETE"]);
+    assert_eq!(*data.borrow(), vec![vec![1, 2], vec![3]]);
+    assert_eq!(*seen.borrow(), vec!["DATA", "DATA", "COMPLETE"]);
     driver.tick_intervals();
     assert_eq!(
         *seen.borrow(),
-        vec!["DATA", "DATA", "DATA", "COMPLETE"],
-        "source COMPLETE should remove the helper interval"
+        vec!["DATA", "DATA", "COMPLETE"],
+        "source COMPLETE should cancel the windows"
     );
 }
 
@@ -3056,7 +2989,11 @@ fn buffer_time_cached_source_buffers_initial_value_and_flushes_on_first_tick() {
         ..GraphOptions::default()
     });
     let src = g.state(5i32);
-    let buffered = buffer_time(&src, 10);
+    let buffered = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let data = collect_data(&buffered);
 
     assert!(data.borrow().is_empty());
@@ -3076,7 +3013,7 @@ fn buffer_time_cached_source_buffers_initial_value_and_flushes_on_first_tick() {
     driver.tick_intervals();
     assert_eq!(
         *data.borrow(),
-        vec![vec![5], Vec::<i32>::new()],
+        vec![vec![5]],
         "cached source DATA should not be replayed into later windows"
     );
 }
@@ -3089,7 +3026,11 @@ fn buffer_time_propagates_source_error_missing_driver_and_is_described() {
         ..GraphOptions::default()
     });
     let src = g.state_empty::<i32>();
-    let buffered = buffer_time(&src, 10);
+    let buffered = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let seen = collect_shapes::<Vec<i32>>(&buffered);
 
     src.error("source failed");
@@ -3098,8 +3039,16 @@ fn buffer_time_propagates_source_error_missing_driver_and_is_described() {
     assert_eq!(*seen.borrow(), vec!["ERROR"]);
 
     let src = g.state_empty::<i32>();
-    let timed = timeout(&src, 10);
-    let buffered = buffer_time(&src, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
+    let buffered = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let _timed_sink = g.init_node(
         map::<i32, i32>(|v| *v),
         vec![timed.erased()],
@@ -3117,23 +3066,31 @@ fn buffer_time_propagates_source_error_missing_driver_and_is_described() {
         .collect::<Vec<_>>();
     assert!(factories.contains(&"timeout".to_owned()));
     assert!(factories.contains(&"bufferTime".to_owned()));
-    assert!(factories.contains(&"timer".to_owned()));
-    assert!(factories.contains(&"interval".to_owned()));
+    assert!(!factories.contains(&"timer".to_owned()));
+    assert!(!factories.contains(&"interval".to_owned()));
 
     let g = graph();
     let src = g.state_empty::<i32>();
-    let missing = buffer_time(&src, 10);
+    let missing = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     assert_eq!(
         *collect_shapes::<Vec<i32>>(&missing).borrow(),
         vec!["ERROR"]
     );
 
     let cached_src = g.state(5i32);
-    let missing = buffer_time(&cached_src, 10);
+    let missing = g.init_node(
+        buffer_time::<i32>(10),
+        vec![cached_src.erased()],
+        GraphNodeOpts::default(),
+    );
     assert_eq!(
         *collect_shapes::<Vec<i32>>(&missing).borrow(),
         vec!["ERROR"],
-        "D114 subscribe-armed buffer_time must activate the interval before cached source DATA"
+        "buffer_time needs its windows at activation, before the cached source DATA"
     );
 }
 
@@ -3166,7 +3123,11 @@ fn delay_and_buffer_time_handle_same_wave_data_terminal_edges() {
     assert_eq!(*delayed_seen.borrow(), vec!["DATA", "COMPLETE"]);
 
     let src = g.state_empty::<i32>();
-    let buffered = buffer_time(&src, 10);
+    let buffered = g.init_node(
+        buffer_time::<i32>(10),
+        vec![src.erased()],
+        GraphNodeOpts::default(),
+    );
     let buffered_seen = collect_shapes::<Vec<i32>>(&buffered);
     let buffered_data = collect_data(&buffered);
 
@@ -3237,11 +3198,11 @@ fn time_operator_missing_driver_routes_timer_error() {
     );
     let seen = collect_shapes::<i32>(&throttled);
     src.set(1);
-    assert_eq!(*seen.borrow(), vec!["DATA", "ERROR"]);
+    assert_eq!(*seen.borrow(), vec!["ERROR"]);
     assert_eq!(
         throttled.status().output,
         graphrefly::OutputStatus::Errored,
-        "throttle emits the leading value, then the helper timer reports the missing driver"
+        "throttle needs its window's timer before it sends the leading value"
     );
 
     let src = g.state_empty::<i32>();
@@ -3351,7 +3312,7 @@ fn single_dep_catalog_preserves_occurrences_and_terminal_inputs() {
         GraphNodeOpts::named("src4"),
     );
     let first = g.init_node(
-        first_any::<i32>(),
+        first::<i32>(None),
         vec![src.erased()],
         GraphNodeOpts::named("first"),
     );
@@ -3359,37 +3320,12 @@ fn single_dep_catalog_preserves_occurrences_and_terminal_inputs() {
     assert_eq!(first.status().output, graphrefly::OutputStatus::Completed);
 
     let src = g.init_node(
-        from_iter(vec![1i32, 2, 3]),
-        vec![],
-        GraphNodeOpts::named("src5"),
-    );
-    let found = g.init_node(
-        find::<i32>(|v| *v == 2),
-        vec![src.erased()],
-        GraphNodeOpts::named("find"),
-    );
-    assert_eq!(*collect_data(&found).borrow(), vec![2]);
-    assert_eq!(found.status().output, graphrefly::OutputStatus::Completed);
-
-    let src = g.init_node(
-        from_iter(vec![4i32, 5, 6]),
-        vec![],
-        GraphNodeOpts::named("src6"),
-    );
-    let at = g.init_node(
-        element_at::<i32>(1),
-        vec![src.erased()],
-        GraphNodeOpts::named("element_at"),
-    );
-    assert_eq!(*collect_data(&at).borrow(), vec![5]);
-
-    let src = g.init_node(
         from_iter(vec![4i32, 5, 6]),
         vec![],
         GraphNodeOpts::named("src7"),
     );
     let last = g.init_node(
-        last_any::<i32>(),
+        last::<i32>(None),
         vec![src.erased()],
         GraphNodeOpts::named("last"),
     );
@@ -3406,7 +3342,7 @@ fn catalog_aliases_predicates_and_empty_terminals_are_pinned() {
         GraphNodeOpts::named("first_predicate_src"),
     );
     let first_even = g.init_node(
-        first::<i32>(|v| *v % 2 == 0),
+        first::<i32>(Some(Box::new(|v| *v % 2 == 0))),
         vec![src.erased()],
         GraphNodeOpts::named("first_predicate"),
     );
@@ -3422,7 +3358,7 @@ fn catalog_aliases_predicates_and_empty_terminals_are_pinned() {
         GraphNodeOpts::named("last_predicate_src"),
     );
     let last_even = g.init_node(
-        last::<i32>(|v| *v % 2 == 0),
+        last::<i32>(Some(Box::new(|v| *v % 2 == 0))),
         vec![src.erased()],
         GraphNodeOpts::named("last_predicate"),
     );
@@ -3435,12 +3371,12 @@ fn catalog_aliases_predicates_and_empty_terminals_are_pinned() {
     let src = g.init_node(
         from_iter(vec![1i32, 2]),
         vec![],
-        GraphNodeOpts::named("find_empty_src"),
+        GraphNodeOpts::named("first_empty_src"),
     );
     let not_found = g.init_node(
-        find::<i32>(|v| *v > 9),
+        first::<i32>(Some(Box::new(|v| *v > 9))),
         vec![src.erased()],
-        GraphNodeOpts::named("find_empty"),
+        GraphNodeOpts::named("first_empty"),
     );
     assert_eq!(
         *collect_shapes::<i32>(&not_found).borrow(),
@@ -3453,26 +3389,11 @@ fn catalog_aliases_predicates_and_empty_terminals_are_pinned() {
         GraphNodeOpts::named("last_empty_src"),
     );
     let no_last = g.init_node(
-        last::<i32>(|v| *v > 9),
+        last::<i32>(Some(Box::new(|v| *v > 9))),
         vec![src.erased()],
         GraphNodeOpts::named("last_empty"),
     );
     assert_eq!(*collect_shapes::<i32>(&no_last).borrow(), vec!["COMPLETE"]);
-
-    let src = g.init_node(
-        from_iter(vec![1i32, 2]),
-        vec![],
-        GraphNodeOpts::named("element_empty_src"),
-    );
-    let out_of_range = g.init_node(
-        element_at::<i32>(5),
-        vec![src.erased()],
-        GraphNodeOpts::named("element_empty"),
-    );
-    assert_eq!(
-        *collect_shapes::<i32>(&out_of_range).borrow(),
-        vec!["COMPLETE"]
-    );
 
     let empty = g.init_node(
         from_iter(Vec::<i32>::new()),
@@ -3485,51 +3406,6 @@ fn catalog_aliases_predicates_and_empty_terminals_are_pinned() {
         GraphNodeOpts::named("reduce_empty"),
     );
     assert_eq!(*collect_data(&reduced).borrow(), vec![10]);
-
-    let source = g.state(1i32);
-    let recovered = g.init_node(
-        rescue::<i32>(|_| 42),
-        vec![source.erased()],
-        GraphNodeOpts::named("rescue"),
-    );
-    let recovered_seen = collect_data(&recovered);
-    source.error("boom");
-    assert_eq!(*recovered_seen.borrow(), vec![1, 42]);
-    assert_ne!(
-        recovered.status().output,
-        graphrefly::OutputStatus::Completed
-    );
-    assert_ne!(recovered.status().output, graphrefly::OutputStatus::Errored);
-
-    let first_seen = Rc::new(Cell::new(0));
-    let first_seen_sink = first_seen.clone();
-    let src = g.init_node(
-        from_iter(vec![1i32, 2, 3]),
-        vec![],
-        GraphNodeOpts::named("on_first_where_src"),
-    );
-    let first_where = g.init_node(
-        on_first_data_where::<i32>(move |v| first_seen_sink.set(*v), |v| *v > 1),
-        vec![src.erased()],
-        GraphNodeOpts::named("on_first_where"),
-    );
-    assert_eq!(*collect_data(&first_where).borrow(), vec![1, 2, 3]);
-    assert_eq!(first_seen.get(), 2);
-
-    let tapped_values = Rc::new(RefCell::new(Vec::new()));
-    let tapped_sink = tapped_values.clone();
-    let src = g.init_node(
-        from_iter(vec![8i32, 9]),
-        vec![],
-        GraphNodeOpts::named("tap_first_src"),
-    );
-    let tapped = g.init_node(
-        on_first_data::<i32>(move |v| tapped_sink.borrow_mut().push(*v)),
-        vec![src.erased()],
-        GraphNodeOpts::named("on_first_data"),
-    );
-    assert_eq!(*collect_data(&tapped).borrow(), vec![8, 9]);
-    assert_eq!(*tapped_values.borrow(), vec![8]);
 }
 
 #[test]
@@ -3602,52 +3478,6 @@ fn scan_and_merge_catalog_symbols_are_directly_pinned() {
 }
 
 #[test]
-fn rescue_edges_absorb_same_wave_error_and_recover_panic_becomes_error() {
-    let g = graph();
-
-    let source = g.state_empty::<i32>();
-    let recovered = g.init_node(
-        rescue::<i32>(|err| {
-            assert_eq!(err, "boom");
-            42
-        }),
-        vec![source.erased()],
-        GraphNodeOpts::named("rescue_same_wave_error"),
-    );
-    let recovered_seen = collect_data(&recovered);
-    let recovered_shapes = collect_shapes::<i32>(&recovered);
-
-    g.batch(|| -> Result<_, ()> {
-        source.set(7i32);
-        source.error("boom");
-
-        Ok(())
-    })
-    .unwrap();
-
-    assert_eq!(*recovered_seen.borrow(), vec![7, 42]);
-    assert_eq!(*recovered_shapes.borrow(), vec!["DATA", "DATA"]);
-    assert_ne!(
-        recovered.status().output,
-        graphrefly::OutputStatus::Completed
-    );
-    assert_ne!(recovered.status().output, graphrefly::OutputStatus::Errored);
-
-    let source = g.state_empty::<i32>();
-    let recovered = g.init_node(
-        rescue::<i32>(|_| panic!("recover callback boom")),
-        vec![source.erased()],
-        GraphNodeOpts::named("catch_error_recover_panic"),
-    );
-    let shapes = collect_shapes::<i32>(&recovered);
-
-    source.error("boom");
-
-    assert_eq!(*shapes.borrow(), vec!["ERROR"]);
-    assert_eq!(recovered.status().output, graphrefly::OutputStatus::Errored);
-}
-
-#[test]
 fn side_effect_error_and_gate_operators_are_graph_visible() {
     let g = graph();
 
@@ -3666,36 +3496,6 @@ fn side_effect_error_and_gate_operators_are_graph_visible() {
     assert_eq!(*collect_data(&tapped).borrow(), vec![1, 2]);
     assert_eq!(*tapped_values.borrow(), vec![1, 2]);
 
-    let first_seen = Rc::new(Cell::new(0));
-    let first_seen_sink = first_seen.clone();
-    let src = g.init_node(
-        from_iter(vec![3i32, 4, 5]),
-        vec![],
-        GraphNodeOpts::named("first_data_src"),
-    );
-    let first_data = g.init_node(
-        on_first_data::<i32>(move |v| first_seen_sink.set(*v)),
-        vec![src.erased()],
-        GraphNodeOpts::named("first_data"),
-    );
-    assert_eq!(*collect_data(&first_data).borrow(), vec![3, 4, 5]);
-    assert_eq!(first_seen.get(), 3);
-
-    let source = g.state(1i32);
-    let recovered = g.init_node(
-        rescue::<i32>(|_| 99),
-        vec![source.erased()],
-        GraphNodeOpts::named("rescue"),
-    );
-    let recovered_seen = collect_data(&recovered);
-    source.error("boom");
-    assert_eq!(*recovered_seen.borrow(), vec![1, 99]);
-    assert_ne!(
-        recovered.status().output,
-        graphrefly::OutputStatus::Completed
-    );
-    assert_ne!(recovered.status().output, graphrefly::OutputStatus::Errored);
-
     let source = g.state(10i32);
     let control = g.state_empty::<bool>();
     let gated = g.init_node(
@@ -3709,7 +3509,8 @@ fn side_effect_error_and_gate_operators_are_graph_visible() {
     control.set(false);
     source.set(12);
     control.set(true);
-    assert_eq!(*gated_seen.borrow(), vec![10, 11, 12]);
+    // O-valve@1: it starts closed and reopening replays nothing.
+    assert_eq!(*gated_seen.borrow(), vec![11]);
 
     let snap = graphrefly::topology::snapshot(&g);
     let factories = snap
@@ -3718,8 +3519,6 @@ fn side_effect_error_and_gate_operators_are_graph_visible() {
         .map(|n| (n.id.as_str(), n.factory.as_str()))
         .collect::<Vec<_>>();
     assert!(factories.contains(&("tap", "tap")));
-    assert!(factories.contains(&("first_data", "onFirstData")));
-    assert!(factories.contains(&("rescue", "rescue")));
     assert!(factories.contains(&("valve", "valve")));
 }
 
@@ -3727,43 +3526,17 @@ fn side_effect_error_and_gate_operators_are_graph_visible() {
 fn static_combinators_use_declared_deps_and_state() {
     let g = graph();
 
-    let left = g.state_empty::<i32>();
-    let right = g.state_empty::<i32>();
-    let combined = g.init_node(
-        combine::<i32>(),
-        vec![left.erased(), right.erased()],
-        GraphNodeOpts::named("combine"),
-    );
-    let combined_seen = collect_data(&combined);
-    left.set(1);
-    assert!(combined_seen.borrow().is_empty());
-    right.set(2);
-    left.set(3);
-    assert_eq!(*combined_seen.borrow(), vec![vec![1, 2], vec![3, 2]]);
-
-    let left = g.state_empty::<i32>();
-    let right = g.state_empty::<i32>();
-    let combined_latest = g.init_node(
-        combine::<i32>(),
-        vec![left.erased(), right.erased()],
-        GraphNodeOpts::named("combine_second"),
-    );
-    let combined_latest_seen = collect_data(&combined_latest);
-    left.set(4);
-    right.set(5);
-    assert_eq!(*combined_latest_seen.borrow(), vec![vec![4, 5]]);
-
     let primary = g.state(1i32);
     let secondary = g.state(10i32);
     let with_latest = g.init_node(
-        with_latest_from::<i32, i32>(),
+        with_latest_from::<i32>(),
         vec![primary.erased(), secondary.erased()],
         GraphNodeOpts::named("with_latest"),
     );
     let with_latest_seen = collect_data(&with_latest);
     secondary.set(20);
     primary.set(2);
-    assert_eq!(*with_latest_seen.borrow(), vec![(1, 10), (2, 20)]);
+    assert_eq!(*with_latest_seen.borrow(), vec![vec![1, 10], vec![2, 20]]);
 
     let a = g.init_node(
         from_iter(vec![1i32, 2]),
@@ -3783,12 +3556,6 @@ fn static_combinators_use_declared_deps_and_state() {
     assert_eq!(
         *collect_data(&zipped).borrow(),
         vec![vec![1, 10], vec![2, 20]]
-    );
-
-    let empty_zip = g.init_node(zip::<i32>(), vec![], GraphNodeOpts::named("zip_empty"));
-    assert_eq!(
-        *collect_shapes::<Vec<i32>>(&empty_zip).borrow(),
-        vec!["COMPLETE"]
     );
 
     let a = g.init_node(
@@ -3835,10 +3602,9 @@ fn notifier_combinators_and_race_follow_static_edges() {
     );
     let empty_buffer_seen = collect_data(&empty_buffered);
     empty_notifier.set(());
-    assert_eq!(
-        *empty_buffer_seen.borrow(),
-        vec![Vec::<i32>::new()],
-        "buffer should flush an empty Vec on notifier DATA, like the TS catalog"
+    assert!(
+        empty_buffer_seen.borrow().is_empty(),
+        "O-buffer@1: an empty batch is not sent"
     );
 
     let source = g.state(1i32);
@@ -3865,7 +3631,9 @@ fn notifier_combinators_and_race_follow_static_edges() {
         vec![src.erased()],
         GraphNodeOpts::named("buffer_count"),
     );
-    assert_eq!(*collect_data(&counted).borrow(), vec![vec![1, 2], vec![3]]);
+    // O-bufferCount@1: each batch is its own array, so the snapshot a subscriber gets
+    // is the last batch.
+    assert_eq!(*collect_data(&counted).borrow(), vec![vec![3]]);
 
     let source = g.state(5i32);
     let notifier = g.state_empty::<()>();
@@ -4054,7 +3822,7 @@ fn existing_core_catalog_still_composes_after_widening() {
         GraphNodeOpts::named("filter"),
     );
     let distinct = g.init_node(
-        distinct_until_changed::<i32>(|a, b| a == b),
+        distinct_until_changed::<i32>(None),
         vec![filtered.erased()],
         GraphNodeOpts::named("distinct"),
     );
@@ -4065,237 +3833,6 @@ fn existing_core_catalog_still_composes_after_widening() {
     );
 
     assert_eq!(*collect_data(&first_two).borrow(), vec![4, 6]);
-
-    let src = g.init_node(
-        from_iter(vec![1i32, 1, 1]),
-        vec![],
-        GraphNodeOpts::named("settle_src"),
-    );
-    let settled = g.init_node(
-        settle::<i32>(1, Some(3)),
-        vec![src.erased()],
-        GraphNodeOpts::named("settle"),
-    );
-    // from_iter sends its values in one array, so settle sees one wave of three
-    // occurrences and then the source's COMPLETE.
-    assert_eq!(
-        *collect_shapes::<i32>(&settled).borrow(),
-        vec!["DATA", "DATA", "DATA", "COMPLETE"]
-    );
-
-    let src = g.init_node(
-        from_iter(vec![1i32, 2, 2]),
-        vec![],
-        GraphNodeOpts::named("settle_by_src"),
-    );
-    let settled = g.init_node(
-        settle_by::<i32>(1, Some(3), |a, b| a == b),
-        vec![src.erased()],
-        GraphNodeOpts::named("settle_by"),
-    );
-    assert_eq!(
-        *collect_shapes::<i32>(&settled).borrow(),
-        vec!["DATA", "DATA", "DATA", "COMPLETE"]
-    );
-}
-
-#[test]
-fn higher_order_repeat_replays_fresh_factory_rounds_and_completes() {
-    let g = graph();
-    let round = Rc::new(Cell::new(0i32));
-    let repeated = g.init_node(
-        repeat::<i32>(
-            {
-                let g = g.clone();
-                let round = round.clone();
-                move || {
-                    let next = round.get() + 1;
-                    round.set(next);
-                    g.init_node(
-                        from_iter(vec![next * 10, next * 10 + 1]),
-                        vec![],
-                        GraphNodeOpts::named(format!("repeat_inner_{next}")),
-                    )
-                }
-            },
-            3,
-        ),
-        vec![],
-        GraphNodeOpts::named("repeat"),
-    );
-    let seen = Rc::new(RefCell::new(Vec::<String>::new()));
-    let data = Rc::new(RefCell::new(Vec::<i32>::new()));
-    let seen_sink = seen.clone();
-    let data_sink = data.clone();
-    let _keep = repeated.subscribe(move |msgs: &[graphrefly::Message<graphrefly::AnyValue>]| {
-        let handle = |msg: &graphrefly::Message<graphrefly::AnyValue>| match msg {
-            Message::Data(value) => {
-                if let Some(v) = value.as_ref().downcast_ref::<i32>() {
-                    data_sink.borrow_mut().push(*v);
-                    seen_sink.borrow_mut().push("DATA".to_owned());
-                }
-            }
-            Message::Complete => seen_sink.borrow_mut().push("COMPLETE".to_owned()),
-            Message::Error(_) => seen_sink.borrow_mut().push("ERROR".to_owned()),
-            Message::Start | Message::Pending | Message::Resolved | Message::Invalidate => {}
-        };
-        for msg in msgs {
-            handle(msg);
-        }
-    });
-
-    assert_eq!(*data.borrow(), vec![10, 11, 20, 21, 30, 31]);
-    assert_eq!(
-        *seen.borrow(),
-        vec!["DATA", "DATA", "DATA", "DATA", "DATA", "DATA", "COMPLETE"],
-        "same-wave inner DATA must forward before the final repeat COMPLETE"
-    );
-    assert_eq!(
-        round.get(),
-        3,
-        "repeat must call the factory once per round"
-    );
-    assert_eq!(
-        repeated.status().output,
-        graphrefly::OutputStatus::Completed
-    );
-
-    let factories = graphrefly::topology::snapshot(&g)
-        .nodes
-        .into_iter()
-        .map(|n| n.factory)
-        .collect::<Vec<_>>();
-    assert!(factories.contains(&"repeat".to_owned()));
-}
-
-#[test]
-#[should_panic(expected = "repeat: count must be positive")]
-fn higher_order_repeat_rejects_zero_count() {
-    let g = graphrefly::graph();
-    let _ = repeat::<i32>(move || g.producer(|_| {}), 0);
-}
-
-#[test]
-fn higher_order_repeat_inner_error_detaches_and_seals_output() {
-    let g = graph();
-    let cleanup = Rc::new(Cell::new(0usize));
-    let inners = Rc::new(RefCell::new(Vec::<ProducerSource>::new()));
-    let repeated = g.init_node(
-        repeat::<i32>(
-            {
-                let g = g.clone();
-                let cleanup = cleanup.clone();
-                let inners = inners.clone();
-                move || {
-                    let cleanup = cleanup.clone();
-                    let inner =
-                        producer_source(&g, Some(cleanup.clone()), GraphNodeOpts::default());
-                    inners.borrow_mut().push(inner.clone());
-                    inner.node.clone()
-                }
-            },
-            2,
-        ),
-        vec![],
-        GraphNodeOpts::named("repeat_error"),
-    );
-    let shapes = collect_shapes::<i32>(&repeated);
-
-    assert_eq!(inners.borrow().len(), 1);
-    inners.borrow()[0].set(1i32);
-    inners.borrow()[0].error("inner boom");
-
-    assert_eq!(*shapes.borrow(), vec!["DATA", "ERROR"]);
-    assert_eq!(cleanup.get(), 1, "inner ERROR should detach the live round");
-    assert_eq!(repeated.status().output, graphrefly::OutputStatus::Errored);
-
-    let after_error = shapes.borrow().len();
-    inners.borrow()[0].set(2i32);
-    assert_eq!(
-        shapes.borrow().len(),
-        after_error,
-        "repeat output should be sealed after inner ERROR"
-    );
-}
-
-#[test]
-fn higher_order_repeat_factory_panic_errors_after_cleaning_completed_round() {
-    let g = graph();
-    let calls = Rc::new(Cell::new(0usize));
-    let repeated = g.init_node(
-        repeat::<i32>(
-            {
-                let g = g.clone();
-                let calls = calls.clone();
-                move || {
-                    let next = calls.get() + 1;
-                    calls.set(next);
-                    assert!(next != 2, "repeat factory boom");
-                    g.init_node(
-                        from_iter(vec![7i32]),
-                        vec![],
-                        GraphNodeOpts::named(format!("repeat_panic_inner_{next}")),
-                    )
-                }
-            },
-            2,
-        ),
-        vec![],
-        GraphNodeOpts::named("repeat_panic"),
-    );
-    let shapes = collect_shapes::<i32>(&repeated);
-
-    assert_eq!(*shapes.borrow(), vec!["DATA", "ERROR"]);
-    assert_eq!(calls.get(), 2);
-    assert_eq!(repeated.status().output, graphrefly::OutputStatus::Errored);
-}
-
-#[test]
-fn higher_order_repeat_live_inner_is_described_and_replaced_per_round() {
-    let g = graph();
-    let inners = Rc::new(RefCell::new(Vec::<ProducerSource>::new()));
-    let repeated = g.init_node(
-        repeat::<i32>(
-            {
-                let g = g.clone();
-                let inners = inners.clone();
-                move || {
-                    let next = inners.borrow().len() + 1;
-                    let inner = producer_source(
-                        &g,
-                        None,
-                        GraphNodeOpts::named(format!("repeat_live_{next}")),
-                    );
-                    inners.borrow_mut().push(inner.clone());
-                    inner.node.clone()
-                }
-            },
-            2,
-        ),
-        vec![],
-        GraphNodeOpts::named("repeat_live"),
-    );
-    let _seen = collect_shapes::<i32>(&repeated);
-
-    let snap = graphrefly::topology::snapshot(&g);
-    assert!(snap.nodes.iter().any(|n| n.id == "repeat_live_1"));
-    assert!(snap
-        .edges()
-        .iter()
-        .any(|e| e.from == "repeat_live_1" && e.to == "repeat_live"));
-
-    let first_inner = inners.borrow()[0].clone();
-    first_inner.complete();
-    let snap = graphrefly::topology::snapshot(&g);
-    assert!(snap.nodes.iter().any(|n| n.id == "repeat_live_2"));
-    assert!(snap
-        .edges()
-        .iter()
-        .any(|e| e.from == "repeat_live_2" && e.to == "repeat_live"));
-    assert!(!snap
-        .edges()
-        .iter()
-        .any(|e| e.from == "repeat_live_1" && e.to == "repeat_live"));
 }
 
 #[test]
@@ -4481,9 +4018,7 @@ fn higher_order_merge_map_with_options_limits_live_inners() {
                     inner.node().clone()
                 }
             },
-            MergeMapOptions {
-                concurrent: Some(2),
-            },
+            MergeMapOptions { capacity: Some(2) },
         ),
         vec![source.erased()],
         GraphNodeOpts::named("merge_map_bounded"),
@@ -4536,9 +4071,7 @@ fn higher_order_merge_map_with_options_skips_just_completed_reused_inner() {
                 let inner = inner.clone();
                 move |_v| inner.node().clone()
             },
-            MergeMapOptions {
-                concurrent: Some(1),
-            },
+            MergeMapOptions { capacity: Some(1) },
         ),
         vec![source.erased()],
         GraphNodeOpts::named("merge_map_bounded_reused_inner"),
@@ -4688,6 +4221,44 @@ fn higher_order_error_paths_detach_live_inners_and_seal_output() {
 }
 
 #[test]
+fn higher_order_inner_error_ends_with_that_error_and_detaches_every_inner() {
+    // O-mergeMap: an inner's ERROR ends the operator with that ERROR; ending closes its
+    // lifetime, which releases every inner it held.
+    let g = graph();
+    let source = g.state_empty::<i32>();
+    let cleanup_a = Rc::new(Cell::new(0usize));
+    let cleanup_b = Rc::new(Cell::new(0usize));
+    let inner_a = producer_source(&g, Some(cleanup_a.clone()), GraphNodeOpts::default());
+    let inner_b = producer_source(&g, Some(cleanup_b.clone()), GraphNodeOpts::default());
+    let merged = g.init_node(
+        merge_map::<i32, i32>({
+            let inner_a = inner_a.clone();
+            let inner_b = inner_b.clone();
+            move |v| {
+                if *v == 1 {
+                    inner_a.node.clone()
+                } else {
+                    inner_b.node.clone()
+                }
+            }
+        }),
+        vec![source.erased()],
+        GraphNodeOpts::named("merge_inner_error"),
+    );
+    let shapes = collect_shapes::<i32>(&merged);
+
+    source.set(1i32);
+    source.set(2i32);
+    inner_b.set(20i32);
+    inner_a.error("inner boom");
+
+    assert_eq!(*shapes.borrow(), vec!["DATA", "ERROR"]);
+    assert_eq!(merged.status().output, graphrefly::OutputStatus::Errored);
+    assert_eq!(cleanup_a.get(), 1, "the failed inner is released");
+    assert_eq!(cleanup_b.get(), 1, "the other inner is released too");
+}
+
+#[test]
 fn higher_order_projector_panic_cleans_live_inners() {
     let g = graph();
 
@@ -4767,95 +4338,58 @@ fn higher_order_switch_projector_panic_detaches_previous_inner() {
     );
 }
 
+/// An inner of another graph is the operator's ERROR: inners are named by graph id,
+/// so one of another graph could pass for a held one (phase 3 review).
 #[test]
-fn dynamic_dependency_ids_support_find_observe_and_retain() {
-    let driver = Rc::new(ManualDriver::default());
-    let g = graphrefly::graph_opts(GraphOptions {
-        environment: EnvironmentDrivers::new().with_local_async(driver),
-        ..GraphOptions::default()
-    });
-    let source = g.state(1i32);
-    let output = g.init_node(
-        debounce::<i32>(10),
-        vec![source.erased()],
-        GraphNodeOpts::named("debounced"),
-    );
-    let stop = output.subscribe(|_| {});
-    let dynamic: Vec<_> = g
-        .describe()
-        .into_iter()
-        .filter(|node| node.id.starts_with('~'))
-        .collect();
-    assert_eq!(
-        dynamic.len(),
-        2,
-        "the delayed value and timer are described"
-    );
-    for node in dynamic {
-        assert!(g.find(&node.id).is_some());
-        let received = Rc::new(Cell::new(0));
-        let observed = g.observe(&[&node.id], {
-            let received = received.clone();
-            move |event| {
-                assert!(event.msgs.iter().any(|m| matches!(m, Message::Start)));
-                received.set(received.get() + 1);
+fn a_projected_inner_of_another_graph_is_the_operators_error() {
+    // Held: this graph's "a". Then a node of another graph also named "a": without
+    // the check it would pass for the held inner and nothing would happen.
+    let g = graphrefly::graph();
+    let other = graphrefly::graph();
+    let here = g.state_opts(1i32, GraphNodeOpts::named("a"));
+    let elsewhere = other.state_opts(7i32, GraphNodeOpts::named("a"));
+    let src = g.state_opts(1i32, GraphNodeOpts::named("src"));
+    let op = g.init_node(
+        graphrefly::switch_map::<i32, i32>({
+            let (here, elsewhere) = (here.clone(), elsewhere.clone());
+            move |v| {
+                if *v == 1 {
+                    here.node().clone()
+                } else {
+                    elsewhere.node().clone()
+                }
             }
-        });
-        let held = g.retain(&node.id);
-        assert_eq!(received.get(), 1);
-        observed();
-        held();
-    }
-    stop();
+        }),
+        vec![src.erased()],
+        GraphNodeOpts::named("sw"),
+    );
+    let _stop = op.subscribe(|_| {});
+    assert_eq!(op.status().output, graphrefly::OutputStatus::Open);
+    src.set(2);
+    assert_eq!(op.status().output, graphrefly::OutputStatus::Errored);
+    drop(other);
 }
 
+/// latest_async takes the graph's driver before it calls f, so f starts no work
+/// that would never run (phase 3 review).
 #[test]
-fn dynamic_and_named_ids_cannot_collide_in_either_allocation_order() {
-    for named_first in [false, true] {
-        let driver = Rc::new(ManualDriver::default());
-        let g = graphrefly::graph_opts(GraphOptions {
-            environment: EnvironmentDrivers::new().with_local_async(driver),
-            ..GraphOptions::default()
-        });
-        // With a named state first, source and debounce occupy slots 1 and 2,
-        // so the timer's default candidate will be slot 3, generation 0.
-        let reserved = "~timer#3-0";
-        if named_first {
-            g.state_opts(99i32, GraphNodeOpts::named(reserved));
-        }
-        let source = g.state(1i32);
-        let output = g.init_node(
-            debounce::<i32>(10),
-            vec![source.erased()],
-            GraphNodeOpts::named("debounced"),
-        );
-        let stop = output.subscribe(|_| {});
-        let snapshot = graphrefly::topology::snapshot(&g);
-        let timer = snapshot
-            .nodes
-            .iter()
-            .find(|n| n.factory == "timer")
-            .unwrap()
-            .id
-            .clone();
-        if named_first {
-            assert_ne!(timer, reserved, "generated IDs choose an unused candidate");
-            assert_eq!(
-                g.find(reserved).unwrap().as_state::<i32>().unwrap().cache(),
-                Some(99)
-            );
-        } else {
-            let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                g.state_opts(99i32, GraphNodeOpts::named(&timer))
-            }));
-            assert!(
-                refused.is_err(),
-                "named IDs cannot steal a described dynamic ID"
-            );
-            assert!(g.find(&timer).unwrap().as_state::<i32>().is_none());
-        }
-        let ids: std::collections::HashSet<_> = g.describe().into_iter().map(|n| n.id).collect();
-        assert_eq!(ids.len(), g.describe().len());
-        stop();
-    }
+fn latest_async_without_a_driver_does_not_call_f() {
+    let calls = Rc::new(std::cell::Cell::new(0));
+    let g = graphrefly::graph();
+    let src = g.state_opts(1i32, GraphNodeOpts::named("src"));
+    let n = g.init_node(
+        graphrefly::latest_async::<i32, i32, String, _>({
+            let calls = calls.clone();
+            move |v, _signal| {
+                calls.set(calls.get() + 1);
+                let v = *v;
+                async move { Ok::<i32, String>(v) }
+            }
+        }),
+        vec![src.erased()],
+        GraphNodeOpts::named("job"),
+    );
+    let _stop = n.subscribe(|_| {});
+    assert_eq!(calls.get(), 0);
+    assert_eq!(n.status().output, graphrefly::OutputStatus::Errored);
 }

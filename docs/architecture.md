@@ -132,6 +132,12 @@ Useful entry points:
 - `graphrefly::EnvironmentDrivers`, `graphrefly::to_http`,
   `graphrefly::to_process`, `graphrefly::to_websocket`, and
   `graphrefly::websocket_session` for graph-local environment boundaries.
+  The environment also holds the graph clock (`EnvironmentDrivers::with_clock`,
+  milliseconds since the Unix epoch, the system clock by default): `from_cron`,
+  `from_git_hook`, CQRS, the message bus, the work queue, the process bundle, the
+  wire bridge and the resilience nodes read it and take no clock option of their
+  own; tests give a manual clock through `GraphOptions::environment`
+  (graphrefly-rs:D19 (8), graphrefly:D832).
 - `graphrefly::BackoffPolicy`, `graphrefly::RetryPolicy`,
   `graphrefly::retry_status_node`, `graphrefly::breaker_status_node`,
   `graphrefly::rate_limit_bundle`, and `graphrefly::timeout_bundle`.

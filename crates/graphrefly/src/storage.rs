@@ -1416,6 +1416,10 @@ pub struct ObserveEventFrame<T> {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ObserveEventFrameOptions {
     pub stream: Option<String>,
+    /// The frame's time in nanoseconds since the Unix epoch, as a decimal string;
+    /// without one the system clock's. A graph-bound log gives its graph's clock
+    /// (graphrefly-rs:D19 (8)).
+    pub t_ns: Option<String>,
 }
 
 impl ObserveEventFrameOptions {
@@ -1431,10 +1435,9 @@ pub fn observe_event_frame<T>(
     change: T,
     opts: ObserveEventFrameOptions,
 ) -> StorageResult<ObserveEventFrame<T>> {
-    let envelope = envelope_change(
-        change,
-        ChangeEnvelopeOptions::new("observe-event").with_seq(observe_seq),
-    )?;
+    let mut envelope_opts = ChangeEnvelopeOptions::new("observe-event").with_seq(observe_seq);
+    envelope_opts.t_ns = opts.t_ns;
+    let envelope = envelope_change(change, envelope_opts)?;
     Ok(ObserveEventFrame {
         lifecycle: envelope.lifecycle,
         structure: envelope.structure,

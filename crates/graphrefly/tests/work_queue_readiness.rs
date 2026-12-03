@@ -2,12 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use graphrefly::{
-    graph, message_bus, scheduled_readiness_projector,
-    work_queue_lease_expiration_command_projector, work_queue_readiness_handoff_projector,
-    work_queue_scheduled_readiness_projector, BackoffPolicy, Message, MessageBusOptions,
-    ScheduledReadinessClock, ScheduledReadinessOptions, WorkQueue, WorkQueueClaimOptions,
-    WorkQueueCommand, WorkQueueLeaseExpirationCommandProjectorOptions, WorkQueueOptions,
-    WorkQueueReadinessCandidate, WorkQueueReadinessCandidateKind, WorkQueueReadinessHandoffOptions,
+    message_bus, scheduled_readiness_projector, work_queue_lease_expiration_command_projector,
+    work_queue_readiness_handoff_projector, work_queue_scheduled_readiness_projector,
+    BackoffPolicy, Message, MessageBusOptions, ScheduledReadinessClock, ScheduledReadinessOptions,
+    WorkQueue, WorkQueueClaimOptions, WorkQueueCommand,
+    WorkQueueLeaseExpirationCommandProjectorOptions, WorkQueueOptions, WorkQueueReadinessCandidate,
+    WorkQueueReadinessCandidateKind, WorkQueueReadinessHandoffOptions,
     WorkQueueReadinessStatusState, WorkQueueRecord, WorkQueueScheduledReadinessOptions,
     WorkQueueSubmit, WorkQueueSubmitOptions,
 };
@@ -53,42 +53,42 @@ fn generated_lease_id(work_id: &str, lease_seq: u64) -> String {
     )
 }
 
-fn test_queue(g: &graphrefly::Graph, now: Rc<Cell<u64>>) -> WorkQueue<Payload> {
-    test_queue_named(g, now, "q", "work", "q-admit")
+/// A graph whose clock reads `now` (graphrefly-rs:D19 (8)).
+fn graph_at(now: &Rc<Cell<u64>>) -> graphrefly::Graph {
+    let now = now.clone();
+    graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(move || now.get()),
+        ..graphrefly::GraphOptions::default()
+    })
+}
+
+fn test_queue(g: &graphrefly::Graph) -> WorkQueue<Payload> {
+    test_queue_named(g, "q", "work", "q-admit")
 }
 
 fn test_queue_named(
     g: &graphrefly::Graph,
-    now: Rc<Cell<u64>>,
     queue_id: &str,
     topic: &str,
     admission_id: &str,
 ) -> WorkQueue<Payload> {
     let bus = message_bus::<WorkQueueSubmit<Payload>>(
         g,
-        MessageBusOptions::named(format!("bus-{queue_id}"))
-            .with_topics([topic])
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            }),
+        MessageBusOptions::named(format!("bus-{queue_id}")).with_topics([topic]),
     );
     graphrefly::work_queue(
         g,
-        WorkQueueOptions::new(queue_id, bus, topic, admission_id)
-            .with_now(move || now.get())
-            .with_retry(graphrefly::RetryPolicy::new(
-                3,
-                BackoffPolicy::Constant { delay_ms: 10 },
-            )),
+        WorkQueueOptions::new(queue_id, bus, topic, admission_id).with_retry(
+            graphrefly::RetryPolicy::new(3, BackoffPolicy::Constant { delay_ms: 10 }),
+        ),
     )
 }
 
 #[test]
 fn translator_lowers_scheduled_retry_and_lease_to_ready_at_ms() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue = test_queue(&g, now.clone());
+    let g = graph_at(&now);
+    let queue = test_queue(&g);
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![queue.records.clone()]),
@@ -177,9 +177,9 @@ fn translator_lowers_scheduled_retry_and_lease_to_ready_at_ms() {
 
 #[test]
 fn handoff_emits_candidates_but_stale_terminal_ready_does_not_mutate_queue() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue = test_queue(&g, now.clone());
+    let g = graph_at(&now);
+    let queue = test_queue(&g);
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![queue.records.clone()]),
@@ -245,9 +245,9 @@ fn handoff_emits_candidates_but_stale_terminal_ready_does_not_mutate_queue() {
 
 #[test]
 fn later_work_schedule_suppresses_older_ready_until_effective_time() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue = test_queue(&g, now.clone());
+    let g = graph_at(&now);
+    let queue = test_queue(&g);
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![queue.records.clone()]),
@@ -304,9 +304,9 @@ fn later_work_schedule_suppresses_older_ready_until_effective_time() {
 
 #[test]
 fn same_kind_reschedule_ignores_non_active_ready_coordinate() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue = test_queue(&g, now.clone());
+    let g = graph_at(&now);
+    let queue = test_queue(&g);
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![queue.records.clone()]),
@@ -367,10 +367,10 @@ fn same_kind_reschedule_ignores_non_active_ready_coordinate() {
 
 #[test]
 fn handoff_keeps_same_work_id_isolated_by_queue() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue_a = test_queue_named(&g, now.clone(), "qa", "work-a", "qa-admit");
-    let queue_b = test_queue_named(&g, now.clone(), "qb", "work-b", "qb-admit");
+    let g = graph_at(&now);
+    let queue_a = test_queue_named(&g, "qa", "work-a", "qa-admit");
+    let queue_b = test_queue_named(&g, "qb", "work-b", "qb-admit");
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![
@@ -432,9 +432,9 @@ fn handoff_keeps_same_work_id_isolated_by_queue() {
 
 #[test]
 fn lease_expiration_candidate_lowers_only_to_existing_expire_leases_command() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue = test_queue(&g, now.clone());
+    let g = graph_at(&now);
+    let queue = test_queue(&g);
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![queue.records.clone()]),
@@ -481,9 +481,9 @@ fn lease_expiration_candidate_lowers_only_to_existing_expire_leases_command() {
 
 #[test]
 fn stale_lease_expiration_candidate_is_pruned_after_release() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
-    let queue = test_queue(&g, now.clone());
+    let g = graph_at(&now);
+    let queue = test_queue(&g);
     let translator = work_queue_scheduled_readiness_projector(
         &g,
         WorkQueueScheduledReadinessOptions::new(vec![queue.records.clone()]),

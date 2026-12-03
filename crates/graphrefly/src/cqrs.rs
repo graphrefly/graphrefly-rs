@@ -230,12 +230,14 @@ pub fn cqrs_command_handler<TCommand, TEvent>(
     }
 }
 
+/// Options of [`cqrs_with_options`]. Event and audit timestamps come from the graph
+/// clock ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)),
+/// not from an option (graphrefly-rs:D19 (8)).
 #[derive(Clone)]
 pub struct CqrsOptions<TCommand, TEvent> {
     pub name: String,
     pub handlers: Vec<CqrsCommandHandlerDefinition<TCommand, TEvent>>,
     pub events: Option<Vec<String>>,
-    pub now: Rc<dyn Fn() -> u64>,
     pub dedupe: CqrsDedupePolicy,
 }
 
@@ -245,7 +247,6 @@ impl<TCommand, TEvent> Default for CqrsOptions<TCommand, TEvent> {
             name: "cqrs".to_owned(),
             handlers: Vec::new(),
             events: None,
-            now: Rc::new(|| 0),
             dedupe: CqrsDedupePolicy::default(),
         }
     }
@@ -269,11 +270,6 @@ impl<TCommand, TEvent> CqrsOptions<TCommand, TEvent> {
 
     pub fn with_events(mut self, events: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.events = Some(events.into_iter().map(Into::into).collect());
-        self
-    }
-
-    pub fn with_now(mut self, now: impl Fn() -> u64 + 'static) -> Self {
-        self.now = Rc::new(now);
         self
     }
 
@@ -315,7 +311,6 @@ pub fn cqrs_with_options<TCommand: Clone + 'static, TEvent: Clone + 'static>(
     crate::graph::assert_local_name(&name);
     let handlers = Rc::new(normalize_handlers(opts.handlers));
     let known_events = Rc::new(normalize_events(opts.events));
-    let now = opts.now;
     let dedupe = opts.dedupe;
 
     // The command input is a state node: the host writes it (`dispatch`), and its
@@ -328,8 +323,10 @@ pub fn cqrs_with_options<TCommand: Clone + 'static, TEvent: Clone + 'static>(
         Operator::with_opts("cqrsRuntime", no_terminal_opts(), {
             let handlers = handlers.clone();
             let known_events = known_events.clone();
-            let now = now.clone();
             move |ctx: &Ctx| {
+                // Event and audit timestamps come from the graph clock
+                // (graphrefly-rs:D19 (8)).
+                let now = ctx.clock();
                 let mut state = ctx
                     .state_get::<Value>()
                     .map(|value| RuntimeState::from_json(value.as_ref()))

@@ -24,6 +24,14 @@ use graphrefly::{
     WorkQueueSubmitOptions,
 };
 
+/// A graph whose clock is `clock` (graphrefly-rs:D19 (8)).
+fn graph_with_clock(clock: impl Fn() -> u64 + 'static) -> graphrefly::Graph {
+    graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(clock),
+        ..graphrefly::GraphOptions::default()
+    })
+}
+
 fn collect_data<T: Clone + 'static>(node: &graphrefly::Node<T>) -> Rc<RefCell<Vec<T>>> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let sink = seen.clone();
@@ -349,28 +357,21 @@ fn cqrs_work_queue_release_invalidates_active_claim_before_status() {
 
 #[test]
 fn work_queue_nonretryable_fail_dead_letters_without_retry() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
+    let g = graph_with_clock({
+        let now = now.clone();
+        move || now.get()
+    });
     let bus = message_bus::<WorkQueueSubmit<String>>(
         &g,
-        MessageBusOptions::named("bus")
-            .with_topics(["work"])
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            }),
+        MessageBusOptions::named("bus").with_topics(["work"]),
     );
     let queue = work_queue(
         &g,
-        WorkQueueOptions::new("q", bus, "work", "q-admit")
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            })
-            .with_retry(RetryPolicy::new(
-                5,
-                BackoffPolicy::Constant { delay_ms: 10 },
-            )),
+        WorkQueueOptions::new("q", bus, "work", "q-admit").with_retry(RetryPolicy::new(
+            5,
+            BackoffPolicy::Constant { delay_ms: 10 },
+        )),
     );
     let records = collect_data(&queue.records);
 
@@ -461,23 +462,18 @@ fn process_work_queue_maps_terminal_record_to_evidence() {
 
 #[test]
 fn messaging_work_queue_and_cqrs_visible_handoff_reaches_queue_disposition() {
-    let g = graph();
     let now = Rc::new(Cell::new(0));
+    let g = graph_with_clock({
+        let now = now.clone();
+        move || now.get()
+    });
     let bus = message_bus::<WorkQueueSubmit<CqrsQueuedCommandPayload<String>>>(
         &g,
-        MessageBusOptions::named("test/d566Bus")
-            .with_topics(["cqrs-work"])
-            .with_now({
-                let now = now.clone();
-                move || now.get()
-            }),
+        MessageBusOptions::named("test/d566Bus").with_topics(["cqrs-work"]),
     );
     let queue = work_queue(
         &g,
-        WorkQueueOptions::new("cqrs-q", bus, "cqrs-work", "cqrs-admit").with_now({
-            let now = now.clone();
-            move || now.get()
-        }),
+        WorkQueueOptions::new("cqrs-q", bus, "cqrs-work", "cqrs-admit"),
     );
     let cqrs = graphrefly::cqrs_with_options::<String, String>(
         &g,

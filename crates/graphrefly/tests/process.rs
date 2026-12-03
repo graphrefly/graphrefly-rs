@@ -11,6 +11,14 @@ use graphrefly::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A graph whose clock is `clock` (graphrefly-rs:D19 (8)).
+fn graph_with_clock(clock: impl Fn() -> u64 + 'static) -> graphrefly::Graph {
+    graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(clock),
+        ..graphrefly::GraphOptions::default()
+    })
+}
+
 fn collect_data<T: Clone + 'static>(node: &graphrefly::Node<T>) -> Rc<RefCell<Vec<T>>> {
     let seen = Rc::new(RefCell::new(Vec::new()));
     let seen_sink = seen.clone();
@@ -103,7 +111,7 @@ struct RunnerState {
 
 #[test]
 fn process_bundle_reduces_commands_into_graph_visible_facts() {
-    let g = graph();
+    let g = graph_with_clock(|| 123);
     let process =
         graphrefly::process_bundle::<CommandPayload, ProcessState, EventPayload, EffectPayload>(
             &g,
@@ -127,8 +135,7 @@ fn process_bundle_reduces_commands_into_graph_visible_facts() {
                         )])
                 },
             )
-            .named("order")
-            .with_now(|| 123),
+            .named("order"),
         );
     let events = collect_data(&process.events);
     let effect_requests = collect_data(&process.effect_request);

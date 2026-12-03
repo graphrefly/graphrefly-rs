@@ -424,12 +424,14 @@ pub type ProcessReducerFn<TCommand, TState, TEvent, TEffect> =
 pub type ProcessReducer<TCommand, TState, TEvent, TEffect> =
     Rc<ProcessReducerFn<TCommand, TState, TEvent, TEffect>>;
 
+/// Options of the process bundle. Fact timestamps come from the graph clock
+/// ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)), not
+/// from an option (graphrefly-rs:D19 (8)).
 #[derive(Clone)]
 pub struct ProcessBundleOptions<TCommand, TState, TEvent, TEffect> {
     pub name: String,
     pub initial_state: TState,
     pub reduce: ProcessReducer<TCommand, TState, TEvent, TEffect>,
-    pub now: Rc<dyn Fn() -> u64>,
 }
 
 impl<TCommand, TState, TEvent, TEffect> ProcessBundleOptions<TCommand, TState, TEvent, TEffect> {
@@ -442,17 +444,11 @@ impl<TCommand, TState, TEvent, TEffect> ProcessBundleOptions<TCommand, TState, T
             name: "process".to_owned(),
             initial_state,
             reduce: Rc::new(reduce),
-            now: Rc::new(|| 0),
         }
     }
 
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.name = name.into();
-        self
-    }
-
-    pub fn with_now(mut self, now: impl Fn() -> u64 + 'static) -> Self {
-        self.now = Rc::new(now);
         self
     }
 }
@@ -660,7 +656,6 @@ pub fn process_bundle<
     let name = opts.name;
     crate::graph::assert_local_name(&name);
     let reduce = opts.reduce;
-    let now = opts.now;
     let command_sources = crate::fan_in::FanInSources::new();
     let initial_state_json = state_to_json(&opts.initial_state)
         .unwrap_or_else(|message| panic!("process_bundle: {message}"));
@@ -703,6 +698,8 @@ pub fn process_bundle<
                     },
                     None => RuntimeState::new(initial_state_json.clone()),
                 };
+                // Fact timestamps come from the graph clock (graphrefly-rs:D19 (8)).
+                let now = ctx.clock();
                 let mut emitted = Vec::new();
                 for command in ctx.dep(0).values::<ProcessCommand<TCommand>>() {
                     for fact in reduce_process_command_fact(

@@ -441,12 +441,27 @@ pub fn default_restore_registry() -> GraphRestoreRegistry {
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("throwError")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("take")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("skip")),
-        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("elementAt")),
-        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("firstAny")),
-        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("lastAny")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("first")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("last")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("distinctUntilChanged")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("pairwise")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("merge")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("valve")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("withLatestFrom")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("zip")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("concat")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("race")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("sample")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("takeUntil")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("buffer")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("bufferCount")),
+        // The time operators (O-debounce .. O-timeout): their recipe is `{ ms }`.
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("debounce")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("throttle")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("auditTime")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("delay")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("bufferTime")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("timeout")),
         GraphRestoreEntry::descriptor(ReactiveListDeltaRestoreDescriptor),
         GraphRestoreEntry::descriptor(ReactiveListSnapshotRestoreDescriptor),
         GraphRestoreEntry::descriptor(ReactiveLogDeltaRestoreDescriptor),
@@ -606,6 +621,11 @@ impl OperatorRestoreDescriptor {
                 .and_then(|v| usize::try_from(v).ok())
                 .ok_or_else(|| not_restorable(ctx.id, &format!("its recipe has no '{name}' count")))
         };
+        // A time operator's `ms`, a positive integer (O-debounce .. O-timeout).
+        let ms = || match count("ms")? {
+            0 => Err(not_restorable(ctx.id, "its recipe's 'ms' is not positive")),
+            ms => Ok(ms as u64),
+        };
         Ok(match self.0 {
             "of" => crate::sources::of(
                 field("value").ok_or_else(|| not_restorable(ctx.id, "its recipe has no value"))?,
@@ -624,12 +644,45 @@ impl OperatorRestoreDescriptor {
             ),
             "take" => crate::operators::take(count("n")?),
             "skip" => crate::operators::skip(count("n")?),
-            "elementAt" => crate::operators::element_at(count("index")?),
-            "firstAny" => crate::operators::first_any(),
-            "lastAny" => crate::operators::last_any(),
+            // The built-in operators without a callback, and those given none
+            // (O-common@2: a package supplies the recipes of its built-in operators).
+            "first" if field("p") == Some(Value::Null) => crate::operators::first(None),
+            "last" if field("p") == Some(Value::Null) => crate::operators::last(None),
+            "distinctUntilChanged" if field("equal") == Some(Value::Null) => {
+                crate::operators::distinct_until_changed(None)
+            }
+            "pairwise" => crate::operators::pairwise::<Value>().retype(),
             "merge" => crate::operators::merge(),
             "valve" => crate::operators::valve(),
+            "withLatestFrom" => crate::combinators::with_latest_from::<Value>().retype(),
+            "zip" => crate::combinators::zip::<Value>().retype(),
+            "concat" => crate::combinators::concat_of(
+                field("sources")
+                    .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| not_restorable(ctx.id, "its recipe has no sources"))?,
+            ),
+            "race" => crate::combinators::race(),
+            "sample" => crate::combinators::sample(),
             "takeUntil" => crate::combinators::take_until(),
+            "buffer" => crate::combinators::buffer::<Value>().retype(),
+            "bufferCount" => crate::combinators::buffer_count::<Value>(match count("n")? {
+                0 => return Err(not_restorable(ctx.id, "its recipe's 'n' is not positive")),
+                n => n,
+            })
+            .retype(),
+            "first" | "last" | "distinctUntilChanged" => {
+                return Err(not_restorable(
+                    ctx.id,
+                    "its recipe names a callback, which the built-in registry does not hold",
+                ))
+            }
+            "debounce" => crate::time::debounce(ms()?),
+            "throttle" => crate::time::throttle(ms()?),
+            "auditTime" => crate::time::audit_time(ms()?),
+            "delay" => crate::time::delay(ms()?),
+            "timeout" => crate::time::timeout(ms()?),
+            "bufferTime" => crate::time::buffer_time_restored(ms()?),
             other => {
                 return Err(not_restorable(
                     ctx.id,

@@ -3192,3 +3192,33 @@ fn reactive_cascading_cache_load_panic_becomes_error_events_not_terminal_error()
         vec!["request", "error", "fill"]
     );
 }
+
+/// graphrefly-rs:D19 (8), graphrefly:D832: a graph-bound observe log stamps its
+/// frames with the graph's clock.
+#[test]
+fn attach_observe_event_log_stamps_frames_with_the_graph_clock() {
+    let g = graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(|| 1_234),
+        ..graphrefly::GraphOptions::default()
+    });
+    let count = g.state_opts(0, graphrefly::GraphNodeOpts::named("count"));
+    let log = memory_append_log::<ObserveEventFrame<i32>>("observe-clock");
+    let handle = attach_observe_event_log(
+        &g,
+        Rc::new(log.clone()),
+        AttachObserveEventLogOptions::from_map(|event| {
+            event.msgs.iter().find_map(|msg| match msg {
+                Message::Data(value) => value.as_ref().downcast_ref::<i32>().copied(),
+                _ => None,
+            })
+        })
+        .with_ids(["count"]),
+    );
+    count.set(1);
+    handle.flush().unwrap();
+    let frames = log.read(AppendLogReadOptions::default()).unwrap();
+    assert!(!frames.is_empty());
+    for entry in frames {
+        assert_eq!(entry.value.t_ns, "1234000000");
+    }
+}

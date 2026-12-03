@@ -1130,12 +1130,17 @@ fn restore_registry_definitions_rebuild_declared_json_map_nodes() {
 }
 
 #[test]
-fn checkpoint_refuses_an_unregistered_live_dependency_without_a_recipe() {
+fn checkpoint_carries_timeout_and_refuses_the_first_node_without_a_recipe() {
     // R-checkpoint@3 (graphrefly:D812): capture refuses a node that cannot be rebuilt,
-    // the first in creation order: here timeout's helper timer, made before it.
+    // the first in creation order. timeout is an ordinary node with its own recipe
+    // and no helper timer node (graphrefly-rs:D19), so the refusal is the sink's.
     let g = graph_opts(GraphOptions::named("synthetic-checkpoint"));
     let source = g.state_empty_opts::<i32>(GraphNodeOpts::named("source"));
-    let timed = timeout(&source, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![source.erased()],
+        GraphNodeOpts::named("timed"),
+    );
     g.init_node(
         map::<i32, i32>(|v| *v),
         vec![timed.erased()],
@@ -1143,12 +1148,10 @@ fn checkpoint_refuses_an_unregistered_live_dependency_without_a_recipe() {
     );
     let error = g
         .checkpoint()
-        .expect_err("capture refuses the local-only helper");
-    let text = error.to_string();
-    assert!(text.starts_with("not restorable: ~timer#"), "{text}");
-    assert!(
-        text.ends_with(": local-only, built or replaced without a recipe"),
-        "{text}"
+        .expect_err("capture refuses the local-only sink");
+    assert_eq!(
+        error.to_string(),
+        "not restorable: sink: local-only, built or replaced without a recipe"
     );
 }
 
@@ -1437,10 +1440,16 @@ fn renderers_respect_direction() {
 }
 
 #[test]
-fn describe_includes_discovered_same_graph_deps_with_synthetic_ids() {
+fn describe_shows_timeout_as_an_ordinary_node_without_helper_timers() {
+    // graphrefly-rs:D19: timeout is an operator with a graph id, over its source, whose
+    // timers are its graph driver's; no helper timer node appears.
     let g = graph_opts(GraphOptions::named("synthetic-demo"));
     let source = g.state_empty_opts::<i32>(GraphNodeOpts::named("source"));
-    let timed = timeout(&source, 10);
+    let timed = g.init_node(
+        timeout::<i32>(10),
+        vec![source.erased()],
+        GraphNodeOpts::named("timed"),
+    );
     let sink = g.init_node(
         map::<i32, i32>(|v| *v),
         vec![timed.erased()],
@@ -1449,40 +1458,17 @@ fn describe_includes_discovered_same_graph_deps_with_synthetic_ids() {
     let _keep_alive = sink.subscribe(|_| {});
 
     let snap = graphrefly::topology::snapshot(&g);
-    let timeout_nodes = snap
+    assert!(snap
         .nodes
         .iter()
-        .filter(|node| node.factory == "timeout" && node.id.starts_with("~timeout#"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        timeout_nodes.len(),
-        1,
-        "unregistered same-graph helper deps should be discovered exactly once"
-    );
-    let timeout_id = timeout_nodes[0].id.clone();
-    let timer_nodes = snap
-        .nodes
-        .iter()
-        .filter(|node| node.factory == "timer" && node.id.starts_with("~timer#"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        timer_nodes.len(),
-        1,
-        "transitive helper deps should be discovered exactly once"
-    );
-    let timer_id = timer_nodes[0].id.clone();
-    assert!(timeout_nodes[0].deps.contains(&"source".to_owned()));
-    assert!(timeout_nodes[0].deps.contains(&timer_id));
+        .any(|node| node.factory == "timeout" && node.id == "timed"));
+    assert!(!snap.nodes.iter().any(|node| node.factory == "timer"));
     assert!(snap.edges().contains(&TopologyEdge {
         from: "source".to_owned(),
-        to: timeout_id.clone(),
+        to: "timed".to_owned(),
     }));
     assert!(snap.edges().contains(&TopologyEdge {
-        from: timer_id,
-        to: timeout_id.clone(),
-    }));
-    assert!(snap.edges().contains(&TopologyEdge {
-        from: timeout_id.clone(),
+        from: "timed".to_owned(),
         to: "sink".to_owned(),
     }));
 
@@ -1492,10 +1478,7 @@ fn describe_includes_discovered_same_graph_deps_with_synthetic_ids() {
     assert!(mermaid.contains("\"sink\""));
     assert!(ascii.contains("source [state]"));
     assert!(ascii.contains("sink [map]"));
-    assert!(
-        ascii.contains("~timeout#"),
-        "renderers should include the same visible synthetic helper path set"
-    );
+    assert!(!ascii.contains('~'), "no synthetic helper path remains");
 }
 
 #[test]
@@ -1751,7 +1734,7 @@ fn first_operator_and_source_slice_is_graph_visible() {
         GraphNodeOpts::named("filtered"),
     );
     let distinct = g.init_node(
-        distinct_until_changed::<i32>(|a, b| a == b),
+        distinct_until_changed::<i32>(None),
         vec![filtered.erased()],
         GraphNodeOpts::named("distinct"),
     );

@@ -122,6 +122,7 @@ pub fn attach_observe_event_log<T: Clone + 'static>(
     let on_error = opts.on_error.clone();
     let frame_opts = ObserveEventFrameOptions {
         stream: opts.stream.clone(),
+        t_ns: None,
     };
     let pending = Rc::new(RefCell::new(
         VecDeque::<(String, ObserveEventFrame<T>)>::new(),
@@ -167,6 +168,7 @@ pub fn attach_observe_event_log<T: Clone + 'static>(
         }) as Rc<dyn Fn() -> StorageResult<()>>
     };
     let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let clock = graph.domain().environment().clock();
     let observer = graph.observe(&id_refs, move |event| {
         let mapped = match catch_unwind(AssertUnwindSafe(|| (map)(event))) {
             Ok(mapped) => mapped,
@@ -194,6 +196,8 @@ pub fn attach_observe_event_log<T: Clone + 'static>(
             value,
             ObserveEventFrameOptions {
                 stream: frame_opts.stream.clone(),
+                // The graph's clock, not the system's (graphrefly-rs:D19 (8)).
+                t_ns: Some((u128::from(clock()) * 1_000_000).to_string()),
             },
         ) {
             Ok(frame) => frame,

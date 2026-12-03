@@ -190,8 +190,8 @@ The minimal graph view is `graph.describe()`; use `graph.find(id)` for status an
 values. Optional diagnostics are free functions: `graphrefly::topology::snapshot(&graph)`,
 `snapshot_opts`, `observe`, `observe_at`, `profile`, `group`, `group_opts`, `mount`
 and `name`. Snapshot edges are derived with `snapshot.edges()` from node dependencies.
-The operator names are `combine`, `on_first_data`, `rescue`, `debounce` and `throttle`;
-the wire cause type is `WireEdgeCause`.
+The operator names are `debounce` and `throttle` (`combine`, `on_first_data` and
+`rescue` were removed under graphrefly-rs:D19 (2)); the wire cause type is `WireEdgeCause`.
 
 The shared D808 trace runs with:
 

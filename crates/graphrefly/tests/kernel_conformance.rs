@@ -3802,8 +3802,10 @@ fn multi_value_sources_keep_every_value_in_the_snapshot() {
         vec![a.erased(), b.erased()],
         named("concat"),
     );
+    // O-concat@1: each source's array is kept whole; concat moves to the next source by
+    // a rewire, so what that source holds arrives as a wave of its own.
     let (snap, _u) = record_values(&both);
-    assert_eq!(snap.borrow()[0], vec![1, 2, 3, 4]);
+    assert_eq!(snap.borrow()[..2], [vec![1, 2], vec![3, 4]]);
 }
 
 /// Review Q9 (R-failure@3) — with no `report` option a failure is written to standard
@@ -4367,7 +4369,7 @@ mod restored_derived {
 #[test]
 fn built_in_operators_and_sources_restore_from_their_recipes() {
     use graphrefly::{
-        default_restore_registry, element_at, from_iter, merge, of, restore_graph, skip, take,
+        default_restore_registry, from_iter, last, merge, of, restore_graph, skip, take,
         GraphCheckpointFactory, GraphNodeOpts, RestoreGraphOptions,
     };
     use serde_json::{json, Value};
@@ -4390,7 +4392,7 @@ fn built_in_operators_and_sources_restore_from_their_recipes() {
         GraphNodeOpts::named("later"),
     );
     let third = g.init_node(
-        element_at::<Value>(2),
+        last::<Value>(None),
         vec![src.erased()],
         GraphNodeOpts::named("third"),
     );
@@ -4530,24 +4532,14 @@ fn fixed_arity_operators_refuse_before_registering_or_running() {
     let a = g.state(1i32);
     let b = g.state(2i32);
     for count in [0, 1, 3] {
-        for factory in [
-            "withLatestFrom",
-            "concat",
-            "buffer",
-            "sample",
-            "takeUntil",
-            "valve",
-        ] {
+        for factory in ["withLatestFrom", "buffer", "sample", "takeUntil", "valve"] {
             let deps = (0..count)
                 .map(|i| if i % 2 == 0 { a.erased() } else { b.erased() })
                 .collect();
             let before = g.describe().len();
             let rejected = catch_unwind(AssertUnwindSafe(|| match factory {
                 "withLatestFrom" => {
-                    g.init_node(with_latest_from::<i32, i32>(), deps, named("bad"));
-                }
-                "concat" => {
-                    g.init_node(concat::<i32>(), deps, named("bad"));
+                    g.init_node(with_latest_from::<i32>(), deps, named("bad"));
                 }
                 "buffer" => {
                     g.init_node(buffer::<i32>(), deps, named("bad"));
@@ -4566,8 +4558,17 @@ fn fixed_arity_operators_refuse_before_registering_or_running() {
             assert_eq!(g.describe().len(), before);
         }
     }
+    // concat takes one source at least, each a distinct node (O-concat@1, O-common@2).
+    for deps in [vec![], vec![a.erased(), a.erased()]] {
+        let before = g.describe().len();
+        let rejected = catch_unwind(AssertUnwindSafe(|| {
+            g.init_node(concat::<i32>(), deps, named("bad"));
+        }));
+        assert!(rejected.is_err(), "concat accepted its dependencies");
+        assert_eq!(g.describe().len(), before);
+    }
     let _valid = g.init_node(
-        with_latest_from::<i32, i32>(),
+        with_latest_from::<i32>(),
         vec![a.erased(), b.erased()],
         named("valid"),
     );

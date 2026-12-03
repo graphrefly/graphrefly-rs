@@ -12,8 +12,7 @@ use std::rc::Rc;
 
 use crate::kernel::{prepare, Frame, Lifetime};
 use crate::lifetime::AbortSignal;
-use crate::node::{Core, Node, NodeOpts};
-use crate::operators::Operator;
+use crate::node::Core;
 use crate::protocol::{AnyValue, Wave};
 
 /// A dependency's terminal, as [`DepView::terminal`] gives it (R-invocation).
@@ -252,18 +251,10 @@ impl Ctx {
         self.node.environment()
     }
 
-    /// An operator node in this node's graph, with a generated id.
-    pub(crate) fn init_node_in_scope<T: 'static>(
-        &self,
-        op: Operator<T>,
-        deps: Vec<Core>,
-    ) -> Node<T> {
-        crate::operators::init_node_in_graph(
-            op,
-            &self.node.graph_kernel(),
-            deps,
-            NodeOpts::default(),
-        )
+    /// The graph clock (milliseconds since the Unix epoch): a node has no clock of
+    /// its own (graphrefly-rs:D19 (8), graphrefly:D832).
+    pub(crate) fn clock(&self) -> Rc<dyn Fn() -> u64> {
+        self.node.environment().clock()
     }
 
     /// Changes this node's own dependencies for the current lifetime
@@ -278,12 +269,6 @@ impl Ctx {
     pub fn rewire(&self, deps: Vec<Core>) {
         self.node
             .rewire(&self.lifetime, crate::node::LifetimeRewire::Set(deps));
-    }
-
-    /// [`Ctx::rewire`] adding `dep` to the list current when the rewire runs.
-    pub(crate) fn rewire_add(&self, dep: Core) {
-        self.node
-            .rewire(&self.lifetime, crate::node::LifetimeRewire::Add(dep));
     }
 
     /// [`Ctx::rewire`] removing `dep` from the list current when the rewire runs.

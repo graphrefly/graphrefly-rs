@@ -526,46 +526,77 @@ impl<T: 'static> Restartable<T> {
 /// [`Graph::node_opts`] does: a graph that requires recipes refuses an inner without
 /// one, after the restart state was made.
 pub fn restartable<T: 'static>(g: &Graph, opts: RestartableOpts) -> Restartable<T> {
+    let f = opts.f;
+    let (setup, inner_recipe) = (opts.setup, opts.recipe);
+    owned(
+        g,
+        "restartable",
+        opts.name,
+        opts.deps,
+        opts.rounds,
+        opts.retry,
+        move |g, inner_id, deps| {
+            g.node_opts::<T, _>(
+                deps,
+                move |ctx: &Ctx| f(ctx),
+                GraphNodeOpts::named(inner_id).with_node(NodeOpts {
+                    setup,
+                    recipe: inner_recipe,
+                    ..NodeOpts::default()
+                }),
+            )
+        },
+    )
+}
+
+/// A restart owner named `name` (by default a free `factory`, `factory1`, ...) over
+/// `deps`, whose inner `make_inner(g, "<id>/inner", deps)` builds (R-restart@2): the
+/// restart state, the inner and the owner, in that order. The owner carries
+/// `restart.owner` when the inner carries a recipe. [`restartable`] and the recover
+/// operators retry and repeat (O-retry@1, O-repeat@1) are built on it.
+///
+/// # Panics
+///
+/// As [`restartable`] does, its messages naming `factory`.
+pub(crate) fn owned<T: 'static>(
+    g: &Graph,
+    factory: &str,
+    name: Option<String>,
+    deps: Vec<Core>,
+    rounds: usize,
+    retry: RestartRetry,
+    make_inner: impl FnOnce(&Graph, String, Vec<Core>) -> Node<T>,
+) -> Restartable<T> {
     // Refused before a default name is taken, as the reference refuses before naming.
-    let label = opts.name.as_deref().unwrap_or("restartable");
+    let label = name.as_deref().unwrap_or(factory);
     assert!(
-        opts.rounds >= 1,
-        "restartable {label}: rounds is a positive integer"
+        rounds >= 1,
+        "{factory} {label}: rounds is a positive integer"
     );
-    if let Some(reason) = opts.retry.invalid() {
-        panic!("restartable {label}: {reason}");
+    if let Some(reason) = retry.invalid() {
+        panic!("{factory} {label}: {reason}");
     }
     assert!(
-        !opts.retry.waits() || has_driver(g),
-        "restartable {label}: a retry that waits needs the graph's environment driver"
+        !retry.waits() || has_driver(g),
+        "{factory} {label}: a retry that waits needs the graph's environment driver"
     );
-    let id = opts.name.unwrap_or_else(|| g.module_name("restartable"));
+    let id = name.unwrap_or_else(|| g.module_name(factory));
     register_encoders();
-    let deps = opts.deps;
     let restart_state = g.state_empty_opts::<Value>(GraphNodeOpts::named(format!("{id}/restart")));
-    let f = opts.f;
-    let inner = g.node_opts::<T, _>(
-        deps.clone(),
-        move |ctx: &Ctx| f(ctx),
-        GraphNodeOpts::named(format!("{id}/inner")).with_node(NodeOpts {
-            setup: opts.setup,
-            recipe: opts.recipe.clone(),
-            ..NodeOpts::default()
-        }),
-    );
-    let rounds = opts.rounds as u64;
-    let owner_recipe = opts.recipe.as_ref().map(|_| {
+    let inner = make_inner(g, format!("{id}/inner"), deps.clone());
+    let rounds = rounds as u64;
+    let owner_recipe = inner.erased().recipe().map(|_| {
         let ids: Vec<String> = deps.iter().map(Core::graph_id).collect();
         recipe(
             OWNER_REF,
-            json!({ "deps": ids, "rounds": rounds, "retry": opts.retry.to_json() }),
+            json!({ "deps": ids, "rounds": rounds, "retry": retry.to_json() }),
         )
     });
     let (function, setup) = owner(Rc::new(OwnerConfig {
         deps: deps.clone(),
         inner: inner.erased(),
         rounds,
-        retry: opts.retry,
+        retry,
     }));
     let mut owner_deps = deps;
     owner_deps.extend([inner.erased(), restart_state.erased()]);

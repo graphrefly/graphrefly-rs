@@ -265,11 +265,13 @@ pub fn retry_status_node(
     )
 }
 
+/// The breaker status of a retry event stream. `opened_at_ms` is the graph clock's
+/// time ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock));
+/// the node has no clock of its own (graphrefly-rs:D19 (8), graphrefly:D832).
 pub fn breaker_status_node(
     graph: &Graph,
     events: &Node<RetryEvent>,
     failure_threshold: u32,
-    now_ms: impl Fn() -> u64 + 'static,
     name: impl Into<String>,
 ) -> Node<BreakerStatus> {
     assert!(
@@ -302,7 +304,7 @@ pub fn breaker_status_node(
                         status.failures = status.failures.saturating_add(1);
                         if status.failures >= failure_threshold {
                             status.state = BreakerState::Open;
-                            status.opened_at_ms = Some(now_ms());
+                            status.opened_at_ms = Some(ctx.environment().now_ms());
                         }
                     }
                     RetryEvent::Attempt { .. } | RetryEvent::Retry { .. } => {}
@@ -315,12 +317,14 @@ pub fn breaker_status_node(
     )
 }
 
+/// A fixed-window rate limit over `source`. The window is timed by the graph clock
+/// ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)); the
+/// bundle has no clock of its own (graphrefly-rs:D19 (8), graphrefly:D832).
 pub fn rate_limit_bundle<T>(
     graph: &Graph,
     source: &Node<T>,
     max: u32,
     window_ms: u64,
-    now_ms: impl Fn() -> u64 + 'static,
     name: impl Into<String>,
 ) -> RateLimitBundle<T>
 where
@@ -333,7 +337,7 @@ where
     let events = graph.node_opts::<RateLimitEvent<T>, _>(
         vec![source.erased()],
         move |ctx| {
-            let current = now_ms();
+            let current = ctx.environment().now_ms();
             let mut state = ctx.state_get::<RateLimitState>().map_or(
                 RateLimitState {
                     count: 0,
@@ -429,7 +433,11 @@ where
 {
     let name = name.into();
     crate::graph::assert_local_name(&name);
-    let node = timeout(source, ms);
+    let node = graph.init_node(
+        timeout::<T>(ms),
+        vec![source.erased()],
+        GraphNodeOpts::default(),
+    );
     let status = graph.node_opts::<TimeoutStatus, _>(
         vec![node.erased()],
         move |ctx| match ctx.dep(0).terminal() {
@@ -553,11 +561,14 @@ mod tests {
 
     #[test]
     fn retry_and_breaker_status_nodes_project_event_facts() {
-        let g = crate::graph::graph();
+        let g = crate::graph::graph_opts(crate::graph::GraphOptions {
+            environment: crate::environment::EnvironmentDrivers::new().with_clock(|| 100),
+            ..crate::graph::GraphOptions::default()
+        });
         let events = g.state_empty::<RetryEvent>();
         let policy = RetryPolicy::new(2, BackoffPolicy::Constant { delay_ms: 25 });
         let retry = retry_status_node(&g, &events, policy, "retry");
-        let breaker = breaker_status_node(&g, &events, 1, || 100, "breaker");
+        let breaker = breaker_status_node(&g, &events, 1, "breaker");
         let _retry_sub = retry.subscribe(|_| {});
         let _breaker_sub = breaker.subscribe(|_| {});
 
@@ -588,11 +599,15 @@ mod tests {
 
     #[test]
     fn rate_limit_bundle_projects_allowed_dropped_and_status() {
-        let g = crate::graph::graph();
-        let source = g.state_empty::<i32>();
         let now = std::rc::Rc::new(std::cell::Cell::new(0_u64));
-        let now_for_bundle = now.clone();
-        let bundle = rate_limit_bundle(&g, &source, 2, 100, move || now_for_bundle.get(), "limit");
+        let now_for_clock = now.clone();
+        let g = crate::graph::graph_opts(crate::graph::GraphOptions {
+            environment: crate::environment::EnvironmentDrivers::new()
+                .with_clock(move || now_for_clock.get()),
+            ..crate::graph::GraphOptions::default()
+        });
+        let source = g.state_empty::<i32>();
+        let bundle = rate_limit_bundle(&g, &source, 2, 100, "limit");
         let _allowed = bundle.allowed.subscribe(|_| {});
         let _dropped = bundle.dropped.subscribe(|_| {});
         let _status = bundle.status.subscribe(|_| {});

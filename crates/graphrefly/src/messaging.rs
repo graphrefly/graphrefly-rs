@@ -523,6 +523,9 @@ impl Default for MessageBusDedupePolicy {
     }
 }
 
+/// Options of the message bus. Message, status and dead-letter timestamps come from
+/// the graph clock ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)),
+/// not from an option (graphrefly-rs:D19 (8)).
 #[derive(Clone)]
 pub struct MessageBusOptions {
     pub name: String,
@@ -530,7 +533,6 @@ pub struct MessageBusOptions {
     pub topic_policy: MessageBusTopicPolicy,
     pub retention: MessageBusRetentionPolicy,
     pub dedupe: MessageBusDedupePolicy,
-    pub now: Rc<dyn Fn() -> u64>,
 }
 
 impl Default for MessageBusOptions {
@@ -541,7 +543,6 @@ impl Default for MessageBusOptions {
             topic_policy: MessageBusTopicPolicy::Strict,
             retention: MessageBusRetentionPolicy::default(),
             dedupe: MessageBusDedupePolicy::default(),
-            now: Rc::new(|| 0),
         }
     }
 }
@@ -571,11 +572,6 @@ impl MessageBusOptions {
 
     pub fn with_dedupe(mut self, dedupe: MessageBusDedupePolicy) -> Self {
         self.dedupe = dedupe;
-        self
-    }
-
-    pub fn with_now(mut self, now: impl Fn() -> u64 + 'static) -> Self {
-        self.now = Rc::new(now);
         self
     }
 }
@@ -829,6 +825,7 @@ struct SubscriptionState {
 }
 
 struct MessageBusState<T = AnyValue> {
+    /// The graph clock (graphrefly-rs:D19 (8)).
     now: Rc<dyn Fn() -> u64>,
     topic_policy: MessageBusTopicPolicy,
     retention: MessageBusRetentionPolicy,
@@ -903,7 +900,7 @@ impl<T: Clone + 'static> MessageBus<T> {
         );
         let initial_topics = unique_topics(opts.topics);
         let state = Rc::new(RefCell::new(MessageBusState {
-            now: opts.now,
+            now: graph.domain().environment().clock(),
             topic_policy: opts.topic_policy,
             retention: opts.retention,
             dedupe: opts.dedupe,
@@ -2268,17 +2265,22 @@ fn is_reachable_upstream(from: &Core, target: &Core) -> bool {
 #[cfg(test)]
 mod clean_slate_tests {
     use super::*;
-    use crate::graph::graph;
+    use crate::environment::EnvironmentDrivers;
+    use crate::graph::{graph, graph_opts, GraphOptions};
+
+    /// A graph whose clock reads `now_ms` (graphrefly-rs:D19 (8)).
+    fn graph_at(now_ms: u64) -> Graph {
+        graph_opts(GraphOptions {
+            environment: EnvironmentDrivers::new().with_clock(move || now_ms),
+            ..GraphOptions::default()
+        })
+    }
 
     #[test]
     fn message_bus_core_exposes_clean_slate_nodes() {
-        let g = graph();
-        let _bus = message_bus::<String>(
-            &g,
-            MessageBusOptions::named("bus")
-                .with_topics(["orders"])
-                .with_now(|| 10),
-        );
+        let g = graph_at(10);
+        let _bus =
+            message_bus::<String>(&g, MessageBusOptions::named("bus").with_topics(["orders"]));
         let snap = crate::topology::snapshot(&g);
         for id in [
             "bus/commands",
@@ -2294,8 +2296,8 @@ mod clean_slate_tests {
 
     #[test]
     fn unknown_topic_is_strict_issue_without_retained_message() {
-        let g = graph();
-        let bus = message_bus::<String>(&g, MessageBusOptions::named("bus").with_now(|| 20));
+        let g = graph_at(20);
+        let bus = message_bus::<String>(&g, MessageBusOptions::named("bus"));
         let _messages = bus.messages.subscribe(|_| {});
         let _issues = bus.issues.subscribe(|_| {});
         let _status = bus.status.subscribe(|_| {});
@@ -2315,13 +2317,9 @@ mod clean_slate_tests {
 
     #[test]
     fn catalog_topic_and_dead_letter_are_pull_read_only_projections() {
-        let g = graph();
-        let bus = message_bus::<String>(
-            &g,
-            MessageBusOptions::named("bus")
-                .with_topics(["orders"])
-                .with_now(|| 30),
-        );
+        let g = graph_at(30);
+        let bus =
+            message_bus::<String>(&g, MessageBusOptions::named("bus").with_topics(["orders"]));
         let catalog = bus.catalog();
         let topic = bus.topic("orders");
         let dead = bus.dead_letter();
@@ -2355,13 +2353,9 @@ mod clean_slate_tests {
 
     #[test]
     fn available_pull_does_not_move_cursor_ack_seek_close_do() {
-        let g = graph();
-        let bus = message_bus::<String>(
-            &g,
-            MessageBusOptions::named("bus")
-                .with_topics(["orders"])
-                .with_now(|| 40),
-        );
+        let g = graph_at(40);
+        let bus =
+            message_bus::<String>(&g, MessageBusOptions::named("bus").with_topics(["orders"]));
         let sub = bus.subscription(MessageBusSubscriptionOptions::new("orders", "s1"));
         let _available = sub.available.subscribe(|_| {});
         let _cursor = sub.cursor.subscribe(|_| {});

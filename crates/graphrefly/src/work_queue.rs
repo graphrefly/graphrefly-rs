@@ -65,6 +65,9 @@ impl<T> WorkQueueSubmit<T> {
     }
 }
 
+/// Options of the work queue. A command without its own `now_ms` is timed by the
+/// graph clock ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)),
+/// not by an option (graphrefly-rs:D19 (8)).
 #[derive(Clone)]
 pub struct WorkQueueOptions<T> {
     pub queue_id: String,
@@ -73,7 +76,6 @@ pub struct WorkQueueOptions<T> {
     pub subscription_id: String,
     pub from: MessageBusSubscriptionFrom,
     pub name: Option<String>,
-    pub now: Rc<dyn Fn() -> u64>,
     pub lease_duration_ms: u64,
     pub retry: RetryPolicy,
 }
@@ -92,7 +94,6 @@ impl<T> WorkQueueOptions<T> {
             subscription_id: subscription_id.into(),
             from: MessageBusSubscriptionFrom::Earliest,
             name: None,
-            now: Rc::new(|| 0),
             lease_duration_ms: 30_000,
             retry: RetryPolicy::new(3, BackoffPolicy::None),
         }
@@ -100,11 +101,6 @@ impl<T> WorkQueueOptions<T> {
 
     pub fn named(mut self, name: impl Into<String>) -> Self {
         self.name = Some(name.into());
-        self
-    }
-
-    pub fn with_now(mut self, now: impl Fn() -> u64 + 'static) -> Self {
-        self.now = Rc::new(now);
         self
     }
 
@@ -1136,7 +1132,7 @@ pub fn work_queue<T: Clone + 'static>(graph: &Graph, opts: WorkQueueOptions<T>) 
     let runtime_opts = RuntimeOptions {
         queue_id: opts.queue_id.clone(),
         subscription_id: opts.subscription_id.clone(),
-        now: opts.now.clone(),
+        now: graph.domain().environment().clock(),
         lease_duration_ms: opts.lease_duration_ms,
         retry: opts.retry,
     };
@@ -1259,6 +1255,7 @@ pub fn work_queue<T: Clone + 'static>(graph: &Graph, opts: WorkQueueOptions<T>) 
 struct RuntimeOptions {
     queue_id: String,
     subscription_id: String,
+    /// The graph clock (graphrefly-rs:D19 (8)); a command's own `now_ms` wins.
     now: Rc<dyn Fn() -> u64>,
     lease_duration_ms: u64,
     retry: RetryPolicy,

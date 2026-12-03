@@ -33,18 +33,23 @@ use graphrefly::checkpoint::{
     RestoreNodeKind, StateRestoreDescriptor,
 };
 use graphrefly::combinators::{
-    buffer, buffer_count, concat, race, sample, take_until, with_latest_from, zip,
+    buffer, buffer_count, concat, concat_of, race, sample, take_until, with_latest_from, zip,
 };
 use graphrefly::environment::EnvironmentDrivers;
 use graphrefly::higher_order::{
     concat_map, exhaust_map, merge_map, merge_map_with_options, switch_map, MergeMapOptions,
 };
+use graphrefly::modules::restart::OwnerRestoreDescriptor;
 use graphrefly::time::{audit_time, buffer_time, debounce, delay, throttle, timeout};
 use graphrefly::{
-    distinct_until_changed, filter, first, first_any, graph_opts, last, last_any, map, merge,
-    pairwise, reduce, scan, skip, take, take_while, tap, valve, AnyValue, Core, DriverCancel,
-    Graph, GraphNodeOpts, GraphOptions, LocalAsyncDriver, Message, Node, Operator, ReplaceOpts,
-    RestoreFactoryMeta, Values,
+    catch_error, latest_async, pause, repeat, retry, AbortSignal, RepeatOpts, RestartRetry,
+    RetryOpts,
+};
+use graphrefly::{
+    distinct_until_changed, filter, first, graph_opts, last, map, merge, pairwise, reduce, scan,
+    skip, take, take_while, tap, valve, AnyValue, Core, DriverCancel, Graph, GraphNodeOpts,
+    GraphOptions, LocalAsyncDriver, Message, Node, Operator, ReplaceOpts, RestoreFactoryMeta,
+    Values,
 };
 use serde_json::{json, Value};
 
@@ -89,15 +94,16 @@ const SHIPPED: &[&str] = &[
     "bufferTime",
     "timeout",
     "valve",
+    "pause",
+    "catchError",
+    "retry",
+    "repeat",
+    "latestAsync",
 ];
 
 /// Operators of this package that have a contract's name and are not the
 /// contract's.
-const NOT_THE_CONTRACTS: &[(&str, &str)] = &[(
-    "repeat",
-    "graphrefly::higher_order::repeat(factory, count) repeats a factory's node count times; \
-     the contract's repeat takes the inner's dependencies, of, rounds and a retry policy",
-)];
+const NOT_THE_CONTRACTS: &[(&str, &str)] = &[];
 
 /// The helper kinds that shape a trace's input and are not operators.
 const HELPERS: &[&str] = &["arrays", "empty", "once"];
@@ -122,6 +128,9 @@ struct ClockInner {
     now: Cell<u64>,
     next_id: Cell<u64>,
     timers: RefCell<Vec<Timer>>,
+    /// The jobs' spawned work, by id in the order spawned, and the ids cancelled.
+    spawned: RefCell<Vec<(u64, SpawnedFuture)>>,
+    cancelled: RefCell<Vec<u64>>,
 }
 
 /// A clock no time passes on but by [`ManualClock::advance`]. Timers due at the same
@@ -203,12 +212,54 @@ impl LocalAsyncDriver for ManualClock {
         self.start(period, TimerFn::Every(callback, period))
     }
 
-    fn spawn_local(
-        &self,
-        _fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
-    ) -> DriverCancel {
-        // No operator this runner builds starts a job (latestAsync is not shipped).
-        panic!("the trace runner owns no jobs for spawn_local")
+    /// A job's work (a latestAsync's future): kept in the order it was spawned and
+    /// polled only by [`ManualClock::run_jobs`], after a step's request returned.
+    fn spawn_local(&self, fut: SpawnedFuture) -> DriverCancel {
+        let id = self.0.next_id.get();
+        self.0.next_id.set(id + 1);
+        self.0.spawned.borrow_mut().push((id, fut));
+        let weak: Weak<ClockInner> = Rc::downgrade(&self.0);
+        Box::new(move || {
+            if let Some(inner) = weak.upgrade() {
+                inner.spawned.borrow_mut().retain(|(j, _)| *j != id);
+                inner.cancelled.borrow_mut().push(id);
+            }
+        })
+    }
+}
+
+type SpawnedFuture = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>;
+
+impl ManualClock {
+    /// Polls the spawned work, in the order it was spawned, until a pass finishes none:
+    /// what a settled job gives reaches the graph within the step, as a wave of its
+    /// own. Returns whether any finished.
+    fn run_jobs(&self) -> bool {
+        let mut any = false;
+        loop {
+            let ids: Vec<u64> = self.0.spawned.borrow().iter().map(|(id, _)| *id).collect();
+            let mut finished = false;
+            for id in ids {
+                let taken = {
+                    let mut spawned = self.0.spawned.borrow_mut();
+                    let at = spawned.iter().position(|(j, _)| *j == id);
+                    at.map(|at| spawned.remove(at))
+                };
+                let Some((id, mut fut)) = taken else { continue };
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                if std::future::Future::poll(fut.as_mut(), &mut cx).is_ready() {
+                    finished = true;
+                } else if !self.0.cancelled.borrow().contains(&id) {
+                    let mut spawned = self.0.spawned.borrow_mut();
+                    let at = spawned.partition_point(|(j, _)| *j < id);
+                    spawned.insert(at, (id, fut));
+                }
+            }
+            if !finished {
+                return any;
+            }
+            any = true;
+        }
     }
 }
 
@@ -301,14 +352,93 @@ enum Outcome {
 }
 
 const NOT_SHIPPED: &str = "the package does not ship an operator of the trace";
+const CANNOT_CARRY: &str = "the package's language cannot carry a value of the trace";
 
 /// What a trace's callbacks reach while they run: the current graph, so that a
 /// restored graph's callbacks write and follow its own nodes.
 struct Env {
     graph: RefCell<Option<Graph>>,
+    /// The jobs latestAsync's `job` started, in order (README "Running the traces in a
+    /// package": jobs it owns).
+    jobs: RefCell<Vec<TraceJob>>,
+}
+
+/// A job the runner owns: what node started it for which input, the result a
+/// `resolve` or `reject` step gives it, its signal, and the graph it was started in.
+struct TraceJob {
+    node: String,
+    input: Value,
+    result: Rc<RefCell<Option<Result<Value, JsonError>>>>,
+    settled: bool,
+    signal: AbortSignal,
+    aborts: Option<String>,
+    abort_written: bool,
+    graph: Graph,
 }
 
 impl Env {
+    /// Starts a job of `node` for `input`: its future gives what the job is settled
+    /// with.
+    fn start_job(
+        &self,
+        node: &str,
+        input: &Value,
+        signal: AbortSignal,
+        aborts: Option<String>,
+    ) -> impl std::future::Future<Output = Result<Value, JsonError>> {
+        let result = Rc::new(RefCell::new(None));
+        self.jobs.borrow_mut().push(TraceJob {
+            node: node.to_owned(),
+            input: input.clone(),
+            result: result.clone(),
+            settled: false,
+            signal,
+            aborts,
+            abort_written: false,
+            graph: self.graph(),
+        });
+        std::future::poll_fn(move |_| match result.borrow_mut().take() {
+            Some(r) => std::task::Poll::Ready(r),
+            None => std::task::Poll::Pending,
+        })
+    }
+
+    /// Settles the oldest unsettled job `node` started for `input`.
+    fn settle(&self, node: &str, input: &Value, with: Result<Value, JsonError>) -> bool {
+        let mut jobs = self.jobs.borrow_mut();
+        let Some(job) = jobs
+            .iter_mut()
+            .find(|j| !j.settled && j.node == node && j.input == *input)
+        else {
+            return false;
+        };
+        job.settled = true;
+        *job.result.borrow_mut() = Some(with);
+        true
+    }
+
+    /// Writes each input whose job's signal was aborted to its `aborts` state, in the
+    /// graph the job was started in, once.
+    fn write_aborts(&self) -> bool {
+        let due: Vec<(Graph, String, Value)> = self
+            .jobs
+            .borrow_mut()
+            .iter_mut()
+            .filter(|j| !j.abort_written && j.signal.is_aborted())
+            .filter_map(|j| {
+                j.abort_written = true;
+                let id = j.aborts.clone()?;
+                Some((j.graph.clone(), id, j.input.clone()))
+            })
+            .collect();
+        for (g, id, input) in &due {
+            if let Some(state) = g.find(id).and_then(|n| n.as_state::<Value>()) {
+                state.set(input.clone());
+            }
+        }
+        !due.is_empty()
+    }
+
     fn graph(&self) -> Graph {
         self.graph.borrow().clone().expect("a graph")
     }
@@ -394,21 +524,19 @@ impl CallOpts {
 /// A trace's node of an operator, as built: what a restore and a replace build again.
 #[derive(Clone)]
 struct OpNode {
+    /// The node's graph id, which a latestAsync's jobs are kept under.
+    id: String,
     op: String,
     args: serde_json::Map<String, Value>,
 }
 
-/// One built operator: a registered operator, a derived, or a node the operator
-/// builds itself (timeout, bufferTime), which has no graph id.
+/// One built operator: a registered operator, a derived or a helper.
 enum Built {
     Operator(Operator<Value>),
     Pairs(Operator<(Value, Value)>),
     Lists(Operator<Vec<Value>>),
     Derived(Rc<DerivedFn>),
     Helper(Rc<dyn Fn(&graphrefly::Ctx)>),
-    /// timeout and bufferTime, which build their node over their source's node: the
-    /// operator's name and its ms.
-    OverSource(&'static str, u64),
 }
 
 type Sink = Rc<dyn Fn(&[Message<AnyValue>])>;
@@ -459,11 +587,16 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
             call.returns.as_ref().expect("returns")
         )));
     }
+    // graphrefly-rs:D19 (6): a typed callback returns its value, so a trace that gives
+    // one nothing to return is not run for the README's reason.
     if call.nothing_on.is_some() && node.op != "derived" {
-        return Err(refuse(format!(
-            "{}'s Rust function returns a value; it cannot return no value",
-            node.op
-        )));
+        return Err(Outcome::NotRun(
+            CANNOT_CARRY,
+            format!(
+                "{}'s Rust function returns a value; it cannot return no value",
+                node.op
+            ),
+        ));
     }
     let e = env.clone();
     Ok(match node.op.as_str() {
@@ -503,10 +636,10 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
             match (node.op.as_str(), pred) {
                 ("filter", Some(p)) => Built::Operator(filter(p)),
                 ("takeWhile", Some(p)) => Built::Operator(take_while(p)),
-                ("first", Some(p)) => Built::Operator(first(p)),
-                ("last", Some(p)) => Built::Operator(last(p)),
-                ("first", None) => Built::Operator(first_any()),
-                ("last", None) => Built::Operator(last_any()),
+                ("first", Some(p)) => Built::Operator(first(Some(Box::new(p)))),
+                ("last", Some(p)) => Built::Operator(last(Some(Box::new(p)))),
+                ("first", None) => Built::Operator(first(None)),
+                ("last", None) => Built::Operator(last(None)),
                 (op, None) => return Err(refuse(format!("{op} needs p"))),
                 _ => unreachable!(),
             }
@@ -519,9 +652,14 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                 Some("always") => |_, _| true,
                 Some(other) => return Err(refuse(format!("no equality {other}"))),
             };
-            Built::Operator(distinct_until_changed(move |prev: &Value, cur: &Value| {
-                call.enter(&e, cur);
-                call.predicate(eq(prev, cur))
+            let plain = !args.keys().any(|k| k != "equal") && f_name("equal").is_none();
+            Built::Operator(distinct_until_changed(if plain {
+                None
+            } else {
+                Some(Box::new(move |prev: &Value, cur: &Value| {
+                    call.enter(&e, cur);
+                    call.predicate(eq(prev, cur))
+                }))
             }))
         }
         "scan" | "reduce" => {
@@ -594,13 +732,14 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
         "merge" => Built::Operator(merge()),
         "race" => Built::Operator(race()),
         "zip" => Built::Lists(zip()),
-        "concat" => {
-            one(2)?;
-            Built::Operator(concat())
-        }
+        "concat" => Built::Operator(concat()),
         "withLatestFrom" => {
-            one(2)?;
-            Built::Pairs(with_latest_from::<Value, Value>())
+            if deps < 2 {
+                return Err(refuse(format!(
+                    "withLatestFrom takes 2 dependencies at least, the trace gives {deps}"
+                )));
+            }
+            Built::Lists(with_latest_from())
         }
         "sample" => {
             one(2)?;
@@ -617,6 +756,47 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
         "valve" => {
             one(2)?;
             Built::Operator(valve())
+        }
+        "pause" => {
+            one(2)?;
+            Built::Operator(pause())
+        }
+        "catchError" => {
+            one(1)?;
+            if f_name("handler").as_deref() != Some("follow") {
+                return Err(refuse(format!("no handler {:?}", f_name("handler"))));
+            }
+            if args.contains_key("returnsOn") {
+                return Err(refuse(
+                    "a Rust handler returns a Node; it cannot return what returnsOn gives"
+                        .to_owned(),
+                ));
+            }
+            let to = f_name("to").ok_or_else(|| refuse("catchError needs to".to_owned()))?;
+            Built::Operator(catch_error(move |error: &str| -> Node<Value> {
+                // The call is recorded, and then the handler throws (README).
+                let error = Value::String(error.to_owned());
+                if let Some(id) = &call.into {
+                    e.write(id, error.clone());
+                }
+                if call.throws_on.as_ref() == Some(&error) {
+                    panic!("the trace's handler throws on {error}");
+                }
+                e.node(&to)
+            }))
+        }
+        "latestAsync" => {
+            one(1)?;
+            if f_name("f").as_deref() != Some("job") {
+                return Err(refuse(format!("latestAsync has no f {:?}", f_name("f"))));
+            }
+            let aborts = f_name("aborts");
+            let job_node = node.id.clone();
+            Built::Operator(latest_async(move |v: &Value, signal: AbortSignal| {
+                // throwsOn throws in place of starting a job; into records the input.
+                call.enter(&e, v);
+                e.start_job(&job_node, v, signal, aborts.clone())
+            }))
         }
         "switchMap" | "mergeMap" | "concatMap" | "exhaustMap" => {
             one(1)?;
@@ -646,35 +826,26 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                     Some(_) => merge_map_with_options(
                         project,
                         MergeMapOptions {
-                            concurrent: Some(arg_count(args, "capacity")?),
+                            capacity: Some(arg_count(args, "capacity")?),
                         },
                     ),
                 },
             })
         }
-        "debounce" | "throttle" | "auditTime" | "delay" => {
+        "debounce" | "throttle" | "auditTime" | "delay" | "timeout" => {
             one(1)?;
             let ms = arg_count(args, "ms")? as u64;
             Built::Operator(match node.op.as_str() {
                 "debounce" => debounce(ms),
                 "throttle" => throttle(ms),
                 "auditTime" => audit_time(ms),
+                "timeout" => timeout(ms),
                 _ => delay(ms),
             })
         }
-        "timeout" | "bufferTime" => {
-            // These are built over their source node and get no graph id; the caller
-            // places them (see `place`).
+        "bufferTime" => {
             one(1)?;
-            let ms = arg_count(args, "ms")? as u64;
-            Built::OverSource(
-                if node.op == "timeout" {
-                    "timeout"
-                } else {
-                    "bufferTime"
-                },
-                ms,
-            )
+            Built::Lists(buffer_time(arg_count(args, "ms")? as u64))
         }
         "arrays" => {
             one(1)?;
@@ -764,10 +935,165 @@ fn allowed_args(op: &str) -> Option<&'static [&'static str]> {
         "mergeMap" => &["project", "capacity", "into", "throwsOn", "returnsOn"],
         "debounce" | "throttle" | "auditTime" | "delay" | "bufferTime" | "timeout" => &["ms"],
         "once" => &["value"],
+        "catchError" => &["handler", "to", "into", "throwsOn", "returnsOn"],
+        "latestAsync" => &["f", "into", "aborts", "throwsOn"],
+        "retry" => &["of", "maxAttempts", "initialMs", "factor", "maxMs"],
+        "repeat" => &["of", "rounds", "retry"],
         "pairwise" | "sample" | "takeUntil" | "buffer" | "valve" | "pause" | "withLatestFrom"
         | "merge" | "zip" | "concat" | "race" | "arrays" | "empty" => &[],
         _ => return None,
     })
+}
+
+/// The retry policy a retry's args, or a repeat's `retry`, give.
+fn policy_of(args: &Value) -> Result<RestartRetry, Outcome> {
+    let number = |key: &str, default: f64| match args.get(key) {
+        None => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .ok_or_else(|| refuse(format!("{key} is not a number"))),
+    };
+    Ok(RestartRetry {
+        max_attempts: match args.get("maxAttempts") {
+            None => 1,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| refuse("maxAttempts is not a count".to_owned()))?,
+        },
+        initial_ms: number("initialMs", 0.0)?,
+        factor: number("factor", 1.0)?,
+        max_ms: args
+            .get("maxMs")
+            .map(|_| number("maxMs", 0.0))
+            .transpose()?,
+    })
+}
+
+/// A retry's or a repeat's `of`, checked as a node is (README): it holds `op` and
+/// `args` only, its operator is one of the set that builds one node, and its args are
+/// that operator's.
+fn check_inner(op: &str, args: &serde_json::Map<String, Value>) -> Result<(), Outcome> {
+    let of = args
+        .get("of")
+        .and_then(Value::as_object)
+        .ok_or_else(|| refuse(format!("{op} needs of")))?;
+    if let Some(key) = of.keys().find(|k| !["op", "args"].contains(&k.as_str())) {
+        return Err(refuse(format!("{op}'s of holds {key}")));
+    }
+    let inner = of
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| refuse(format!("{op}'s of has no op")))?;
+    if HELPERS.contains(&inner) || matches!(inner, "retry" | "repeat") {
+        return Err(refuse(format!(
+            "{op}'s of is {inner}, which builds no one node"
+        )));
+    }
+    if !SHIPPED.contains(&inner) {
+        return Err(Outcome::NotRun(
+            NOT_SHIPPED,
+            format!("{inner} is not shipped"),
+        ));
+    }
+    let allowed = allowed_args(inner).unwrap_or(&[]);
+    let inner_args = of.get("args").and_then(Value::as_object);
+    for key in inner_args.into_iter().flat_map(|a| a.keys()) {
+        if !allowed.contains(&key.as_str()) {
+            return Err(refuse(format!("{inner} takes no option {key}")));
+        }
+    }
+    if let Some(policy) = args.get("retry") {
+        let keys = ["maxAttempts", "initialMs", "factor", "maxMs"];
+        match policy.as_object() {
+            Some(p) if p.keys().all(|k| keys.contains(&k.as_str())) => {}
+            _ => return Err(refuse(format!("{op}'s retry is no policy: {policy}"))),
+        }
+    }
+    Ok(())
+}
+
+/// The inner operator `of` names. A derived, which the package builds as a node of its
+/// own and not as an operator, is the same sugar over the ctx.
+fn inner_operator(env: &Rc<Env>, inner: &OpNode, deps: usize) -> Result<Operator<Value>, Outcome> {
+    if inner.op == "derived" {
+        if inner.args.get("f").and_then(Value::as_str) != Some("tuple") {
+            return Err(refuse("derived has no callback but tuple".to_owned()));
+        }
+        let call = CallOpts::from_args(&inner.args);
+        let e = env.clone();
+        return Ok(Operator::new("derived", move |ctx: &graphrefly::Ctx| {
+            let mut fresh = false;
+            let mut list = Vec::new();
+            for dep in ctx.deps() {
+                let Some(v) = dep.value::<Value>() else {
+                    return;
+                };
+                fresh |= dep.raw_waves().iter().any(|w| !w.is_empty());
+                list.push((*v).clone());
+            }
+            if !fresh {
+                return;
+            }
+            if let Some(t) = &call.throws_on {
+                if list.contains(t) {
+                    panic!("the trace's callback throws on {t}");
+                }
+            }
+            let last = list.last().cloned().unwrap_or(Value::Null);
+            if let Some(id) = &call.into {
+                e.write(id, last.clone());
+            }
+            if call.nothing_on.as_ref() == Some(&last) {
+                return;
+            }
+            let out = call.result(Value::Array(list));
+            ctx.down(vec![Message::Data(Rc::new(out) as AnyValue)]);
+        }));
+    }
+    match build(env, inner, deps)? {
+        Built::Operator(op) => Ok(op),
+        _ => Err(refuse(format!(
+            "{} gives no Operator<Value> for a Rust retry's or repeat's of",
+            inner.op
+        ))),
+    }
+}
+
+/// A retry or a repeat (O-retry@1, O-repeat@1): `retry(graph, opts)` or
+/// `repeat(graph, opts)` named by the node's id, its inner `of` at `<id>/inner` with
+/// the trace's recipe for it.
+fn build_owner(env: &Rc<Env>, g: &Graph, node: &OpNode, deps: Vec<Core>) -> Result<(), Outcome> {
+    let of = node.args.get("of").cloned().unwrap_or_default();
+    let inner = OpNode {
+        id: format!("{}/inner", node.id),
+        op: of["op"].as_str().unwrap_or_default().to_owned(),
+        args: of
+            .get("args")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    };
+    let op = inner_operator(env, &inner, deps.len())?;
+    let recipe = Some(recipe_of(&inner));
+    if node.op == "retry" {
+        let policy = policy_of(&Value::Object(node.args.clone()))?;
+        let mut opts = RetryOpts::new(op, deps);
+        opts.max_attempts = policy.max_attempts;
+        opts.initial_ms = policy.initial_ms;
+        opts.factor = policy.factor;
+        opts.max_ms = policy.max_ms;
+        opts.recipe = recipe;
+        opts.name = Some(node.id.clone());
+        retry(g, opts);
+    } else {
+        let mut opts = RepeatOpts::new(op, deps, arg_count(&node.args, "rounds")?);
+        opts.retry = node.args.get("retry").map(policy_of).transpose()?;
+        opts.recipe = recipe;
+        opts.name = Some(node.id.clone());
+        repeat(g, opts);
+    }
+    Ok(())
 }
 
 struct Run {
@@ -783,7 +1109,13 @@ struct Run {
 
 fn graph_options(clock: &ManualClock) -> GraphOptions {
     let mut opts = GraphOptions {
-        environment: EnvironmentDrivers::new().with_local_async(Rc::new(clock.clone())),
+        // The runner gives the graph its clock as well as its timers (README).
+        environment: EnvironmentDrivers::new()
+            .with_local_async(Rc::new(clock.clone()))
+            .with_clock({
+                let clock = clock.clone();
+                move || clock.now()
+            }),
         ..GraphOptions::default()
     };
     // A failure with no caller and no node to end goes nowhere: it is not a
@@ -821,11 +1153,19 @@ impl GraphRestoreDescriptor for TraceDescriptor {
             .cloned()
             .unwrap_or_default();
         let node = OpNode {
+            id: ctx.id.to_owned(),
             op: self.op.clone(),
             args,
         };
-        let built = build(&self.env, &node, ctx.deps.len())
-            .map_err(|o| GraphRestoreError::new(format!("{o:?}")))?;
+        let sources = ctx.config.and_then(|c| c.get("sources")).cloned();
+        let built = match (self.op.as_str(), sources) {
+            ("concat", Some(sources)) => Built::Operator(concat_of(
+                serde_json::from_value(sources)
+                    .map_err(|e| GraphRestoreError::new(format!("concat sources: {e}")))?,
+            )),
+            _ => build(&self.env, &node, ctx.deps.len())
+                .map_err(|o| GraphRestoreError::new(format!("{o:?}")))?,
+        };
         let mut opts = restored_opts(ctx.checkpoint)?;
         let (factory, kind, setup) = match built {
             Built::Operator(op) => (
@@ -845,12 +1185,6 @@ impl GraphRestoreDescriptor for TraceDescriptor {
             ),
             Built::Derived(f) => ("derived", RestoreNodeKind::Derived(f), None),
             Built::Helper(f) => ("helper", RestoreNodeKind::NodeJson(f), None),
-            Built::OverSource(..) => {
-                return Err(GraphRestoreError::new(format!(
-                    "{} has no graph entry to restore",
-                    self.op
-                )))
-            }
         };
         opts.node.setup = setup;
         Ok(RestoreNodeDefinition {
@@ -866,6 +1200,7 @@ impl Run {
         let clock = ManualClock::default();
         let env = Rc::new(Env {
             graph: RefCell::new(Some(graph_opts(graph_options(&clock)))),
+            jobs: RefCell::new(Vec::new()),
         });
         for node in trace["nodes"].as_array().expect("nodes") {
             if let Some(op) = node.get("op").and_then(Value::as_str) {
@@ -894,9 +1229,13 @@ impl Run {
                         return Err(refuse(format!("{op} takes no option {key}")));
                     }
                 }
+                if matches!(op, "retry" | "repeat") {
+                    check_inner(op, &args)?;
+                }
                 op_nodes.insert(
                     obj["id"].as_str().expect("id").to_owned(),
                     OpNode {
+                        id: obj["id"].as_str().expect("id").to_owned(),
                         op: op.to_owned(),
                         args,
                     },
@@ -950,6 +1289,23 @@ impl Run {
                 .collect::<Result<_, _>>()?;
             let mut opts = opts;
             opts.restore = Some(recipe_of(&op_node));
+            if op_node.op == "concat" {
+                // A restored concat finds its later sources by id (O-concat@1).
+                opts.restore = opts.restore.map(|r| {
+                    r.with_config(json!({
+                        "args": Value::Object(op_node.args.clone()),
+                        "sources": node["deps"].clone(),
+                    }))
+                });
+            }
+            if matches!(op_node.op.as_str(), "retry" | "repeat") {
+                // A graph-first function: the owner `id`, its inner `id/inner` and its
+                // restart state, built from `of` (O-retry@1, O-repeat@1).
+                build_owner(&self.env, &g, &op_node, deps)?;
+                self.register(&id)?;
+                self.register(&format!("{id}/inner"))?;
+                continue;
+            }
             match build(&self.env, &op_node, deps.len()) {
                 Ok(Built::Operator(op)) => {
                     g.init_node(op, deps, opts);
@@ -965,27 +1321,6 @@ impl Run {
                 }
                 Ok(Built::Helper(f)) => {
                     g.node_opts::<Value, _>(deps, move |ctx| f(ctx), opts);
-                }
-                Ok(Built::OverSource(op, ms)) => {
-                    let source_id = node["deps"][0].as_str().expect("a dep id");
-                    let source = self.env.node(source_id);
-                    let placed: (Core, SubscribeFn) = if op == "timeout" {
-                        let n = timeout(&source, ms);
-                        let core = n.erased();
-                        (
-                            core,
-                            Rc::new(move |sink: Sink| n.subscribe(move |m| sink(m))),
-                        )
-                    } else {
-                        let n = buffer_time(&source, ms);
-                        let core = n.erased();
-                        (
-                            core,
-                            Rc::new(move |sink: Sink| n.subscribe(move |m| sink(m))),
-                        )
-                    };
-                    self.nodes.borrow_mut().insert(id.clone(), placed);
-                    continue;
                 }
                 Err(other) => return Err(other),
             }
@@ -1078,6 +1413,23 @@ impl Run {
             }
             "restore" => self.restore()?,
             "replace" => self.replace(&text(1), &req[2])?,
+            "resolve" | "reject" => {
+                let with = if kind == "resolve" {
+                    Ok(req[3].clone())
+                } else {
+                    Err(JsonError(req[3].clone()))
+                };
+                if !self.env.settle(&text(1), &req[2], with) {
+                    return Err((
+                        "refused",
+                        format!(
+                            "{kind}: {} started no unsettled job for {}",
+                            text(1),
+                            req[2]
+                        ),
+                    ));
+                }
+            }
             other => return Err(("refused", format!("the runner takes no step {other}"))),
         }
         Ok(())
@@ -1089,15 +1441,33 @@ impl Run {
             .checkpoint()
             .map_err(|e| ("error", format!("capture: {e}")))?;
         // The captured graph's subscriptions are released; nothing it sends
-        // afterwards is compared.
-        for (_, unsubs) in self.subs.borrow_mut().drain() {
+        // afterwards is compared: what it sends while they are released (a retry's
+        // owner renewing its inner as it deactivates) is dropped from the log.
+        let logged = self.log.borrow().len();
+        let released: Vec<_> = self.subs.borrow_mut().drain().collect();
+        for (_, unsubs) in released {
             for unsub in unsubs {
                 unsub();
             }
         }
+        self.log.borrow_mut().truncate(logged);
         let clock = ManualClock::at(self.clock.borrow().now());
-        let mut entries = vec![GraphRestoreEntry::descriptor(StateRestoreDescriptor)];
-        let mut ops: Vec<&str> = self.op_nodes.values().map(|n| n.op.as_str()).collect();
+        let mut entries = vec![
+            GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+            // A retry's or a repeat's owner; its inner is the trace's `of`.
+            GraphRestoreEntry::descriptor(OwnerRestoreDescriptor),
+        ];
+        let mut ops: Vec<&str> = self
+            .op_nodes
+            .values()
+            .map(|n| {
+                n.args
+                    .get("of")
+                    .and_then(|of| of["op"].as_str())
+                    .unwrap_or(n.op.as_str())
+            })
+            .chain(self.op_nodes.values().map(|n| n.op.as_str()))
+            .collect();
         ops.sort_unstable();
         ops.dedup();
         for op in ops {
@@ -1118,6 +1488,12 @@ impl Run {
             let id = node["id"].as_str().expect("id");
             if self.graph().find(id).is_some() {
                 self.register(id).map_err(|o| ("error", format!("{o:?}")))?;
+            }
+            // A retry's or a repeat's inner, which a sink may subscribe.
+            let inner = format!("{id}/inner");
+            if self.graph().find(&inner).is_some() {
+                self.register(&inner)
+                    .map_err(|o| ("error", format!("{o:?}")))?;
             }
         }
         Ok(())
@@ -1228,6 +1604,21 @@ impl Run {
         ))
     }
 
+    /// After a step's request: the settled jobs' work runs, each result reaching the
+    /// graph as a wave of its own within the step, and the inputs of the jobs whose
+    /// signal was aborted are written to their `aborts` states, until neither changes
+    /// anything.
+    fn after_step(&self) {
+        loop {
+            let clock = self.clock.borrow().clone();
+            let ran = clock.run_jobs();
+            let wrote = self.env.write_aborts();
+            if !ran && !wrote {
+                return;
+            }
+        }
+    }
+
     fn run(&self) -> Outcome {
         let steps = self.trace["steps"].as_array().expect("steps").clone();
         let expect = self.trace["expect"].as_array().expect("expect").clone();
@@ -1242,7 +1633,7 @@ impl Run {
             return o;
         }
         for (i, step) in steps.iter().enumerate() {
-            match catch(|| self.request(step)) {
+            match catch(|| self.request(step).map(|()| self.after_step())) {
                 Ok(Ok(())) => {}
                 Ok(Err((category, text))) => return Outcome::Fail(category, Some(i), text),
                 Err(panic) => return Outcome::Fail("error", Some(i), panic),
@@ -1297,7 +1688,6 @@ fn refused_step(step: &Value, op_nodes: &BTreeMap<String, OpNode>) -> Option<Out
             (!op_nodes.contains_key(id) || HELPERS.contains(&op_nodes[id].op.as_str()))
                 .then(|| refuse(format!("replace of {id}, not an operator node")))
         }
-        "resolve" | "reject" => Some(refuse(format!("{kind}: no job was started"))),
         _ => None,
     }
 }

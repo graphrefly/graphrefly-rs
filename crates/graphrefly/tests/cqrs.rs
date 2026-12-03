@@ -8,6 +8,14 @@ use graphrefly::{
     CqrsProjectionFrame, CqrsProjectionOptions, CqrsStatusState, Message, Values,
 };
 
+/// A graph whose clock is `clock` (graphrefly-rs:D19 (8)).
+fn graph_with_clock(clock: impl Fn() -> u64 + 'static) -> graphrefly::Graph {
+    graphrefly::graph_opts(graphrefly::GraphOptions {
+        environment: graphrefly::EnvironmentDrivers::new().with_clock(clock),
+        ..graphrefly::GraphOptions::default()
+    })
+}
+
 fn last_or_prev(values: &Values<'_>, i: usize) -> Option<Rc<i32>> {
     values.value::<i32>(i)
 }
@@ -40,12 +48,11 @@ fn cqrs_event_id(command_id: &str, seq: u64) -> String {
 
 #[test]
 fn cqrs_dispatch_emits_ordered_graph_visible_facts() {
-    let g = graph();
+    let g = graph_with_clock(|| 20);
     let app = cqrs_with_options::<String, String>(
         &g,
         CqrsOptions::named("orders")
             .with_events(["OrderPlaced", "OrderConfirmed"])
-            .with_now(|| 20)
             .with_handlers(vec![cqrs_command_handler(
                 "PlaceOrder",
                 |command: &CqrsCommand<String>| {
@@ -218,12 +225,11 @@ fn cqrs_rejects_empty_command_ids_as_graph_visible_errors() {
 
 #[test]
 fn cqrs_timestamp_panic_is_graph_visible_error_fact() {
-    let g = graph();
+    let g = graph_with_clock(|| panic!("clock down"));
     let app = cqrs_with_options::<String, String>(
         &g,
         CqrsOptions::named("orders")
             .with_events(["OrderPlaced"])
-            .with_now(|| panic!("clock down"))
             .with_handlers(vec![cqrs_command_handler(
                 "PlaceOrder",
                 |command: &CqrsCommand<String>| {

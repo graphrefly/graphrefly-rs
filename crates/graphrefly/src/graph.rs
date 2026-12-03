@@ -40,6 +40,9 @@ pub(crate) fn assert_local_name(name: &str) {
 pub struct GraphOptions {
     pub name: Option<String>,
     pub profile: bool,
+    /// The graph's clock, timers, async runner and IO drivers: its nodes, operators
+    /// and modules have none of their own (graphrefly:D832, graphrefly-rs:D19 (8)).
+    /// Tests give a manual clock here with [`EnvironmentDrivers::with_clock`].
     pub environment: EnvironmentDrivers,
     /// Requires a recipe on every computed node the graph makes or replaces
     /// (graphrefly:D812, R-checkpoint@3): one without is refused when it is made, not

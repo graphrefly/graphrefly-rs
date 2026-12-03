@@ -117,6 +117,7 @@ pub mod operators;
 pub mod patterns;
 pub mod process;
 pub mod protocol;
+pub mod recover;
 pub mod render;
 mod report;
 mod request;
@@ -210,7 +211,7 @@ pub mod __binding_private {
     pub use crate::checkpoint::register_checkpoint_json_encoder;
 }
 pub use combinators::{
-    buffer, buffer_count, combine, concat, race, sample, take_until, with_latest_from, zip,
+    buffer, buffer_count, concat, concat_of, race, sample, take_until, with_latest_from, zip,
 };
 pub use composition::{
     pipe, stratify, stratify_branch, Pipe, Stratified, StratifyOptions, StratifyRule,
@@ -260,7 +261,7 @@ pub use graph::{
     TopologyNode, TopologyOpts, TopologySnapshot, TopologyStream, Values,
 };
 pub use higher_order::{
-    concat_map, exhaust_map, merge_map, merge_map_with_options, repeat, switch_map, MergeMapOptions,
+    concat_map, exhaust_map, merge_map, merge_map_with_options, switch_map, MergeMapOptions,
 };
 pub use json::{
     assert_decimal_integer_string, assert_non_negative_decimal_integer_string,
@@ -296,9 +297,8 @@ pub use node::{
     ReplaceOpts, State, StateWrite, Status,
 };
 pub use operators::{
-    distinct_until_changed, element_at, filter, find, first, first_any, last, last_any, map, merge,
-    on_first_data, on_first_data_where, pairwise, reduce, rescue, scan, settle, settle_by, skip,
-    take, take_while, tap, valve, Operator,
+    distinct_until_changed, filter, first, last, map, merge, pairwise, reduce, scan, skip, take,
+    take_while, tap, valve, Equality, Operator, Predicate,
 };
 pub use patterns::{
     admission_filter_3d, admission_scored, cosine_similarity, filter_memory_fragments,
@@ -329,6 +329,7 @@ pub use process::{
     ProcessStatus, ProcessStatusState,
 };
 pub use protocol::{AnyValue, GraphError, Message, Wave};
+pub use recover::{catch_error, latest_async, pause, repeat, retry, RepeatOpts, RetryOpts};
 pub use render::{
     mermaid_live_url, topology_to_ascii, topology_to_d2, topology_to_d2_with_direction,
     topology_to_json, topology_to_mermaid, topology_to_mermaid_url,
@@ -420,7 +421,7 @@ pub use storage::{
     REACTIVE_COLLECTION_FRAME_VERSION, REACTIVE_COLLECTION_SNAPSHOT_FORMAT, WAL_FORMAT_VERSION,
     WAL_FRAME_SEQ_PAD, WAL_KEY_SEGMENT,
 };
-pub use time::{audit, audit_time, buffer_time, debounce, delay, throttle, timeout};
+pub use time::{audit_time, buffer_time, debounce, delay, throttle, timeout};
 pub use work_queue::readiness::{
     work_queue_lease_expiration_command, work_queue_lease_expiration_command_projector,
     work_queue_readiness_handoff_projector, work_queue_scheduled_readiness_projector,

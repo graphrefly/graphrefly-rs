@@ -15,7 +15,7 @@ use std::pin::Pin;
 use std::process::Command;
 use std::rc::Rc;
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use futures_core::Stream;
 use notify::event::ModifyKind;
@@ -956,18 +956,17 @@ impl CronTick {
     }
 }
 
-#[derive(Clone)]
+/// Options of [`from_cron_with_options`]. The time comes from the graph clock
+/// ([`EnvironmentDrivers::with_clock`](crate::EnvironmentDrivers::with_clock)), not
+/// from an option (graphrefly-rs:D19 (8)).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FromCronOptions {
     pub tick_ms: u64,
-    pub now: Option<Rc<dyn Fn() -> CronTick>>,
 }
 
 impl Default for FromCronOptions {
     fn default() -> Self {
-        Self {
-            tick_ms: 60_000,
-            now: None,
-        }
+        Self { tick_ms: 60_000 }
     }
 }
 
@@ -1539,12 +1538,10 @@ fn cron_minute_key(instant: CronInstant) -> (i32, u8, u8, u8, u8) {
     )
 }
 
-fn default_cron_tick_utc() -> CronTick {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO);
-    let secs = i64::try_from(duration.as_secs()).unwrap_or(i64::MAX);
-    let nanos = duration.as_nanos();
+/// The UTC [`CronTick`] of a graph-clock time (milliseconds since the Unix epoch).
+fn cron_tick_utc(now_ms: u64) -> CronTick {
+    let secs = i64::try_from(now_ms / 1_000).unwrap_or(i64::MAX);
+    let nanos = u128::from(now_ms) * 1_000_000;
     let days = secs.div_euclid(86_400);
     let seconds_of_day = secs.rem_euclid(86_400);
     let (year, month, day_of_month) = civil_from_days(days);
@@ -1577,10 +1574,11 @@ fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u8, u8) {
 
 /// from_cron: emit a [`CronTick`] when the schedule matches the current minute.
 ///
-/// The default clock uses UTC `SystemTime`; pass [`FromCronOptions::now`] for a
-/// domain-local clock or deterministic tests. Each matching minute emits at most
-/// once. Requires a graph-local driver (D111); missing driver reports ERROR on
-/// activation.
+/// The time is the graph clock's, read as UTC (graphrefly-rs:D19 (8),
+/// graphrefly:D832); tests give a manual clock through
+/// [`GraphOptions::environment`](crate::GraphOptions::environment). Each matching
+/// minute emits at most once. Requires a graph-local driver (D111); missing driver
+/// reports ERROR on activation.
 pub fn from_cron(expr: &str) -> Operator<CronTick> {
     from_cron_with_options(expr, FromCronOptions::default())
 }
@@ -1590,9 +1588,6 @@ pub fn from_cron_with_options(expr: &str, opts: FromCronOptions) -> Operator<Cro
     assert!(opts.tick_ms > 0, "from_cron: tick_ms must be positive");
     let schedule = parse_cron(expr).expect("from_cron: invalid cron expression");
     let tick_ms = opts.tick_ms;
-    let now = opts
-        .now
-        .unwrap_or_else(|| Rc::new(default_cron_tick_utc) as Rc<dyn Fn() -> CronTick>);
     source_op(
         "fromCron",
         NodeOpts {
@@ -1606,7 +1601,8 @@ pub fn from_cron_with_options(expr: &str, opts: FromCronOptions) -> Operator<Cro
                 return;
             };
             let schedule = schedule.clone();
-            let now = now.clone();
+            let clock = ctx.clock();
+            let now: Rc<dyn Fn() -> CronTick> = Rc::new(move || cron_tick_utc(clock()));
             let last_fired = Rc::new(RefCell::new(None::<(i32, u8, u8, u8, u8)>));
             let active = Rc::new(Cell::new(true));
             let cancel_slot: Rc<RefCell<Option<DriverCancel>>> = Rc::new(RefCell::new(None));
@@ -1721,12 +1717,9 @@ fn read_git_head(
     }))
 }
 
-fn timestamp_ns_now() -> String {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or(Duration::ZERO)
-        .as_nanos()
-        .to_string()
+/// Decimal nanoseconds since the Unix epoch of a graph-clock time in milliseconds.
+fn timestamp_ns_of_ms(now_ms: u64) -> String {
+    (u128::from(now_ms) * 1_000_000).to_string()
 }
 
 fn accepts_git_file(file: &str, opts: &FromGitHookOptions) -> bool {
@@ -1747,6 +1740,7 @@ fn poll_git_hook(
     repo_path: &Path,
     opts: &FromGitHookOptions,
     last_seen: &Rc<RefCell<Option<String>>>,
+    now_ms: &dyn Fn() -> u64,
 ) -> Result<Option<GitEvent>, String> {
     let previous = last_seen.borrow().clone();
     let Some(result) = read_git_head(repo_path, previous.as_deref())? else {
@@ -1767,7 +1761,7 @@ fn poll_git_hook(
             .collect(),
         message: result.message,
         author: result.author,
-        timestamp_ns: timestamp_ns_now(),
+        timestamp_ns: timestamp_ns_of_ms(now_ms()),
     }))
 }
 
@@ -1808,6 +1802,7 @@ where
             };
             let repo_path = repo_path.clone();
             let opts = opts.clone();
+            let clock = ctx.clock();
             let last_seen = Rc::new(RefCell::new(None::<String>));
             let consecutive_errors = Rc::new(Cell::new(0usize));
             let active = Rc::new(Cell::new(true));
@@ -1820,13 +1815,19 @@ where
             let consecutive_errors_interval = consecutive_errors.clone();
             let active_interval = active.clone();
             let cancel_interval = cancel_slot.clone();
+            let clock_interval = clock.clone();
             let cancel = driver.interval(
                 Duration::from_millis(opts.poll_ms),
                 Rc::new(move || {
                     if !active_interval.get() {
                         return;
                     }
-                    match poll_git_hook(&repo_interval, &opts_interval, &last_seen_interval) {
+                    match poll_git_hook(
+                        &repo_interval,
+                        &opts_interval,
+                        &last_seen_interval,
+                        clock_interval.as_ref(),
+                    ) {
                         Ok(Some(event)) => {
                             consecutive_errors_interval.set(0);
                             out.down(vec![Message::Data(Rc::new(event))]);
@@ -1852,7 +1853,7 @@ where
                 cleanup_driver_interval(&active_cleanup, &cancel_cleanup);
             });
 
-            match poll_git_hook(&repo_path, &opts, &last_seen) {
+            match poll_git_hook(&repo_path, &opts, &last_seen, clock.as_ref()) {
                 Ok(Some(event)) => {
                     consecutive_errors.set(0);
                     ctx.down(vec![Message::Data(Rc::new(event))]);
