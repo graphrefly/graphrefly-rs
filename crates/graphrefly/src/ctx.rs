@@ -13,7 +13,7 @@ use std::rc::Rc;
 use crate::kernel::{prepare, Frame, Lifetime};
 use crate::lifetime::AbortSignal;
 use crate::node::Core;
-use crate::protocol::{AnyValue, Wave};
+use crate::protocol::{AnyValue, ErrorPayload, Wave};
 
 /// A dependency's terminal, as [`DepView::terminal`] gives it (R-invocation).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum DepTerminal {
     /// The dependency sent COMPLETE.
     Complete,
     /// The dependency sent ERROR with this payload.
-    Error(Rc<str>),
+    Error(ErrorPayload),
 }
 
 /// What one dependency gave one invocation.
@@ -221,8 +221,9 @@ impl Ctx {
     /// # Panics
     ///
     /// Panics when `msgs` contains START, PENDING or RESOLVED, which only the kernel
-    /// sends, or a message after a terminal; nothing of the array is accepted.
-    /// Uncaught, the panic is the node's ERROR.
+    /// sends, a message after a terminal, or an ERROR whose payload is a boolean
+    /// (graphrefly:D814 (2)); nothing of the array is accepted. Uncaught, the panic is
+    /// the node's ERROR.
     pub fn down(&self, msgs: Wave<AnyValue>) {
         let frames = prepare(msgs);
         self.out.borrow_mut().extend(frames);
@@ -338,8 +339,8 @@ impl DeferredCtx {
     ///
     /// # Panics
     ///
-    /// Panics when `msgs` contains START, PENDING or RESOLVED, or a message after a
-    /// terminal.
+    /// Panics when `msgs` contains START, PENDING or RESOLVED, a message after a
+    /// terminal, or an ERROR whose payload is a boolean (graphrefly:D814 (2)).
     pub fn down(&self, msgs: Wave<AnyValue>) {
         let frames = prepare(msgs);
         self.node.later(&self.lifetime, frames);

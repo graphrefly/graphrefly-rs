@@ -84,7 +84,9 @@ archaeology.
 The clean-slate crate includes:
 
 - Sync wave-protocol substrate: protocol, kernel (a port of the root reference kernel,
-  graphrefly-rs:D15), node, ctx, batch.
+  graphrefly-rs:D15), node, ctx, batch. An ERROR carries an `ErrorPayload`: a JSON
+  value other than a boolean, or bytes, which is what it crosses a wire bridge as
+  (graphrefly-rs:D23).
 - Graph-layer Rust API: `graph`, state/producer/derived/effect/mount helpers,
   describe/observe/profile, operators, sources, and passive storage helpers.
 - Composition and diagnostics helpers such as `pipe`, `stratify`, and

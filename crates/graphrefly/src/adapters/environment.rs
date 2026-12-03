@@ -15,7 +15,7 @@ use crate::environment::{
 };
 use crate::graph::{Graph, GraphNodeOpts};
 use crate::node::{Node, NodeOpts, Policy};
-use crate::protocol::{GraphError, Message};
+use crate::protocol::{ErrorPayload, GraphError, Message};
 use crate::resilience::RetryPolicy;
 
 type CancelSlot = Rc<RefCell<Option<DriverCancel>>>;
@@ -46,8 +46,9 @@ pub enum OutboundEvent<T, R> {
         error: String,
     },
     UpstreamComplete,
+    /// The source's ERROR, with its payload (graphrefly-rs:D23).
     UpstreamError {
-        error: String,
+        error: ErrorPayload,
     },
 }
 
@@ -89,7 +90,8 @@ pub struct OutboundBundle<T: 'static, R: 'static> {
     pub events: Node<OutboundEvent<T, R>>,
     pub status: Node<OutboundStatus>,
     pub attempts: Node<u32>,
-    pub errors: Node<String>,
+    /// Each failed attempt's error, as a text payload, and the source's ERROR payload.
+    pub errors: Node<ErrorPayload>,
 }
 
 #[derive(Clone, Default)]
@@ -1435,7 +1437,7 @@ where
                 ])),
                 Some(DepTerminal::Error(error)) => ctx.down(crate::protocol::data_wave([
                     OutboundEvent::<T, R>::UpstreamError {
-                        error: error.to_string(),
+                        error: error.clone(),
                     },
                 ])),
                 None => {}
@@ -1654,7 +1656,7 @@ where
             ctx.state_set(next.clone());
             ctx.down(crate::protocol::data_wave([next]));
             if let Some(DepTerminal::Error(error)) = ctx.dep(0).terminal() {
-                ctx.down(vec![Message::Error(error.to_string().into())]);
+                ctx.down(vec![Message::Error(error.clone())]);
             }
         },
         status_opts,
@@ -1676,15 +1678,16 @@ where
         },
         GraphNodeOpts::named(format!("{name}/attempts")),
     );
-    let errors = graph.node_opts::<String, _>(
+    let errors = graph.node_opts::<ErrorPayload, _>(
         vec![events.erased()],
         move |ctx| {
             let mut emitted = Vec::new();
             for event in ctx.dep(0).values::<OutboundEvent<T, R>>() {
                 match event.as_ref() {
-                    OutboundEvent::Retry { error, .. }
-                    | OutboundEvent::Exhausted { error, .. }
-                    | OutboundEvent::UpstreamError { error } => emitted.push(error.clone()),
+                    OutboundEvent::Retry { error, .. } | OutboundEvent::Exhausted { error, .. } => {
+                        emitted.push(ErrorPayload::from(error.as_str()))
+                    }
+                    OutboundEvent::UpstreamError { error } => emitted.push(error.clone()),
                     OutboundEvent::Attempt { .. }
                     | OutboundEvent::Sent { .. }
                     | OutboundEvent::UpstreamComplete => {}

@@ -2,7 +2,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
-use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Command;
@@ -76,7 +75,9 @@ fn collect_errors<T: Clone + 'static>(node: &graphrefly::Node<T>) -> Rc<RefCell<
     let _keep = node.subscribe(move |msgs: &[graphrefly::Message<graphrefly::AnyValue>]| {
         let handle = |msg: &graphrefly::Message<graphrefly::AnyValue>| {
             if let Message::Error(error) = msg {
-                seen_sink.borrow_mut().push(error.to_string());
+                seen_sink
+                    .borrow_mut()
+                    .push(error.as_str().expect("a text payload").to_owned());
             }
         };
         for msg in msgs {
@@ -678,7 +679,9 @@ fn source_primitives_cover_empty_never_and_throw_error() {
         failed.subscribe(move |msgs: &[graphrefly::Message<graphrefly::AnyValue>]| {
             let handle = |msg: &graphrefly::Message<graphrefly::AnyValue>| {
                 if let Message::Error(error) = msg {
-                    failed_sink.borrow_mut().push(format!("ERROR:{error}"));
+                    failed_sink
+                        .borrow_mut()
+                        .push(format!("ERROR:{}", error.as_str().expect("a text payload")));
                 }
             };
             for msg in msgs {
@@ -739,7 +742,7 @@ fn sync_value_from_helpers_are_host_boundary_reads_without_runtime() {
     );
     assert_eq!(
         first_sync_value_from(&failed),
-        Err(SyncValueFromError::Error("sync boom".to_owned()))
+        Err(SyncValueFromError::Error("sync boom".into()))
     );
 
     let state = g.state_opts(10i32, GraphNodeOpts::named("sync_live_state"));
@@ -771,7 +774,7 @@ fn sync_value_from_helpers_fail_closed_on_terminal_mixed_windows() {
     );
     assert_eq!(
         first_sync_value_from(&data_then_error_first),
-        Err(SyncValueFromError::Error("after data".to_owned())),
+        Err(SyncValueFromError::Error("after data".into())),
         "ERROR in the synchronous window outranks a convenient DATA value"
     );
     let data_then_error_single: Node<i32> = g.init_node(
@@ -784,7 +787,7 @@ fn sync_value_from_helpers_fail_closed_on_terminal_mixed_windows() {
     );
     assert_eq!(
         single_sync_value_from(&data_then_error_single),
-        Err(SyncValueFromError::Error("after data".to_owned()))
+        Err(SyncValueFromError::Error("after data".into()))
     );
 }
 
@@ -879,12 +882,12 @@ fn source_factory_names_are_stable_in_describe() {
         GraphNodeOpts::named("throw_error"),
     );
     g.init_node(
-        future_local(|| async { Ok::<_, io::Error>(1i32) }),
+        future_local(|| async { Ok::<_, String>(1i32) }),
         vec![],
         GraphNodeOpts::named("future_local"),
     );
     g.init_node(
-        stream_local(|| VecStream::new([Ok::<_, io::Error>(1i32)])),
+        stream_local(|| VecStream::new([Ok::<_, String>(1i32)])),
         vec![],
         GraphNodeOpts::named("stream_local"),
     );
@@ -1489,7 +1492,7 @@ fn missing_driver_reports_source_activation_error() {
     assert_eq!(timed.status().output, graphrefly::OutputStatus::Errored);
 
     let future = g.init_node(
-        future_local(|| async { Ok::<_, io::Error>(7i32) }),
+        future_local(|| async { Ok::<_, String>(7i32) }),
         vec![],
         GraphNodeOpts::named("future_missing"),
     );
@@ -1509,7 +1512,7 @@ fn missing_driver_reports_source_activation_error() {
     );
 
     let stream = g.init_node(
-        stream_local(|| VecStream::new([Ok::<_, io::Error>(1i32)])),
+        stream_local(|| VecStream::new([Ok::<_, String>(1i32)])),
         vec![],
         GraphNodeOpts::named("stream_missing"),
     );
@@ -2323,7 +2326,7 @@ fn local_future_and_stream_sources_emit_via_driver_boundary() {
     });
 
     let future = g.init_node(
-        future_local(|| async { Ok::<_, io::Error>(42i32) }),
+        future_local(|| async { Ok::<_, String>(42i32) }),
         vec![],
         GraphNodeOpts::named("future"),
     );
@@ -2336,9 +2339,9 @@ fn local_future_and_stream_sources_emit_via_driver_boundary() {
     let stream = g.init_node(
         stream_local(|| {
             VecStream::new([
-                Ok::<_, io::Error>(1i32),
-                Ok::<_, io::Error>(2),
-                Ok::<_, io::Error>(3),
+                Ok::<_, String>(1i32),
+                Ok::<_, String>(2),
+                Ok::<_, String>(3),
             ])
         }),
         vec![],
@@ -2359,7 +2362,7 @@ fn local_future_and_stream_sources_cancel_spawned_work_on_unsubscribe() {
     });
 
     let future = g.init_node(
-        future_local(|| async { Ok::<_, io::Error>(42i32) }),
+        future_local(|| async { Ok::<_, String>(42i32) }),
         vec![],
         GraphNodeOpts::named("future_cancel"),
     );
@@ -2401,7 +2404,7 @@ fn local_future_and_stream_sources_cancel_spawned_work_on_unsubscribe() {
     assert!(future_shapes.borrow().is_empty());
 
     let stream = g.init_node(
-        stream_local(|| VecStream::new([Ok::<_, io::Error>(1i32), Ok::<_, io::Error>(2)])),
+        stream_local(|| VecStream::new([Ok::<_, String>(1i32), Ok::<_, String>(2)])),
         vec![],
         GraphNodeOpts::named("stream_cancel"),
     );
@@ -2452,7 +2455,7 @@ fn local_future_and_stream_sources_route_errors_into_protocol() {
     });
 
     let future = g.init_node(
-        future_local(|| async { Err::<i32, _>(io::Error::other("future failed")) }),
+        future_local(|| async { Err::<i32, _>("future failed") }),
         vec![],
         GraphNodeOpts::named("future_error"),
     );
@@ -2464,9 +2467,9 @@ fn local_future_and_stream_sources_route_errors_into_protocol() {
     let stream = g.init_node(
         stream_local(|| {
             VecStream::new([
-                Ok::<_, io::Error>(1i32),
-                Err(io::Error::other("stream failed")),
-                Ok::<_, io::Error>(2),
+                Ok::<_, String>(1i32),
+                Err("stream failed".to_owned()),
+                Ok::<_, String>(2),
             ])
         }),
         vec![],
@@ -2648,7 +2651,9 @@ fn throttle_reactivation_starts_a_new_lifetime_on_the_source_snapshot() {
                         .expect("throttle emits i32")
                 )),
                 Message::Complete => first_sink.borrow_mut().push("COMPLETE".to_owned()),
-                Message::Error(error) => first_sink.borrow_mut().push(format!("ERROR:{error}")),
+                Message::Error(error) => first_sink
+                    .borrow_mut()
+                    .push(format!("ERROR:{}", error.as_str().expect("a text payload"))),
                 Message::Start | Message::Pending | Message::Resolved | Message::Invalidate => {}
             };
             for msg in msgs {
@@ -2680,7 +2685,9 @@ fn throttle_reactivation_starts_a_new_lifetime_on_the_source_snapshot() {
                         .expect("throttle emits i32")
                 )),
                 Message::Complete => second_sink.borrow_mut().push("COMPLETE".to_owned()),
-                Message::Error(error) => second_sink.borrow_mut().push(format!("ERROR:{error}")),
+                Message::Error(error) => second_sink
+                    .borrow_mut()
+                    .push(format!("ERROR:{}", error.as_str().expect("a text payload"))),
                 Message::Start | Message::Pending | Message::Resolved | Message::Invalidate => {}
             };
             for msg in msgs {
@@ -3238,7 +3245,9 @@ fn tap_callback_panic_becomes_error_and_seals_output() {
                 "DATA:{}",
                 value.as_ref().downcast_ref::<i32>().expect("tap emits i32")
             )),
-            Message::Error(error) => sink.borrow_mut().push(format!("ERROR:{error}")),
+            Message::Error(error) => sink
+                .borrow_mut()
+                .push(format!("ERROR:{}", error.as_str().expect("a text payload"))),
             Message::Complete => sink.borrow_mut().push("COMPLETE".to_owned()),
             Message::Start | Message::Pending | Message::Resolved | Message::Invalidate => {}
         };

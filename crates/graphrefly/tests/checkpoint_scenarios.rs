@@ -51,7 +51,7 @@ fn fmt_msg(m: &Message<AnyValue>) -> String {
             Some(j) => format!("DATA {j}"),
             None => "DATA ?".to_owned(),
         },
-        Message::Error(e) => format!("ERROR {e}"),
+        Message::Error(e) => format!("ERROR {}", e.as_str().expect("a text payload")),
         other => format!("{other:?}"),
     }
 }
@@ -101,7 +101,7 @@ fn term(t: Option<&DepTerminal>) -> String {
     match t {
         None => "-".to_owned(),
         Some(DepTerminal::Complete) => "COMPLETE".to_owned(),
-        Some(DepTerminal::Error(e)) => format!("ERROR {e}"),
+        Some(DepTerminal::Error(e)) => format!("ERROR {}", e.as_str().expect("a text payload")),
     }
 }
 
@@ -931,9 +931,17 @@ fn c38_capture_is_refused_inside_a_wave_and_inside_a_batch_body() {
 }
 
 /// C-38 — "Captures ... are refused, as are values, private state and payloads that are
-/// not JSON" (R-checkpoint@3). The ERROR payload is not written: see the module report.
+/// not JSON" (R-checkpoint@3). An ERROR payload that is not JSON is a bytes payload
+/// (graphrefly-rs:D23).
 #[test]
 fn c38_values_and_private_state_that_are_not_json_are_refused_at_capture() {
+    let g = graph();
+    let e = g.state_opts(json!(1), named("e"));
+    e.error(vec![1u8, 2, 3]);
+    assert_eq!(
+        capture_err(&g),
+        "not restorable: e: its ERROR payload is not JSON"
+    );
     let g = graph();
     g.state_opts(not_json(), named("s"));
     assert_eq!(
@@ -3168,4 +3176,34 @@ fn c57_restored_and_subscribed_first_t_gives_what_the_live_graph_gives() {
     assert_eq!(take(&tl), arrays(&[&["PENDING", "DATA 2"]]));
     st(&r, "a").set(json!(5));
     assert_eq!(take(&tl), arrays(&[&["PENDING", "DATA 8"]]));
+}
+
+/// graphrefly-rs:D23 — a checkpoint saves a JSON ERROR payload as it is, and the restore
+/// gives the same payload back.
+#[test]
+fn a_json_error_payload_round_trips_through_a_checkpoint() {
+    let payload = json!({ "code": 7, "why": [null, 1.5, "x"] });
+    let g = graph();
+    let a = g.state_opts(json!(1), named("a"));
+    a.error(payload.clone());
+    let cp = g.checkpoint().unwrap();
+    let saved = cp.nodes.iter().find(|n| n.id == "a").unwrap();
+    assert_eq!(
+        saved.terminal,
+        GraphCheckpointTerminal::Error {
+            error: payload.clone()
+        }
+    );
+    let (_env, rs) = fresh();
+    let r = restore(&cp, &rs);
+    let got: Rc<RefCell<Vec<graphrefly::ErrorPayload>>> = Rc::default();
+    let sink = got.clone();
+    let _u = nd(&r, "a").subscribe(move |msgs: &[Message<AnyValue>]| {
+        for m in msgs {
+            if let Message::Error(e) = m {
+                sink.borrow_mut().push(e.clone());
+            }
+        }
+    });
+    assert_eq!(*got.borrow(), [graphrefly::ErrorPayload::Json(payload)]);
 }

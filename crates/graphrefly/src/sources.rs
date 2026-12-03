@@ -30,7 +30,7 @@ use crate::environment::{
 use crate::node::Node;
 use crate::node::NodeOpts;
 use crate::operators::Operator;
-use crate::protocol::{AnyValue, GraphError, Message};
+use crate::protocol::{AnyValue, ErrorPayload, GraphError, Message};
 
 /// A source whose work is opened by its setup (R-lifetime@2): `body` runs once per
 /// lifetime, before the (empty) function's first run, with that run's ctx, and hands
@@ -120,11 +120,24 @@ fn never_op<T: 'static>() -> Operator<T> {
 }
 
 /// throw_error: terminate with ERROR on activation.
-pub fn throw_error<T: 'static>(err: impl Into<String>) -> Operator<T> {
+///
+/// # Panics
+///
+/// Panics for a payload its recipe cannot save and restore: bytes (the recipe is JSON)
+/// or a boolean, which is no ERROR payload (graphrefly:D814, graphrefly-rs:D23).
+pub fn throw_error<T: 'static>(err: impl Into<ErrorPayload>) -> Operator<T> {
     let err = err.into();
-    let config = serde_json::json!({ "error": err });
+    // Its recipe saves the payload, so it is JSON (graphrefly-rs:D23).
+    let ErrorPayload::Json(json) = &err else {
+        panic!("throw_error: its payload is saved in its recipe, so it is JSON, not bytes");
+    };
+    assert!(
+        !json.is_boolean(),
+        "throw_error: a boolean is no ERROR payload (graphrefly:D814)"
+    );
+    let config = serde_json::json!({ "error": json });
     Operator::fixed("throwError", 0, NodeOpts::default(), move |ctx| {
-        ctx.down(vec![Message::Error(err.clone().into())]);
+        ctx.down(vec![Message::Error(err.clone())]);
     })
     .with_recipe("throwError", Some(config))
 }
@@ -135,7 +148,7 @@ pub enum SyncValueFromError {
     /// The node completed before emitting a DATA value.
     CompleteWithoutData,
     /// The node emitted a protocol ERROR before the helper could return a value.
-    Error(String),
+    Error(ErrorPayload),
     /// The node stayed live after the synchronous subscribe/current-drain window.
     Pending,
     /// The node emitted more than one DATA value before completing.
@@ -148,7 +161,11 @@ impl fmt::Display for SyncValueFromError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::CompleteWithoutData => f.write_str("node completed before emitting DATA"),
-            Self::Error(error) => write!(f, "node emitted ERROR: {error}"),
+            Self::Error(error) => write!(
+                f,
+                "node emitted ERROR: {}",
+                crate::report::error_text(error)
+            ),
             Self::Pending => f.write_str("node did not synchronously emit a final value"),
             Self::TooManyValues => f.write_str("node emitted more than one DATA value"),
             Self::ValueTypeMismatch => f.write_str("node emitted DATA with an unexpected type"),
@@ -208,7 +225,7 @@ where
 struct SyncValueCapture<T> {
     first: Option<T>,
     value_count: usize,
-    error: Option<String>,
+    error: Option<ErrorPayload>,
     completed: bool,
     type_mismatch: bool,
 }
@@ -242,7 +259,7 @@ where
             },
             Message::Error(error) => {
                 if self.error.is_none() {
-                    self.error = Some(error.to_string());
+                    self.error = Some(error.clone());
                 }
             }
             Message::Complete => {
@@ -355,7 +372,7 @@ fn process_source(factory: &'static str, command: ProcessCommand) -> Operator<Pr
                             out.down(vec![Message::Data(Rc::new(result)), Message::Complete]);
                         }
                         Err(error) => {
-                            out.down(vec![Message::error(error)]);
+                            out.down(vec![Message::error(error.to_string())]);
                         }
                     }
                 }),
@@ -406,7 +423,7 @@ pub fn from_http_with_options(request: HttpRequest) -> Operator<HttpResponse> {
                         Ok(response) => {
                             out.down(vec![Message::Data(Rc::new(response)), Message::Complete]);
                         }
-                        Err(error) => out.down(vec![Message::error(error)]),
+                        Err(error) => out.down(vec![Message::error(error.to_string())]),
                     }
                 }),
             );
@@ -447,7 +464,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                     SseDriverEvent::Error(error) => {
                         if callback_active.get() {
                             cleanup_driver_work(&callback_active, &callback_cancel);
-                            out.down(vec![Message::error(error)]);
+                            out.down(vec![Message::error(error.to_string())]);
                         }
                     }
                     SseDriverEvent::Complete => {
@@ -489,7 +506,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                         }
                         if let Err(error) = validate_sse_head(&head) {
                             cleanup_driver_work(&callback_active, &callback_cancel);
-                            out.down(vec![Message::error(error)]);
+                            out.down(vec![Message::error(error.to_string())]);
                         }
                     }
                     HttpStreamDriverEvent::Chunk(chunk) => {
@@ -519,7 +536,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                                 }
                                 if callback_active.get() {
                                     cleanup_driver_work(&callback_active, &callback_cancel);
-                                    out.down(vec![Message::error(error)]);
+                                    out.down(vec![Message::error(error.to_string())]);
                                 }
                             }
                         }
@@ -527,7 +544,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                     HttpStreamDriverEvent::Error(error) => {
                         if callback_active.get() {
                             cleanup_driver_work(&callback_active, &callback_cancel);
-                            out.down(vec![Message::error(error)]);
+                            out.down(vec![Message::error(error.to_string())]);
                         }
                     }
                     HttpStreamDriverEvent::Complete => {
@@ -554,7 +571,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                                 }
                                 if callback_active.get() {
                                     cleanup_driver_work(&callback_active, &callback_cancel);
-                                    out.down(vec![Message::error(error)]);
+                                    out.down(vec![Message::error(error.to_string())]);
                                 }
                                 return;
                             }
@@ -788,7 +805,7 @@ pub fn from_websocket_with_options(request: WebSocketRequest) -> Operator<WebSoc
                 WebSocketDriverEvent::Error(error) => {
                     if callback_active.get() {
                         cleanup_driver_work(&callback_active, &callback_cancel);
-                        out.down(vec![Message::error(error)]);
+                        out.down(vec![Message::error(error.to_string())]);
                     }
                 }
                 WebSocketDriverEvent::Complete => {
@@ -850,7 +867,7 @@ pub fn from_webhook_with_options(registration: WebhookRegistration) -> Operator<
                 WebhookDriverEvent::Error(error) => {
                     if callback_active.get() {
                         cleanup_driver_work(&callback_active, &callback_cancel);
-                        out.down(vec![Message::error(error)]);
+                        out.down(vec![Message::error(error.to_string())]);
                     }
                 }
                 WebhookDriverEvent::Complete => {
@@ -1100,7 +1117,7 @@ where
             let mut watcher = match notify::recommended_watcher(tx) {
                 Ok(watcher) => watcher,
                 Err(error) => {
-                    ctx.down(vec![Message::error(error)]);
+                    ctx.down(vec![Message::error(error.to_string())]);
                     return;
                 }
             };
@@ -1111,7 +1128,7 @@ where
             };
             for root in &roots {
                 if let Err(error) = watcher.watch(&root.root, mode) {
-                    ctx.down(vec![Message::error(error)]);
+                    ctx.down(vec![Message::error(error.to_string())]);
                     return;
                 }
             }
@@ -1144,7 +1161,7 @@ where
                             }
                             Ok(Err(error)) => {
                                 cleanup_fs_watch(&active_tick, &cancel_tick, &watcher_tick);
-                                out.down(vec![Message::error(error)]);
+                                out.down(vec![Message::error(error.to_string())]);
                                 return;
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
@@ -1946,13 +1963,14 @@ pub fn interval(ms: u64) -> Operator<u64> {
 
 /// future_local: run a fresh single-thread local fallible future on activation.
 ///
-/// `Ok(value)` emits DATA then COMPLETE; `Err(error)` emits ERROR. A plain Rust
+/// `Ok(value)` emits DATA then COMPLETE; `Err(error)` emits ERROR carrying `error` as
+/// an [`ErrorPayload`]. A plain Rust
 /// `Future<Output = T>` has no rejection channel, so Rust async sources use the
 /// fallible `Result` shape as the protocol error bridge.
 pub fn future_local<T, E, Fut>(make: impl Fn() -> Fut + 'static) -> Operator<T>
 where
     T: 'static,
-    E: Error + 'static,
+    E: Into<ErrorPayload> + 'static,
     Fut: Future<Output = Result<T, E>> + 'static,
 {
     source_op(
@@ -1972,7 +1990,7 @@ where
             let cancel = driver.spawn_local(Box::pin(async move {
                 match future.await {
                     Ok(value) => out.down(vec![Message::Data(Rc::new(value)), Message::Complete]),
-                    Err(error) => out.down(vec![Message::error(error)]),
+                    Err(error) => out.down(vec![Message::Error(error.into().thrown())]),
                 }
             }));
             on_close.set(cancel);
@@ -1982,11 +2000,12 @@ where
 
 /// stream_local: pump a fresh single-thread local fallible stream through the
 /// graph-local driver. Every `Ok(item)` becomes DATA; stream exhaustion emits
-/// COMPLETE; the first `Err(error)` emits ERROR and terminates the source.
+/// COMPLETE; the first `Err(error)` emits ERROR carrying `error` as an
+/// [`ErrorPayload`] and terminates the source.
 pub fn stream_local<T, E, S>(make: impl Fn() -> S + 'static) -> Operator<T>
 where
     T: 'static,
-    E: Error + 'static,
+    E: Into<ErrorPayload> + 'static,
     S: Stream<Item = Result<T, E>> + 'static,
 {
     source_op(
@@ -2009,7 +2028,7 @@ where
                     match next {
                         Some(Ok(value)) => out.down(vec![Message::Data(Rc::new(value))]),
                         Some(Err(error)) => {
-                            out.down(vec![Message::error(error)]);
+                            out.down(vec![Message::Error(error.into().thrown())]);
                             break;
                         }
                         None => {

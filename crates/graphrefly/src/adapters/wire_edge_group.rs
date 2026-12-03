@@ -14,9 +14,12 @@
 //!   the edges of a cause settle in that one wave and a fan-in over them runs once.
 //!   Nothing waits across graphs and nothing is drained by hand.
 //!
-//! DATA values and ERROR payloads cross as bytes (`Vec<u8>`), which the application
-//! encodes; an ERROR's payload is its message's UTF-8 bytes. Bridge nodes carry no
-//! recipe: they are local-only for a checkpoint (R-bridge@2 does not cover it).
+//! DATA values and ERROR payloads cross as bytes, which the application encodes
+//! (R-bridge@2): a DATA value is a `Vec<u8>` and an ERROR payload an
+//! [`ErrorPayload::Bytes`]; any other value or payload is a panic of the outbound
+//! node, so its ERROR. An inbound ERROR's bytes arrive as [`ErrorPayload::Bytes`].
+//! Bridge nodes carry no recipe: they are local-only for a checkpoint (R-bridge@2 does
+//! not cover it).
 
 pub use super::bridge_protobuf::WireEdgeCause;
 use std::cell::Cell;
@@ -27,7 +30,7 @@ use super::bridge_protobuf::{CanonicalWireEdgeArrays, CanonicalWireMessage};
 use crate::ctx::{Ctx, DepTerminal};
 use crate::graph::{Graph, GraphNodeOpts};
 use crate::node::{Core, Node, NodeOpts, Policy};
-use crate::protocol::{AnyValue, Message};
+use crate::protocol::{AnyValue, ErrorPayload, Message};
 
 /// What an edge last brought, as the gate keeps it: the values of its last array that
 /// carried DATA, then its terminal.
@@ -144,6 +147,16 @@ fn manual_opts(name: &str, invalidate_manual: bool) -> GraphNodeOpts {
     })
 }
 
+/// An ERROR payload's bytes; any other payload is a panic (R-bridge@2).
+fn error_bytes_of(payload: &ErrorPayload, id: &str, edge: &str) -> Vec<u8> {
+    match payload {
+        ErrorPayload::Bytes(bytes) => bytes.clone(),
+        ErrorPayload::Json(_) => panic!(
+            "{id}: edge {edge} sent an ERROR whose payload is not bytes; encode it before the edge"
+        ),
+    }
+}
+
 fn bytes_of(value: &AnyValue, id: &str, edge: &str) -> Vec<u8> {
     match value.downcast_ref::<Vec<u8>>() {
         Some(bytes) => bytes.clone(),
@@ -172,8 +185,8 @@ fn brought(ctx: &Ctx, i: usize, id: &str, edge: &str) -> Vec<Vec<CanonicalWireMe
     }
     match ctx.dep(i).terminal() {
         Some(DepTerminal::Complete) => arrays.push(vec![CanonicalWireMessage::Complete]),
-        Some(DepTerminal::Error(message)) => arrays.push(vec![CanonicalWireMessage::Error(
-            message.as_bytes().to_vec(),
+        Some(DepTerminal::Error(payload)) => arrays.push(vec![CanonicalWireMessage::Error(
+            error_bytes_of(payload, id, edge),
         )]),
         None => {}
     }
@@ -184,8 +197,9 @@ fn brought(ctx: &Ctx, i: usize, id: &str, edge: &str) -> Vec<Vec<CanonicalWireMe
 /// node). A session is one lifetime of this node: its setup names the session, and
 /// its causes are numbered from 1. The first run carries every edge's snapshot, with
 /// an INVALIDATE ahead of it for an edge without a value, one whose snapshot is its
-/// terminal alone included (R-bridge@2). A DATA value that is not `Vec<u8>` is a panic
-/// of the outbound node, so its ERROR.
+/// terminal alone included (R-bridge@2). A DATA value that is not `Vec<u8>`, or an ERROR
+/// payload that is not [`ErrorPayload::Bytes`], is a panic of the outbound node, so its
+/// ERROR.
 pub fn wire_edge_group_out(
     graph: &Graph,
     name: impl Into<String>,
@@ -519,7 +533,7 @@ fn to_message(m: &CanonicalWireMessage) -> Message<AnyValue> {
         CanonicalWireMessage::Invalidate => Message::Invalidate,
         CanonicalWireMessage::Complete => Message::Complete,
         CanonicalWireMessage::Error(payload) => {
-            Message::Error(String::from_utf8_lossy(payload).into_owned().into())
+            Message::Error(ErrorPayload::Bytes(payload.clone()))
         }
     }
 }

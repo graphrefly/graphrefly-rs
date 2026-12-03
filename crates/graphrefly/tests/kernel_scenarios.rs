@@ -69,11 +69,11 @@ fn payload(v: &AnyValue) -> String {
     }
 }
 
-/// One message as `KIND` or `KIND payload` (DATA's value, ERROR's `to_string()`).
+/// One message as `KIND` or `KIND payload` (DATA's value, ERROR's text payload).
 fn fmt_msg(m: &Message<AnyValue>) -> String {
     match m {
         Message::Data(v) => format!("DATA {}", payload(v)),
-        Message::Error(e) => format!("ERROR {e}"),
+        Message::Error(e) => format!("ERROR {}", e.as_str().expect("a text payload")),
         other => format!("{other:?}"),
     }
 }
@@ -181,7 +181,7 @@ fn w(d: DepView<'_>) -> Vec<Vec<i32>> {
 fn term(t: Option<&DepTerminal>) -> Option<String> {
     t.map(|t| match t {
         DepTerminal::Complete => "COMPLETE".to_owned(),
-        DepTerminal::Error(e) => format!("ERROR {e}"),
+        DepTerminal::Error(e) => format!("ERROR {}", e.as_str().expect("a text payload")),
     })
 }
 
@@ -249,7 +249,8 @@ fn record_errors<T: 'static>(node: &Node<T>) -> (Events, Unsub) {
     let unsub = node.subscribe(move |msgs: &[Message<AnyValue>]| {
         for m in msgs {
             if let Message::Error(e) = m {
-                sink.borrow_mut().push(e.to_string());
+                sink.borrow_mut()
+                    .push(e.as_str().expect("a text payload").to_owned());
             }
         }
     });
@@ -4708,4 +4709,118 @@ fn c60_an_empty_array_is_no_output() {
     assert!(take(&log).is_empty(), "an empty late array starts no wave");
     send(&kept, vec![data(5)]);
     assert_eq!(take(&log), arrays(&[&["PENDING", "DATA 5"]]));
+}
+
+// ── graphrefly-rs:D23: what an ERROR carries ───────────────────────────────
+
+/// Every ERROR payload `node` delivers to a sink.
+fn error_payloads<T: 'static>(node: &Node<T>) -> (Shared<graphrefly::ErrorPayload>, Unsub) {
+    let seen: Shared<graphrefly::ErrorPayload> = Rc::default();
+    let sink = seen.clone();
+    let unsub = node.subscribe(move |msgs: &[Message<AnyValue>]| {
+        for m in msgs {
+            if let Message::Error(e) = m {
+                sink.borrow_mut().push(e.clone());
+            }
+        }
+    });
+    (seen, unsub)
+}
+
+// R-messages, graphrefly:D814 (1): a JSON number, null and record are payloads, and a
+// dependent's DepView::terminal gives the same payload.
+#[test]
+fn a_json_payload_reaches_a_sink_and_a_dependents_terminal() {
+    for payload in [
+        json!(42),
+        json!(null),
+        json!({ "code": 7, "why": ["a", 1.5] }),
+    ] {
+        let g = graph();
+        let s = g.state_empty::<i32>();
+        let terminals: Shared<Option<DepTerminal>> = Rc::default();
+        let dependent = {
+            cl!(terminals);
+            g.node_opts::<i32, _>(
+                vec![s.erased()],
+                move |ctx: &Ctx| {
+                    let end = ctx.dep(0).terminal().cloned();
+                    terminals.borrow_mut().push(end.clone());
+                    if let Some(DepTerminal::Error(e)) = end {
+                        ctx.down(vec![Message::Error(e)]);
+                    }
+                },
+                GraphNodeOpts::named("d").with_node(NodeOpts {
+                    error: Manual,
+                    ..NodeOpts::default()
+                }),
+            )
+        };
+        let (at_sink, _u1) = error_payloads(s.node());
+        let (at_dependent, _u2) = error_payloads(&dependent);
+        s.error(payload.clone());
+        let want = graphrefly::ErrorPayload::Json(payload.clone());
+        assert_eq!(*at_sink.borrow(), std::slice::from_ref(&want), "{payload}");
+        assert_eq!(
+            terminals.borrow().last(),
+            Some(&Some(DepTerminal::Error(want.clone()))),
+            "{payload}"
+        );
+        // The dependent sends the payload it was given: its sink gets the same one.
+        assert_eq!(*at_dependent.borrow(), [want], "{payload}");
+    }
+}
+
+// graphrefly:D814 (2): at a host write a boolean payload is not written, and the write
+// fails.
+#[test]
+fn a_boolean_payload_is_refused_at_a_host_write() {
+    let g = graph();
+    let s = g.state(1i32);
+    let (log, _u) = rec(s.node());
+    take(&log);
+    for payload in [json!(true), json!(false)] {
+        let refused = catch_unwind(AssertUnwindSafe(|| s.error(payload.clone())));
+        assert!(refused.is_err(), "{payload} is refused");
+    }
+    assert!(take(&log).is_empty(), "nothing was written");
+    s.set(2);
+    assert_eq!(
+        take(&log),
+        arrays(&[&["PENDING", "DATA 2"]]),
+        "the state is live"
+    );
+}
+
+// graphrefly:D814 (2): in node output a boolean payload is an invalid output array, so
+// a panic and the node's ERROR; a later array through DeferredCtx panics to its caller.
+#[test]
+fn a_boolean_payload_in_node_output_is_the_nodes_error() {
+    let g = graph();
+    let s = g.state(1i32);
+    let kept: Slot = Rc::default();
+    let n = {
+        cl!(kept);
+        g.node::<i32, _>(vec![s.erased()], move |ctx: &Ctx| {
+            *kept.borrow_mut() = Some(ctx.defer());
+            if *ctx.dep(0).value::<i32>().unwrap() == 2 {
+                ctx.down(vec![Message::error(json!(true))]);
+            }
+        })
+    };
+    let (errors, _u) = error_payloads(&n);
+    let deferred = kept.borrow().clone().expect("the first run kept its ctx");
+    let refused = catch_unwind(AssertUnwindSafe(|| {
+        deferred.down(vec![Message::error(json!(false))])
+    }));
+    assert!(
+        refused.is_err(),
+        "a later array with a boolean payload is refused"
+    );
+    assert!(errors.borrow().is_empty());
+    s.set(2);
+    let errors = errors.borrow();
+    assert_eq!(errors.len(), 1);
+    let text = errors[0].as_str().expect("a panic's text payload");
+    assert!(text.contains("may not be a boolean"), "{text}");
 }

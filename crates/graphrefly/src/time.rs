@@ -43,7 +43,7 @@ use crate::ctx::{Ctx, DeferredCtx, DepTerminal, DepView};
 use crate::lifetime::{cleanup, Cleanup};
 use crate::node::{NodeOpts, Policy};
 use crate::operators::Operator;
-use crate::protocol::{AnyValue, Message, Wave};
+use crate::protocol::{AnyValue, ErrorPayload, Message, Wave};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
@@ -277,7 +277,7 @@ fn occurrences(source: &DepView<'_>) -> Vec<AnyValue> {
     source.raw_waves().iter().flatten().cloned().collect()
 }
 
-fn errored(source: &DepView<'_>) -> Option<Rc<str>> {
+fn errored(source: &DepView<'_>) -> Option<ErrorPayload> {
     match source.terminal() {
         Some(DepTerminal::Error(e)) => Some(e.clone()),
         _ => None,

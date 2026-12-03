@@ -54,6 +54,11 @@
 //! rebuild a graph's state (R-checkpoint@3), refusing what they cannot carry with
 //! `not restorable: <id>: <reason>`.
 //!
+//! An ERROR carries an [`ErrorPayload`] (graphrefly-rs:D23): a JSON diagnostic value
+//! (any JSON value but a boolean, null included) or bytes, which is what an ERROR
+//! crosses a wire bridge as. A boolean payload is refused (graphrefly:D814 (2)); a
+//! panic gives its text message, or the empty string (graphrefly:D814 (3)).
+//!
 //! ```
 //! use std::cell::RefCell;
 //! use std::rc::Rc;
@@ -328,7 +333,7 @@ pub use process::{
     ProcessEventDraft, ProcessReducer, ProcessReducerFn, ProcessReduction, ProcessRuntimeFact,
     ProcessStatus, ProcessStatusState,
 };
-pub use protocol::{AnyValue, GraphError, Message, Wave};
+pub use protocol::{AnyValue, ErrorPayload, GraphError, Message, Wave};
 pub use recover::{catch_error, latest_async, pause, repeat, retry, RepeatOpts, RetryOpts};
 pub use render::{
     mermaid_live_url, topology_to_ascii, topology_to_d2, topology_to_d2_with_direction,

@@ -75,7 +75,7 @@ fn show_msg(m: &Message<AnyValue>) -> String {
         Message::Resolved => "RESOLVED".to_owned(),
         Message::Invalidate => "INVALIDATE".to_owned(),
         Message::Complete => "COMPLETE".to_owned(),
-        Message::Error(e) => format!("ERROR({e})"),
+        Message::Error(e) => format!("ERROR({})", e.as_str().expect("a text payload")),
     }
 }
 

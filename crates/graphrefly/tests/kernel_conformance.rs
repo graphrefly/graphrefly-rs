@@ -404,7 +404,9 @@ fn c23_ctx_deps_gives_arrays_terminal_and_latest() {
     fn terminal_name(t: Option<&graphrefly::DepTerminal>) -> Option<String> {
         t.map(|t| match t {
             graphrefly::DepTerminal::Complete => "COMPLETE".to_owned(),
-            graphrefly::DepTerminal::Error(e) => format!("ERROR {e}"),
+            graphrefly::DepTerminal::Error(e) => {
+                format!("ERROR {}", e.as_str().expect("a text payload"))
+            }
         })
     }
     let a = g.state_empty::<i32>();
@@ -838,7 +840,9 @@ use graphrefly::Policy::{Auto, Manual};
 fn terminal_name(t: Option<&graphrefly::DepTerminal>) -> Option<String> {
     t.map(|t| match t {
         graphrefly::DepTerminal::Complete => "COMPLETE".to_owned(),
-        graphrefly::DepTerminal::Error(e) => format!("ERROR {e}"),
+        graphrefly::DepTerminal::Error(e) => {
+            format!("ERROR {}", e.as_str().expect("a text payload"))
+        }
     })
 }
 

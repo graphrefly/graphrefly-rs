@@ -20,7 +20,7 @@ use crate::ctx::{Ctx, DepRecord, DepTerminal};
 use crate::environment::EnvironmentDrivers;
 use crate::lifetime::{AbortSignal, Cleanup, CleanupCtx, Setup};
 use crate::node::{Core, Policy};
-use crate::protocol::{AnyValue, Message};
+use crate::protocol::{AnyValue, ErrorPayload, Message};
 use crate::report::HostReporter;
 
 pub(crate) type Msg = Message<AnyValue>;
@@ -273,21 +273,23 @@ fn terminal_of(m: &Msg) -> DepTerminal {
 }
 
 /// What a panic gives as its ERROR payload: its message when it is text, and the
-/// empty string otherwise (R-failure@5, graphrefly:D814, graphrefly-rs:D15 (6)).
-pub(crate) fn error_payload(payload: &(dyn std::any::Any + Send)) -> Rc<str> {
+/// empty string otherwise (R-failure@5, graphrefly:D814 (3), graphrefly-rs:D23).
+pub(crate) fn error_payload(payload: &(dyn std::any::Any + Send)) -> ErrorPayload {
     payload
         .downcast_ref::<&str>()
-        .map(|s| Rc::from(*s))
+        .map(|s| ErrorPayload::from(*s))
         .or_else(|| {
             payload
                 .downcast_ref::<String>()
-                .map(|s| Rc::from(s.as_str()))
+                .map(|s| ErrorPayload::from(s.as_str()))
         })
-        .unwrap_or_else(|| Rc::from(""))
+        .unwrap_or_else(|| ErrorPayload::from(""))
 }
 
 /// Checks the order of one submitted array (R-wave): START, PENDING and RESOLVED are
-/// the kernel's, and a terminal must come last. Panics before anything is accepted.
+/// the kernel's, and a terminal must come last. An ERROR whose payload is a boolean is
+/// an invalid array too (graphrefly:D814 (2), graphrefly-rs:D23). Panics before
+/// anything is accepted.
 pub(crate) fn check_shape(msgs: &[Msg]) {
     if let Some(m) = msgs.iter().find(|m| m.is_kernel_only()) {
         panic!(
@@ -299,6 +301,12 @@ pub(crate) fn check_shape(msgs: &[Msg]) {
             end + 1 == msgs.len(),
             "a terminal must be the last message of its array (R-wave)"
         );
+        if let Message::Error(payload) = &msgs[end] {
+            assert!(
+                !payload.is_boolean(),
+                "an ERROR payload may not be a boolean (graphrefly:D814 (2))"
+            );
+        }
     }
 }
 

@@ -213,7 +213,7 @@ where
             match ctx.dep(source_index).terminal() {
                 Some(DepTerminal::Complete) => ctx.down(vec![Message::Complete]),
                 Some(DepTerminal::Error(error)) => {
-                    ctx.down(vec![Message::Error(error.to_string().into())]);
+                    ctx.down(vec![Message::Error(error.clone())]);
                 }
                 None => {}
             }

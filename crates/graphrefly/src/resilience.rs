@@ -7,6 +7,7 @@
 use crate::ctx::DepTerminal;
 use crate::graph::{Graph, GraphNodeOpts};
 use crate::node::{Node, Policy};
+use crate::protocol::ErrorPayload;
 use crate::time::timeout;
 
 /// Delay strategy for retry/reconnect attempts.
@@ -178,7 +179,8 @@ pub enum TimeoutStatus {
 pub struct TimeoutBundle<T: 'static> {
     pub node: Node<T>,
     pub status: Node<TimeoutStatus>,
-    pub errors: Node<String>,
+    /// The node's ERROR payload (graphrefly-rs:D23).
+    pub errors: Node<ErrorPayload>,
 }
 
 #[derive(Clone)]
@@ -455,11 +457,11 @@ where
         },
         timeout_projection_opts(format!("{name}/status")),
     );
-    let errors = graph.node_opts::<String, _>(
+    let errors = graph.node_opts::<ErrorPayload, _>(
         vec![node.erased()],
         move |ctx| {
             if let Some(DepTerminal::Error(error)) = ctx.dep(0).terminal() {
-                ctx.down(crate::protocol::data_wave([error.to_string()]));
+                ctx.down(crate::protocol::data_wave([error.clone()]));
             }
         },
         timeout_projection_opts(format!("{name}/errors")),

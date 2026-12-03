@@ -218,7 +218,8 @@ pub(crate) mod test_support {
             Message::Resolved => "RESOLVED".into(),
             Message::Invalidate => "INVALIDATE".into(),
             Message::Complete => "COMPLETE".into(),
-            Message::Error(e) => format!("ERROR({e:?})"),
+            Message::Error(crate::protocol::ErrorPayload::Json(e)) => format!("ERROR({e})"),
+            Message::Error(crate::protocol::ErrorPayload::Bytes(b)) => format!("ERROR({b:?})"),
         }
     }
 

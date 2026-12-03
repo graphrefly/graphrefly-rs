@@ -24,6 +24,79 @@ pub type AnyValue = Rc<dyn std::any::Any>;
 /// `Box<dyn Error>` / `Exception`. Single-thread (D22) ⇒ no `Send + Sync` bound.
 pub type GraphError = Box<dyn std::error::Error + 'static>;
 
+/// What an ERROR carries (R-messages, graphrefly:D814, graphrefly-rs:D23): a closed
+/// type, JSON or bytes.
+///
+/// - `Json` is a diagnostic value: a string, number, record, array or JSON null. A
+///   boolean is not a payload (graphrefly:D814 (2)): in node output it is an invalid
+///   output array, so a panic and the node's ERROR; at a host write it is not
+///   written and the write fails.
+/// - `Bytes` is what an ERROR crosses a bridge as (R-bridge@2); the application
+///   encodes it. A checkpoint refuses it, since its content is not JSON.
+///
+/// A panic gives `Json(String)` of its message for a `&str` or `String` payload and
+/// `Json("")` otherwise. Payloads compare by this type's equality.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum ErrorPayload {
+    /// A JSON diagnostic value (any JSON value but a boolean).
+    Json(serde_json::Value),
+    /// Bytes, as an ERROR crosses a bridge (R-bridge@2).
+    Bytes(Vec<u8>),
+}
+
+impl ErrorPayload {
+    /// The payload of a thrown value: a boolean is no payload, so it gives the empty
+    /// string, as a throw of one does (R-failure@5, graphrefly:D814 (3)). The library's
+    /// async adapters send a job's `Err` through this, so a boolean cannot strand the
+    /// node without a terminal.
+    #[must_use]
+    pub(crate) fn thrown(self) -> Self {
+        match self {
+            ErrorPayload::Json(serde_json::Value::Bool(_)) => ErrorPayload::Json("".into()),
+            other => other,
+        }
+    }
+}
+
+impl ErrorPayload {
+    /// The text of a `Json` string payload; `None` for any other payload.
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            ErrorPayload::Json(serde_json::Value::String(s)) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Whether this payload is refused by graphrefly:D814 (2): a JSON boolean.
+    pub(crate) fn is_boolean(&self) -> bool {
+        matches!(self, ErrorPayload::Json(serde_json::Value::Bool(_)))
+    }
+}
+
+impl From<&str> for ErrorPayload {
+    fn from(text: &str) -> Self {
+        ErrorPayload::Json(serde_json::Value::String(text.to_owned()))
+    }
+}
+
+impl From<String> for ErrorPayload {
+    fn from(text: String) -> Self {
+        ErrorPayload::Json(serde_json::Value::String(text))
+    }
+}
+
+impl From<serde_json::Value> for ErrorPayload {
+    fn from(value: serde_json::Value) -> Self {
+        ErrorPayload::Json(value)
+    }
+}
+
+impl From<Vec<u8>> for ErrorPayload {
+    fn from(bytes: Vec<u8>) -> Self {
+        ErrorPayload::Bytes(bytes)
+    }
+}
+
 /// One protocol message (R-messages). The type set is closed: START, PENDING,
 /// DATA, RESOLVED, INVALIDATE, COMPLETE and ERROR (graphrefly:D797, active by
 /// graphrefly:D798). Messages travel only downstream; there is no upward channel
@@ -50,9 +123,9 @@ pub enum Message<T> {
     Invalidate,
     /// Clean end of the node's current instance (R-terminals).
     Complete,
-    /// Error end of the node's current instance. Its payload is a string
-    /// (R-messages, graphrefly:D814, graphrefly-rs:D15 (6)).
-    Error(Rc<str>),
+    /// Error end of the node's current instance, carrying an [`ErrorPayload`]
+    /// (R-messages, graphrefly:D814, graphrefly-rs:D23).
+    Error(ErrorPayload),
 }
 
 impl<T: Clone> Clone for Message<T> {
@@ -70,9 +143,9 @@ impl<T: Clone> Clone for Message<T> {
 }
 
 impl<T> Message<T> {
-    /// An ERROR whose payload is `error`'s message.
-    pub fn error(error: impl std::fmt::Display) -> Self {
-        Message::Error(Rc::from(error.to_string()))
+    /// An ERROR carrying `payload`: text, a JSON value or bytes (graphrefly-rs:D23).
+    pub fn error(payload: impl Into<ErrorPayload>) -> Self {
+        Message::Error(payload.into())
     }
 
     /// Whether this message is COMPLETE or ERROR.
@@ -128,5 +201,26 @@ mod tests {
         assert!(!Message::Data(1).is_kernel_only());
         assert!(!Message::<i32>::Invalidate.is_kernel_only());
         assert!(!Message::<i32>::Complete.is_kernel_only());
+    }
+
+    // R-failure@5, graphrefly:D814 (3): a thrown boolean is no payload; it gives "".
+    #[test]
+    fn a_thrown_boolean_gives_the_empty_string() {
+        assert_eq!(
+            ErrorPayload::from(serde_json::json!(true)).thrown(),
+            ErrorPayload::from("")
+        );
+        assert_eq!(
+            ErrorPayload::from(serde_json::json!(0)).thrown(),
+            ErrorPayload::from(serde_json::json!(0))
+        );
+        assert_eq!(
+            ErrorPayload::from(serde_json::json!(false)).thrown(),
+            ErrorPayload::from("")
+        );
+        assert_eq!(
+            ErrorPayload::from(vec![1u8, 2]).thrown(),
+            ErrorPayload::Bytes(vec![1, 2])
+        );
     }
 }

@@ -7,7 +7,6 @@
 //! async driver and emitted through `DeferredCtx` as a fresh later wave.
 
 use std::cell::Cell;
-use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use crate::ctx::Ctx;
 use crate::graph::{Graph, GraphNodeOpts};
 use crate::node::{Core, Node, NodeOpts, Policy};
 use crate::operators::Operator;
-use crate::protocol::Message;
+use crate::protocol::{ErrorPayload, Message};
 
 /// Why a worker job could not be submitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,7 +22,7 @@ enum WorkerSubmitError {
     MissingRuntime,
 }
 
-type WorkerTask<R> = Box<dyn FnOnce() -> Result<R, String> + Send + 'static>;
+type WorkerTask<R> = Box<dyn FnOnce() -> Result<R, ErrorPayload> + Send + 'static>;
 
 /// One job for Tokio's blocking pool.
 struct WorkerJob<R> {
@@ -32,7 +31,7 @@ struct WorkerJob<R> {
 }
 
 impl<R: Send + 'static> WorkerJob<R> {
-    fn spawn(self) -> tokio::task::JoinHandle<Result<R, String>> {
+    fn spawn(self) -> tokio::task::JoinHandle<Result<R, ErrorPayload>> {
         self.handle.spawn_blocking(self.task)
     }
 }
@@ -41,14 +40,14 @@ fn submit_worker<I, R, E, C>(input: I, compute: Arc<C>) -> Result<WorkerJob<R>, 
 where
     I: Send + 'static,
     R: Send + 'static,
-    E: fmt::Display + Send + 'static,
+    E: Into<ErrorPayload> + Send + 'static,
     C: Fn(I) -> Result<R, E> + Send + Sync + 'static,
 {
     let handle =
         tokio::runtime::Handle::try_current().map_err(|_| WorkerSubmitError::MissingRuntime)?;
     Ok(WorkerJob {
         handle,
-        task: Box::new(move || compute(input).map_err(|error| error.to_string())),
+        task: Box::new(move || compute(input).map_err(Into::into)),
     })
 }
 
@@ -69,7 +68,7 @@ pub fn worker_derived<I, R, E, P, C>(
 where
     I: Send + 'static,
     R: Send + 'static,
-    E: fmt::Display + Send + 'static,
+    E: Into<ErrorPayload> + Send + 'static,
     P: Fn(&Ctx) -> Option<I> + 'static,
     C: Fn(I) -> Result<R, E> + Send + Sync + 'static,
 {
@@ -131,7 +130,7 @@ where
                 }
                 match joined {
                     Ok(Ok(value)) => out.down(vec![Message::Data(Rc::new(value))]),
-                    Ok(Err(error)) => out.down(vec![Message::error(error)]),
+                    Ok(Err(error)) => out.down(vec![Message::Error(error.thrown())]),
                     Err(error) => out.down(vec![Message::Error(
                         format!("worker_derived: worker task failed: {error}").into(),
                     )]),
@@ -291,7 +290,9 @@ mod tests {
                 move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
                     let handle = |msg: &crate::protocol::Message<crate::protocol::AnyValue>| {
                         if let Message::Error(error) = msg {
-                            errors_sink.borrow_mut().push(error.to_string());
+                            errors_sink
+                                .borrow_mut()
+                                .push(error.as_str().expect("a text payload").to_owned());
                         }
                     };
                     for msg in msgs {
@@ -331,7 +332,9 @@ mod tests {
                 move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
                     let handle = |msg: &crate::protocol::Message<crate::protocol::AnyValue>| {
                         if let Message::Error(error) = msg {
-                            errors_sink.borrow_mut().push(error.to_string());
+                            errors_sink
+                                .borrow_mut()
+                                .push(error.as_str().expect("a text payload").to_owned());
                         }
                     };
                     for msg in msgs {
@@ -460,7 +463,9 @@ mod tests {
             move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
                 let handle = |msg: &crate::protocol::Message<crate::protocol::AnyValue>| {
                     if let Message::Error(error) = msg {
-                        errors_sink.borrow_mut().push(error.to_string());
+                        errors_sink
+                            .borrow_mut()
+                            .push(error.as_str().expect("a text payload").to_owned());
                     }
                 };
                 for msg in msgs {
@@ -527,7 +532,9 @@ mod tests {
             move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
                 let handle = |msg: &crate::protocol::Message<crate::protocol::AnyValue>| {
                     if let Message::Error(error) = msg {
-                        errors_sink.borrow_mut().push(error.to_string());
+                        errors_sink
+                            .borrow_mut()
+                            .push(error.as_str().expect("a text payload").to_owned());
                     }
                 };
                 for msg in msgs {

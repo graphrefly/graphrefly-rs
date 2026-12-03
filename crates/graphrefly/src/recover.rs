@@ -31,7 +31,6 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::fmt::Display;
 use std::future::Future;
 use std::rc::{Rc, Weak};
 use std::sync::Once;
@@ -47,7 +46,7 @@ use crate::modules::restart::owned;
 use crate::modules::{data_of, RestartRetry, Restartable};
 use crate::node::{Core, Node, NodeOpts, Policy};
 use crate::operators::Operator;
-use crate::protocol::{AnyValue, Message};
+use crate::protocol::{AnyValue, ErrorPayload, Message};
 
 /// The policies of catchError and latestAsync: every terminal and INVALIDATE of the
 /// input is the function's to handle.
@@ -98,14 +97,16 @@ fn switched(ctx: &Ctx) -> bool {
 /// dependencies, which a checkpoint keeps by graph id, so the replacement is a node of
 /// the graph.
 ///
-/// `handler` gets the ERROR's payload. It is a callback: give the node a recipe in its
+/// `handler` gets the ERROR's [`ErrorPayload`]. It is a callback: give the node a recipe in its
 /// options and register a restore descriptor to capture it (graphrefly-rs:D19 (5)).
 ///
 /// # Panics
 ///
 /// The node panics when its run asks to follow a node of another graph, the node
 /// itself or a node that depends on it; the panic is the node's ERROR (R-failure).
-pub fn catch_error<T: 'static>(handler: impl Fn(&str) -> Node<T> + 'static) -> Operator<T> {
+pub fn catch_error<T: 'static>(
+    handler: impl Fn(&ErrorPayload) -> Node<T> + 'static,
+) -> Operator<T> {
     Operator::fixed("catchError", 1, manual_opts(), move |ctx: &Ctx| {
         let switched = switched(ctx);
         ctx.state_set(json!({ "switched": switched }));
@@ -431,7 +432,7 @@ type AsyncJobFn<S, T, E> =
     Rc<dyn Fn(&S, AbortSignal) -> std::pin::Pin<Box<dyn Future<Output = Result<T, E>>>>>;
 
 /// Starts the job for `value`: the job before it loses its right to publish first.
-fn start<S: 'static, T: 'static, E: Display + 'static>(
+fn start<S: 'static, T: 'static, E: Into<ErrorPayload> + 'static>(
     ctx: &Ctx,
     st: &Rc<SharedPending>,
     f: &AsyncJobFn<S, T, E>,
@@ -480,7 +481,7 @@ fn start<S: 'static, T: 'static, E: Display + 'static>(
                     later.down(vec![Message::Complete]);
                 }
             }
-            Err(e) => later.down(vec![Message::error(e)]),
+            Err(e) => later.down(vec![Message::Error(e.into().thrown())]),
         }
     }));
     let mut s = st.borrow_mut();
@@ -514,7 +515,7 @@ fn holds_pending<S: 'static>(source: Option<Rc<S>>, pending: &AnyValue) -> bool 
 ///
 /// After the source's COMPLETE it waits for the current job, sends its result and then
 /// completes in an array of its own; with no current job it completes at once. The
-/// current job's `Err` ends it with an ERROR whose payload is the error's `Display`
+/// current job's `Err` ends it with an ERROR carrying the error as an [`ErrorPayload`]
 /// (R-failure); the source's ERROR ends it at once and aborts the job. A source
 /// INVALIDATE retracts the output, takes the current job's right to publish and aborts
 /// its signal; DATA after the last INVALIDATE of a wave starts one job, and the operator
@@ -536,7 +537,7 @@ pub fn latest_async<S, T, E, Fut>(f: impl Fn(&S, AbortSignal) -> Fut + 'static) 
 where
     S: 'static,
     T: 'static,
-    E: Display + 'static,
+    E: Into<ErrorPayload> + 'static,
     Fut: Future<Output = Result<T, E>> + 'static,
 {
     register_pending_encoder();
@@ -777,6 +778,24 @@ mod tests {
         );
     }
 
+    // A job's Err is the job's throw: a boolean is no payload and gives "" (R-failure@5,
+    // graphrefly:D814 (3)); the node still ends, not stranded by a refused array.
+    #[test]
+    fn a_job_failing_with_a_boolean_ends_latest_async_with_the_empty_string() {
+        let (g, jobs) = with_jobs();
+        let s = g.state(1i32);
+        let x = g.init_node(
+            latest_async(|_: &i32, _: AbortSignal| async {
+                Err::<i32, _>(serde_json::json!(true))
+            }),
+            vec![s.erased()],
+            GraphNodeOpts::named("x"),
+        );
+        let t = Trace::new();
+        let _k = t.sub("k", "x", &x);
+        assert_eq!(t.during(|| jobs.run()), ["k <- x: [PENDING, ERROR(\"\")]"]);
+    }
+
     #[test]
     fn without_a_driver_a_job_cannot_start_and_latest_async_ends_with_error() {
         let g = graph();
@@ -824,12 +843,12 @@ mod tests {
         let g = graph();
         let s = g.state_empty_opts::<i32>(GraphNodeOpts::named("s"));
         let r = g.state_opts(7i32, GraphNodeOpts::named("r"));
-        let got = Rc::new(RefCell::new(Vec::<String>::new()));
+        let got = Rc::new(RefCell::new(Vec::<ErrorPayload>::new()));
         let seen = got.clone();
         let fallback = r.node().clone();
         let x = g.init_node(
-            catch_error(move |e: &str| {
-                seen.borrow_mut().push(e.to_owned());
+            catch_error(move |e: &ErrorPayload| {
+                seen.borrow_mut().push(e.clone());
                 fallback.clone()
             }),
             vec![s.erased()],
@@ -842,7 +861,7 @@ mod tests {
             out,
             ["k <- x: [PENDING, RESOLVED]", "k <- x: [PENDING, DATA(7)]"]
         );
-        assert_eq!(*got.borrow(), ["boom"]);
+        assert_eq!(*got.borrow(), [ErrorPayload::from("boom")]);
         let cp = g.checkpoint().unwrap();
         let x_saved = cp.nodes.iter().find(|n| n.id == "x").unwrap();
         assert_eq!(x_saved.private_state, Some(json!({ "switched": true })));
@@ -856,7 +875,7 @@ mod tests {
         let s = g.state_empty::<i32>();
         let elsewhere = other.state(1i32).node().clone();
         let x = g.init_node(
-            catch_error(move |_: &str| elsewhere.clone()),
+            catch_error(move |_: &ErrorPayload| elsewhere.clone()),
             vec![s.erased()],
             GraphNodeOpts::named("x"),
         );

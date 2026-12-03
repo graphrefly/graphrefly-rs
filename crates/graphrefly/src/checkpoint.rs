@@ -43,7 +43,7 @@ use crate::graph::{Graph, GraphNodeOpts, GraphOptions, RestoreFactoryMeta};
 use crate::json::validate_strict_json_value;
 use crate::node::NodeFn;
 use crate::node::{Core, NodeSeed, Policy};
-use crate::protocol::AnyValue;
+use crate::protocol::{AnyValue, ErrorPayload};
 
 /// The tag of this package's checkpoint layout (R-checkpoint@1, graphrefly:D802):
 /// each package defines its own layout, so the tag names the package. The layout:
@@ -639,8 +639,8 @@ impl OperatorRestoreDescriptor {
             "never" => crate::sources::never(),
             "throwError" => crate::sources::throw_error(
                 field("error")
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default(),
+                    .filter(|v| !v.is_boolean())
+                    .ok_or_else(|| not_restorable(ctx.id, "its recipe has no ERROR payload"))?,
             ),
             "take" => crate::operators::take(count("n")?),
             "skip" => crate::operators::skip(count("n")?),
@@ -1287,7 +1287,7 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
                                     not_restorable(&entry.id, "its received values are not JSON")
                                 })?
                             },
-                            terminal: terminal_to_json(input.ended.as_ref()),
+                            terminal: terminal_to_json(input.ended.as_ref(), &entry.id)?,
                             replaced: input.replaced,
                         })
                     })
@@ -1321,7 +1321,7 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
             deps: dep_ids,
             lifetime_deps,
             values,
-            terminal: terminal_to_json(runtime.ended.as_ref()),
+            terminal: terminal_to_json(runtime.ended.as_ref(), &entry.id)?,
             private_state,
             received,
             meta: if entry.meta.is_empty() {
@@ -1439,27 +1439,31 @@ fn values_to_json(values: &[AnyValue], path: &str) -> RestoreResult<Vec<GraphChe
         .collect()
 }
 
-fn terminal_to_json(ended: Option<&DepTerminal>) -> GraphCheckpointTerminal {
-    match ended {
+/// A terminal as a checkpoint saves it: a JSON ERROR payload as it is; a bytes
+/// payload is refused, as its content is not JSON (graphrefly-rs:D23).
+fn terminal_to_json(
+    ended: Option<&DepTerminal>,
+    id: &str,
+) -> RestoreResult<GraphCheckpointTerminal> {
+    Ok(match ended {
         None => GraphCheckpointTerminal::None,
         Some(DepTerminal::Complete) => GraphCheckpointTerminal::Complete,
-        Some(DepTerminal::Error(message)) => GraphCheckpointTerminal::Error {
-            error: GraphCheckpointJson::String(message.to_string()),
+        Some(DepTerminal::Error(ErrorPayload::Json(error))) => GraphCheckpointTerminal::Error {
+            error: error.clone(),
         },
-    }
+        Some(DepTerminal::Error(ErrorPayload::Bytes(_))) => {
+            return Err(not_restorable(id, "its ERROR payload is not JSON"))
+        }
+    })
 }
 
 fn terminal_from_json(terminal: &GraphCheckpointTerminal) -> Option<DepTerminal> {
     match terminal {
         GraphCheckpointTerminal::None => None,
         GraphCheckpointTerminal::Complete => Some(DepTerminal::Complete),
-        GraphCheckpointTerminal::Error { error } => Some(DepTerminal::Error(
-            match error {
-                GraphCheckpointJson::String(message) => message.clone(),
-                other => other.to_string(),
-            }
-            .into(),
-        )),
+        GraphCheckpointTerminal::Error { error } => {
+            Some(DepTerminal::Error(ErrorPayload::Json(error.clone())))
+        }
     }
 }
 
@@ -1575,6 +1579,14 @@ fn dyn_to_json(value: &dyn std::any::Any, path: &str) -> RestoreResult<GraphChec
         return Ok(out);
     }
     if let Some(v) = value.downcast_ref::<GraphCheckpointJson>() {
+        validate_checkpoint_json(v, path)?;
+        return Ok(v.clone());
+    }
+    // An ERROR payload held as a value (e.g. a bundle's errors node) is JSON when it is
+    // Json (graphrefly-rs:D23).
+    if let Some(crate::protocol::ErrorPayload::Json(v)) =
+        value.downcast_ref::<crate::protocol::ErrorPayload>()
+    {
         validate_checkpoint_json(v, path)?;
         return Ok(v.clone());
     }
@@ -2300,5 +2312,69 @@ mod freed_graph_tests {
         drop(list);
         drop(g);
         assert!(!registered());
+    }
+}
+
+#[cfg(test)]
+mod error_payload_tests {
+    use crate::checkpoint::{default_restore_registry, restore_graph, RestoreGraphOptions};
+    use crate::graph::{graph, GraphNodeOpts};
+    use crate::protocol::ErrorPayload;
+    use serde_json::json;
+
+    // graphrefly-rs:D23: throwError's payload round-trips through its recipe, null
+    // included; a boolean or bytes one is refused when it is built.
+    #[test]
+    fn throw_error_round_trips_its_payload_and_refuses_one_it_cannot_save() {
+        for payload in [json!("boom"), json!(null), json!({ "code": 1 })] {
+            let g = graph();
+            let t = g.init_node(
+                crate::sources::throw_error::<i32>(payload.clone()),
+                vec![],
+                GraphNodeOpts::named("t"),
+            );
+            let _keep = t.subscribe(|_| {});
+            let restored = restore_graph(
+                g.checkpoint().unwrap(),
+                RestoreGraphOptions::new(default_restore_registry()),
+            )
+            .unwrap();
+            let node = restored.find("t").unwrap();
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let sink = seen.clone();
+            let _stop = node.subscribe(move |msgs| {
+                for m in msgs {
+                    if let crate::protocol::Message::Error(e) = m {
+                        *sink.borrow_mut() = Some(e.clone());
+                    }
+                }
+            });
+            assert_eq!(*seen.borrow(), Some(ErrorPayload::Json(payload)));
+        }
+        for bad in [
+            ErrorPayload::from(json!(true)),
+            ErrorPayload::Bytes(vec![1]),
+        ] {
+            let refused = std::panic::catch_unwind(|| {
+                let _ = crate::sources::throw_error::<i32>(bad.clone());
+            });
+            assert!(refused.is_err());
+        }
+    }
+
+    // An ERROR payload held as a DATA value is captured when it is JSON and refused
+    // when it is bytes.
+    #[test]
+    fn an_error_payload_value_is_captured_as_json_and_bytes_are_refused() {
+        let g = graph();
+        let e = g.state_opts(
+            ErrorPayload::from(json!({ "code": 2 })),
+            GraphNodeOpts::named("e"),
+        );
+        let saved = g.checkpoint().unwrap();
+        assert_eq!(saved.nodes[0].values, vec![json!({ "code": 2 })]);
+        e.set(ErrorPayload::Bytes(vec![1]));
+        let refused = g.checkpoint().unwrap_err().to_string();
+        assert!(refused.contains("not JSON"), "{refused}");
     }
 }

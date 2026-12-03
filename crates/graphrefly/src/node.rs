@@ -12,7 +12,7 @@ use crate::ctx::{Ctx, DepTerminal};
 use crate::environment::EnvironmentDrivers;
 pub use crate::kernel::NodeFn;
 use crate::kernel::{Kernel, Kind, Lifetime, Make, Msg, Seed, WriteFn};
-use crate::protocol::{AnyValue, Message, Wave};
+use crate::protocol::{AnyValue, ErrorPayload, Message, Wave};
 
 /// A node's cache status (R-node): no retained value, a pending mark it received or
 /// sent in the current wave is unsettled, or ready.
@@ -896,9 +896,13 @@ impl<T: 'static> State<T> {
         self.node.down(vec![Message::Complete]);
     }
 
-    /// Ends the state with ERROR carrying `error`'s message (R-terminals).
-    pub fn error(&self, error: impl std::fmt::Display) {
-        self.node.down(vec![Message::error(error)]);
+    /// Ends the state with ERROR carrying `payload` (R-terminals, graphrefly-rs:D23).
+    ///
+    /// # Panics
+    ///
+    /// A boolean payload is not written, and the write panics (graphrefly:D814 (2)).
+    pub fn error(&self, payload: impl Into<ErrorPayload>) {
+        self.node.down(vec![Message::error(payload)]);
     }
 }
 

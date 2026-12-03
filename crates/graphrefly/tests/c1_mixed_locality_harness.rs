@@ -10,8 +10,8 @@ use std::rc::Rc;
 use graphrefly::{
     decode_canonical_wire_edge_cause, encode_canonical_wire_edge_cause, frame_sink, frame_source,
     graph, wire_edge_group_in, wire_edge_group_out, AnyValue, CanonicalWireEdgeArrays,
-    CanonicalWireMessage, FrameDeliver, Graph, GraphNodeOpts, Message, Node, WireEdgeCause,
-    WireEdgeIssue,
+    CanonicalWireMessage, ErrorPayload, FrameDeliver, Graph, GraphNodeOpts, Message, Node,
+    WireEdgeCause, WireEdgeIssue,
 };
 
 type Queue = Rc<RefCell<VecDeque<WireEdgeCause>>>;
@@ -553,4 +553,140 @@ fn inbound_activated_late_starts_from_what_its_edge_last_brought() {
         })
     };
     assert_eq!(*seen.borrow(), vec![1], "x's last value, from cause 1");
+}
+
+/// R-bridge@2, graphrefly-rs:D23: an ERROR payload crosses as bytes. A bytes payload is
+/// carried as its bytes and arrives as bytes; any other payload is a throw, so an
+/// ERROR, of the outbound node.
+#[test]
+fn an_error_payload_crosses_as_bytes_and_any_other_is_a_throw_of_the_outbound_node() {
+    let s = graph();
+    let r = graph();
+    let x = s.state_opts(vec![1u8], GraphNodeOpts::named("x"));
+    let q: Queue = Rc::default();
+    let slot: Slot = Rc::default();
+    let out = wire_edge_group_out(&s, "g/out", "g", vec![("x".into(), x.erased())]);
+    let src = hand_source(&r, "g/frames", &slot);
+    let gin = wire_edge_group_in(&r, "g", "g", &src, &["x"]);
+    let got: Rc<RefCell<Vec<ErrorPayload>>> = Rc::default();
+    let _ux = {
+        let got = got.clone();
+        gin.inbound["x"].subscribe(move |msgs: &[Message<AnyValue>]| {
+            for m in msgs {
+                if let Message::Error(e) = m {
+                    got.borrow_mut().push(e.clone());
+                }
+            }
+        })
+    };
+    let _uo = out.subscribe(queue_sink(&q));
+    deliver_all(&q, &slot);
+
+    x.error(vec![9u8, 8]);
+    let sent: Vec<CanonicalWireMessage> = q.borrow()[0].edges[0]
+        .arrays
+        .iter()
+        .flatten()
+        .cloned()
+        .collect();
+    assert_eq!(sent, vec![CanonicalWireMessage::Error(vec![9, 8])]);
+    deliver_all(&q, &slot);
+    assert_eq!(*got.borrow(), vec![ErrorPayload::Bytes(vec![9, 8])]);
+
+    // A JSON payload is not bytes: the outbound node throws, and nothing crosses.
+    let y = s.state_opts(vec![1u8], GraphNodeOpts::named("y"));
+    let bad = wire_edge_group_out(&s, "bad/out", "bad", vec![("y".into(), y.erased())]);
+    let bad_q: Queue = Rc::default();
+    let bad_errors: Rc<RefCell<Vec<ErrorPayload>>> = Rc::default();
+    let _ub = {
+        let bad_errors = bad_errors.clone();
+        let frames = queue_sink(&bad_q);
+        bad.subscribe(move |msgs: &[Message<AnyValue>]| {
+            frames(msgs);
+            for m in msgs {
+                if let Message::Error(e) = m {
+                    bad_errors.borrow_mut().push(e.clone());
+                }
+            }
+        })
+    };
+    bad_q.borrow_mut().clear();
+    y.error("boom");
+    assert_eq!(bad.status().output, graphrefly::OutputStatus::Errored);
+    assert!(
+        bad_q.borrow().is_empty(),
+        "no frame carries the JSON payload"
+    );
+    let text = bad_errors.borrow()[0]
+        .as_str()
+        .expect("a panic's text payload")
+        .to_owned();
+    assert!(text.contains("not bytes"), "{text}");
+}
+
+/// R-bridge@2 and the root's C-1b addition: a bytes ERROR ends only its edge and the
+/// group goes on; a payload that is not bytes, a throw's own included, is a throw of
+/// the outbound node, and after it no edge crosses.
+#[test]
+fn an_edge_error_and_an_edge_throw_follow_the_group_rule() {
+    // (1) Bytes: the edge ends, the outbound node does not, another edge crosses.
+    let s = graph();
+    let x = s.state_opts(vec![1u8], GraphNodeOpts::named("x"));
+    let y = s.state_opts(vec![2u8], GraphNodeOpts::named("y"));
+    let out = wire_edge_group_out(
+        &s,
+        "g/out",
+        "g",
+        vec![("x".into(), x.erased()), ("y".into(), y.erased())],
+    );
+    let q: Queue = Rc::default();
+    let _uo = out.subscribe(queue_sink(&q));
+    q.borrow_mut().clear();
+    x.error(vec![7u8]);
+    assert_eq!(out.status().output, graphrefly::OutputStatus::Open);
+    q.borrow_mut().clear();
+    y.set(vec![3u8]);
+    assert_eq!(q.borrow().len(), 1, "y still crosses");
+
+    // (2) A text payload: the outbound node throws, and no edge crosses after it.
+    let s = graph();
+    let x = s.state_opts(vec![1u8], GraphNodeOpts::named("x"));
+    let y = s.state_opts(vec![2u8], GraphNodeOpts::named("y"));
+    let out = wire_edge_group_out(
+        &s,
+        "g/out",
+        "g",
+        vec![("x".into(), x.erased()), ("y".into(), y.erased())],
+    );
+    let q: Queue = Rc::default();
+    let _uo = out.subscribe(queue_sink(&q));
+    q.borrow_mut().clear();
+    x.error("text");
+    assert_eq!(out.status().output, graphrefly::OutputStatus::Errored);
+    y.set(vec![3u8]);
+    assert!(
+        q.borrow().is_empty(),
+        "nothing crosses once the outbound node has ended"
+    );
+
+    // (3) A node on the edge throws: its ERROR's payload is text, so the same.
+    let s = graph();
+    let a = s.state_opts(1i32, GraphNodeOpts::named("a"));
+    let thrower = s.node_opts::<Vec<u8>, _>(
+        vec![a.erased()],
+        |ctx| {
+            if ctx.dep(0).value::<i32>().is_some_and(|v| *v == 2) {
+                panic!("edge node failed");
+            }
+            ctx.down(vec![Message::Data(Rc::new(vec![1u8]) as AnyValue)]);
+        },
+        GraphNodeOpts::named("e"),
+    );
+    let out = wire_edge_group_out(&s, "g/out", "g", vec![("e".into(), thrower.erased())]);
+    let q: Queue = Rc::default();
+    let _uo = out.subscribe(queue_sink(&q));
+    q.borrow_mut().clear();
+    a.set(2);
+    assert_eq!(out.status().output, graphrefly::OutputStatus::Errored);
+    assert!(q.borrow().is_empty());
 }

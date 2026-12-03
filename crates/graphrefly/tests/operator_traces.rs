@@ -47,9 +47,9 @@ use graphrefly::{
 };
 use graphrefly::{
     distinct_until_changed, filter, first, graph_opts, last, map, merge, pairwise, reduce, scan,
-    skip, take, take_while, tap, valve, AnyValue, Core, DriverCancel, Graph, GraphNodeOpts,
-    GraphOptions, LocalAsyncDriver, Message, Node, Operator, ReplaceOpts, RestoreFactoryMeta,
-    Values,
+    skip, take, take_while, tap, valve, AnyValue, Core, DriverCancel, ErrorPayload, Graph,
+    GraphNodeOpts, GraphOptions, LocalAsyncDriver, Message, Node, Operator, ReplaceOpts,
+    RestoreFactoryMeta, Values,
 };
 use serde_json::{json, Value};
 
@@ -267,19 +267,6 @@ impl ManualClock {
 // Values
 // ---------------------------------------------------------------------------
 
-/// An ERROR payload a step gives, kept as the JSON it was written as.
-#[derive(Debug)]
-struct JsonError(Value);
-
-impl std::fmt::Display for JsonError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.0 {
-            Value::String(s) => f.write_str(s),
-            other => write!(f, "{other}"),
-        }
-    }
-}
-
 fn any_to_json(value: &AnyValue) -> Value {
     if let Some(v) = value.downcast_ref::<Value>() {
         return v.clone();
@@ -309,7 +296,10 @@ fn messages_to_json(msgs: &[Message<AnyValue>]) -> Value {
                 Message::Resolved => json!(["RESOLVED"]),
                 Message::Invalidate => json!(["INVALIDATE"]),
                 Message::Complete => json!(["COMPLETE"]),
-                Message::Error(e) => json!(["ERROR", e.to_string()]),
+                Message::Error(ErrorPayload::Json(e)) => json!(["ERROR", e]),
+                Message::Error(ErrorPayload::Bytes(_)) => {
+                    panic!("an ERROR of a trace carries JSON, not bytes")
+                }
             })
             .collect(),
     )
@@ -368,7 +358,7 @@ struct Env {
 struct TraceJob {
     node: String,
     input: Value,
-    result: Rc<RefCell<Option<Result<Value, JsonError>>>>,
+    result: Rc<RefCell<Option<Result<Value, ErrorPayload>>>>,
     settled: bool,
     signal: AbortSignal,
     aborts: Option<String>,
@@ -385,7 +375,7 @@ impl Env {
         input: &Value,
         signal: AbortSignal,
         aborts: Option<String>,
-    ) -> impl std::future::Future<Output = Result<Value, JsonError>> {
+    ) -> impl std::future::Future<Output = Result<Value, ErrorPayload>> {
         let result = Rc::new(RefCell::new(None));
         self.jobs.borrow_mut().push(TraceJob {
             node: node.to_owned(),
@@ -404,7 +394,7 @@ impl Env {
     }
 
     /// Settles the oldest unsettled job `node` started for `input`.
-    fn settle(&self, node: &str, input: &Value, with: Result<Value, JsonError>) -> bool {
+    fn settle(&self, node: &str, input: &Value, with: Result<Value, ErrorPayload>) -> bool {
         let mut jobs = self.jobs.borrow_mut();
         let Some(job) = jobs
             .iter_mut()
@@ -773,9 +763,11 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                 ));
             }
             let to = f_name("to").ok_or_else(|| refuse("catchError needs to".to_owned()))?;
-            Built::Operator(catch_error(move |error: &str| -> Node<Value> {
+            Built::Operator(catch_error(move |error: &ErrorPayload| -> Node<Value> {
                 // The call is recorded, and then the handler throws (README).
-                let error = Value::String(error.to_owned());
+                let ErrorPayload::Json(error) = error.clone() else {
+                    panic!("an ERROR of a trace carries JSON, not bytes");
+                };
                 if let Some(id) = &call.into {
                     e.write(id, error.clone());
                 }
@@ -860,7 +852,7 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                             Value::String(s) if s == "INVALIDATE" => vec![Message::Invalidate],
                             Value::String(s) if s == "COMPLETE" => vec![Message::Complete],
                             Value::Object(o) if o.contains_key("error") => {
-                                vec![Message::error(JsonError(o["error"].clone()))]
+                                vec![Message::error(o["error"].clone())]
                             }
                             other => panic!("arrays: no element {other}"),
                         };
@@ -1394,7 +1386,7 @@ impl Run {
             "error" => self
                 .state(&text(1))
                 .map_err(|e| ("error", e))?
-                .error(JsonError(req[2].clone())),
+                .error(req[2].clone()),
             "batch" => {
                 let inner = req[1].as_array().expect("a batch").clone();
                 self.graph().batch(|| {
@@ -1417,7 +1409,7 @@ impl Run {
                 let with = if kind == "resolve" {
                     Ok(req[3].clone())
                 } else {
-                    Err(JsonError(req[3].clone()))
+                    Err(ErrorPayload::from(req[3].clone()))
                 };
                 if !self.env.settle(&text(1), &req[2], with) {
                     return Err((
@@ -1655,12 +1647,7 @@ fn arrays_match(got: &Value, want: &Value) -> bool {
     g.len() == w.len()
         && g.iter().zip(w).all(|(g, w)| {
             if w[0] == "ERROR" && g[0] == "ERROR" {
-                match w.get(1) {
-                    None => true,
-                    Some(Value::String(p)) => g.get(1) == Some(&Value::String(p.clone())),
-                    // The package's ERROR payload is a string; it carries no other value.
-                    Some(_) => false,
-                }
+                w.get(1).is_none_or(|p| g.get(1) == Some(p))
             } else {
                 g == w
             }

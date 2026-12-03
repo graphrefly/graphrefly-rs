@@ -231,6 +231,14 @@ nullable `privateState` / `received` fields; a state's or an ended node's record
 only its values and terminal. Saved policies override recipe defaults. Dependencies
 live only in each node's `deps` / `lifetimeDeps`.
 
+An ERROR carries an `ErrorPayload`, `Json(value)` (any JSON but a boolean) or
+`Bytes(bytes)` (graphrefly-rs:D23). `Message::error`, `State::error` and `throw_error`
+take `impl Into<ErrorPayload>`; so do the error types of `future_local`,
+`stream_local`, `latest_async` and `worker_derived`, so an `io::Error` or another
+error type is given as its text (`.map_err(|e| e.to_string())`). A job's boolean
+`Err` becomes the empty string, as a thrown boolean does. On a bridge an ERROR crosses
+only as bytes; any other payload ends the outbound node (R-bridge@2).
+
 Restore creates a cold graph; explicitly retain the required runtime nodes before
 sending commands, and rebuild a module's handle with its `*_of` function. A graph is
 freed when its last `Graph` handle is dropped (graphrefly-rs:D17 (12)). Dependency views are borrowed only for setup/function invocation;

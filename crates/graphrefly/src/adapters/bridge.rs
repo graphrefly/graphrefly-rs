@@ -2219,8 +2219,9 @@ where
                     DepTerminal::Complete => format!(
                         "{session_id}: inbound protocol COMPLETE is local misuse; remote completion must arrive as a DATA envelope fact"
                     ),
-                    DepTerminal::Error(error) => format!(
-                        "{session_id}: inbound protocol ERROR {error} is local misuse; remote errors must arrive as DATA envelope facts"
+                    DepTerminal::Error(payload) => format!(
+                        "{session_id}: inbound protocol ERROR ({}) is local misuse; remote errors must arrive as DATA envelope facts",
+                        crate::report::error_text(payload)
                     ),
                 };
                 emit_event(ctx, &state, WireBridgeEvent::<TOutbound, TInbound>::Invalid { error });

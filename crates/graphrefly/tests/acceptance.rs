@@ -16,7 +16,7 @@ use graphrefly::{
     AgenticMemoryRetentionCommandKind, AgenticMemoryScope, AgenticMemoryStatusState,
     AgenticMemoryTextProjection, AppendLogReadOptions, AppendLogStorageTier, BackoffPolicy, Codec,
     CqrsCommand, CqrsEventDraft, CqrsOptions, CqrsStatusState, DescribeEvent, DriverCancel,
-    EnvironmentDrivers, GraphNodeOpts, GraphOptions, HttpRequest, HttpResponse,
+    EnvironmentDrivers, ErrorPayload, GraphNodeOpts, GraphOptions, HttpRequest, HttpResponse,
     HttpStreamDriverEvent, HttpStreamHead, JsonSchema, JsonSchemaAdditionalProperties,
     JsonSchemaType, JsonSchemaTypeSpec, KnowledgeAssertionObject, KnowledgeGraphPolicy,
     KnowledgeGraphReducerBundleOptions, KnowledgeGraphStatusState, KvStorageTier, LocalAsyncDriver,
@@ -957,7 +957,7 @@ fn public_crate_root_d566_environment_resilience_acceptance() {
     assert_eq!(attempts.borrow().as_slice(), &[1, 1, 2, 2]);
     assert_eq!(
         errors.borrow().as_slice(),
-        &["temporary http outage".to_owned()]
+        &[ErrorPayload::from("temporary http outage")]
     );
     assert_eq!(
         bundle.status.cache(),
@@ -1030,5 +1030,8 @@ fn public_crate_root_d566_timeout_bundle_acceptance() {
 
     assert_eq!(values.borrow().as_slice(), &["slow".to_owned()]);
     assert_eq!(timeout.status.cache(), Some(TimeoutStatus::Errored));
-    assert!(errors.borrow().iter().any(|error| error == "timeout"));
+    assert!(errors
+        .borrow()
+        .iter()
+        .any(|error| *error == ErrorPayload::from("timeout")));
 }
