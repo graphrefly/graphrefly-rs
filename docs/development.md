@@ -218,16 +218,22 @@ CI pins the authority checkout in `.github/workflows/ci.yml`
 and runs both the behavior probe and its `--reasons` mode. A missing fixture is a
 hard error. This shared probe does not replace D687 qualification.
 
-Checkpoint records now require the actual kernel `kind`, the complete `policies`
-tuple, and explicit nullable `privateState` / `received` fields. Older incomplete
-records are refused; no defaults reconstruct omitted data. Saved policies override
-recipe defaults, including custom constructors. Checkpoint dependencies live only
-in each node's `deps` / `lifetimeDeps`; there is no separate `edges` field. The
-`graphrefly-rs/checkpoint@1` tag stays unchanged, and records carrying old `edges`
-or other unknown graph-level fields are refused, including mounted checkpoints.
+Checkpoints follow R-checkpoint@3 under the tag `graphrefly-rs/checkpoint@2`; @1 is
+refused (graphrefly-rs:D17 (6)). Capture refuses, naming the first node in creation
+order, a computed node without a recipe (`local-only, built or replaced without a
+recipe`) or with a recipe that has no reference (`missing recipe`), after that node's
+JSON checks. Restore names a reference the registry lacks (`missing recipe <ref>`).
+A received record carries `replaced` when the dependency got a new instance the
+function was not told of. `GraphOptions::require_recipe` refuses a computed node made
+or replaced without a recipe; a restore takes it from the options it is given.
+Records require the actual kernel `kind`, the complete `policies` tuple, and explicit
+nullable `privateState` / `received` fields; a state's or an ended node's record gives
+only its values and terminal. Saved policies override recipe defaults. Dependencies
+live only in each node's `deps` / `lifetimeDeps`.
 
 Restore creates a cold graph; explicitly retain the required runtime nodes before
-sending commands. Dependency views are borrowed only for setup/function invocation;
+sending commands, and rebuild a module's handle with its `*_of` function. A graph is
+freed when its last `Graph` handle is dropped (graphrefly-rs:D17 (12)). Dependency views are borrowed only for setup/function invocation;
 `Ctx::defer()` keeps output, state, rewire and signal capabilities for later work.
 
 ## Module names

@@ -1357,17 +1357,10 @@ fn graph_checkpoint_saves_a_collection_backend_as_private_state() {
     );
     let view = map.select(|value, _key| *value > 1);
     view.snapshot_request.set(());
-    let view_checkpoint = view_graph.checkpoint().expect("view checkpoint succeeds");
-    let view_by_id = view_checkpoint
-        .nodes
-        .iter()
-        .map(|node| (node.id.as_str(), node))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    assert!(view_by_id["map/select/delta"].values.is_empty());
-    assert!(view_by_id["map/select/snapshot"].values.is_empty());
+    // A light view has no recipe: capture refuses it (R-checkpoint@3).
     assert_eq!(
-        view_by_id["map/select/snapshot"].private_state, None,
-        "collection light-view helper caches are also non-authoritative"
+        view_graph.checkpoint().unwrap_err().to_string(),
+        "not restorable: map/select/delta: local-only, built or replaced without a recipe"
     );
 }
 

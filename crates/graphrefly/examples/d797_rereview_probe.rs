@@ -306,8 +306,8 @@ fn main() {
 
 fn checkpoint_reasons() -> Value {
     use graphrefly::{
-        default_restore_registry, restore_graph, restore_registry, GraphCheckpointFactory,
-        GraphCheckpointInput, GraphCheckpointTerminal, RestoreGraphOptions,
+        default_restore_registry, restore_graph, GraphCheckpointFactory, GraphCheckpointInput,
+        GraphCheckpointTerminal, RestoreGraphOptions,
     };
     let g = graph();
     let n = g.init_node(
@@ -340,6 +340,7 @@ fn checkpoint_reasons() -> Value {
                 node.received = Some(vec![GraphCheckpointInput {
                     values: vec![invalid],
                     terminal: GraphCheckpointTerminal::None,
+                    replaced: false,
                 }])
             }
             "privateState" => node.private_state = Some(invalid),
@@ -350,20 +351,25 @@ fn checkpoint_reasons() -> Value {
                 }
             }
             "errorPayload" => node.terminal = GraphCheckpointTerminal::Error { error: invalid },
-            "localOnly" => {
-                node.factory = GraphCheckpointFactory::LocalOnly {
-                    name: "n".into(),
-                    reason: "built without recipe".into(),
+            // A recipe given without a reference (R-checkpoint@3).
+            "missingRecipe" => {
+                node.factory = GraphCheckpointFactory::RegistryRef {
+                    ref_: String::new(),
+                    config: None,
                 }
+            }
+            // A local-only node is refused when it is captured (graphrefly:D812).
+            "localOnly" => {
+                let local = graph();
+                let _n = local.node_opts::<i32, _>(vec![], |_| {}, GraphNodeOpts::named("n"));
+                let error = local.checkpoint().expect_err("capture refuses local-only");
+                reasons.insert(reason.into(), json!(error.to_string()));
+                continue;
             }
             "missingReceived" => node.received = None,
             _ => {}
         }
-        let registry = if reason == "missingRecipe" {
-            restore_registry([])
-        } else {
-            default_restore_registry()
-        };
+        let registry = default_restore_registry();
         let error = restore_graph(cp, RestoreGraphOptions::new(registry))
             .err()
             .expect("refusal");

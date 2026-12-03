@@ -8,12 +8,11 @@ use graphrefly::{
     restore_graph, restore_registry, scan, take, timeout, topology_to_ascii, topology_to_d2,
     topology_to_d2_with_direction, topology_to_json, topology_to_mermaid, topology_to_mermaid_url,
     topology_to_mermaid_with_direction, topology_to_pretty, validate_no_islands, DescribeEvent,
-    DiagramDirection, Explain, ExplainPathOptions, ExplainPathReason, GraphCheckpointFactory,
-    GraphCheckpointJson, GraphNodeOpts, GraphOptions, GraphRestoreDefinition, GraphRestoreEntry,
-    IslandReport, Message, NodeOpts, ProfileSummaryOptions, ReachableDirection, ReachableOptions,
-    RestoreFactoryMeta, RestoreGraphOptions, TopologyEdge, TopologyEvent, TopologyEventKind,
-    TopologyGroupOptions, TopologyNode, TopologyOpts, TopologySnapshot, Values,
-    GRAPH_CHECKPOINT_VERSION,
+    DiagramDirection, Explain, ExplainPathOptions, ExplainPathReason, GraphCheckpointJson,
+    GraphNodeOpts, GraphOptions, GraphRestoreDefinition, GraphRestoreEntry, IslandReport, Message,
+    NodeOpts, ProfileSummaryOptions, ReachableDirection, ReachableOptions, RestoreFactoryMeta,
+    RestoreGraphOptions, TopologyEdge, TopologyEvent, TopologyEventKind, TopologyGroupOptions,
+    TopologyNode, TopologyOpts, TopologySnapshot, Values, GRAPH_CHECKPOINT_VERSION,
 };
 use serde_json::json;
 
@@ -383,12 +382,11 @@ fn topology_group_creates_registered_child_nodes_and_release_removes_them() {
     assert!(graphrefly::topology::profile(&g)
         .nodes
         .contains_key("view.delta"));
-    assert!(g
-        .checkpoint()
-        .unwrap()
-        .nodes
-        .iter()
-        .any(|node| node.id == "view.delta"));
+    // The view's nodes have no recipe: capture refuses them (R-checkpoint@3).
+    assert_eq!(
+        g.checkpoint().unwrap_err().to_string(),
+        "not restorable: view.delta: local-only, built or replaced without a recipe"
+    );
 
     group.release();
     group.release();
@@ -1132,7 +1130,9 @@ fn restore_registry_definitions_rebuild_declared_json_map_nodes() {
 }
 
 #[test]
-fn checkpoint_auto_discovers_unregistered_live_deps_as_local_only() {
+fn checkpoint_refuses_an_unregistered_live_dependency_without_a_recipe() {
+    // R-checkpoint@3 (graphrefly:D812): capture refuses a node that cannot be rebuilt,
+    // the first in creation order: here timeout's helper timer, made before it.
     let g = graph_opts(GraphOptions::named("synthetic-checkpoint"));
     let source = g.state_empty_opts::<i32>(GraphNodeOpts::named("source"));
     let timed = timeout(&source, 10);
@@ -1141,35 +1141,15 @@ fn checkpoint_auto_discovers_unregistered_live_deps_as_local_only() {
         vec![timed.erased()],
         GraphNodeOpts::named("sink"),
     );
-
-    let checkpoint = g.checkpoint().expect("checkpoint succeeds");
-    let timeout_node = checkpoint
-        .nodes
-        .iter()
-        .find(|node| {
-            node.factory
-                == (GraphCheckpointFactory::LocalOnly {
-                    name: "timeout".to_owned(),
-                    reason: "node is an unregistered live dependency auto-discovered from topology"
-                        .to_owned(),
-                })
-        })
-        .expect("timeout helper is checkpointed as local-only");
-    let timer_node = checkpoint
-        .nodes
-        .iter()
-        .find(|node| node.id.starts_with("~timer#"))
-        .expect("transitive timer helper is checkpointed");
-
-    assert!(timeout_node.id.starts_with("~timeout#"));
-    assert!(timeout_node.deps.contains(&"source".to_owned()));
-    assert!(timeout_node.deps.contains(&timer_node.id));
-    let sink = checkpoint
-        .nodes
-        .iter()
-        .find(|node| node.id == "sink")
-        .unwrap();
-    assert_eq!(sink.deps, vec![timeout_node.id.clone()]);
+    let error = g
+        .checkpoint()
+        .expect_err("capture refuses the local-only helper");
+    let text = error.to_string();
+    assert!(text.starts_with("not restorable: ~timer#"), "{text}");
+    assert!(
+        text.ends_with(": local-only, built or replaced without a recipe"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1190,7 +1170,7 @@ fn restored_explicit_hash_ids_advance_unnamed_node_sequence() {
 }
 
 #[test]
-fn restore_rejects_local_only_factories_honestly() {
+fn checkpoint_refuses_a_local_only_node_honestly() {
     let g = graph();
     let source = g.state_opts(1i32, GraphNodeOpts::named("source"));
     let derived = g.derived_opts(
@@ -1199,16 +1179,13 @@ fn restore_rejects_local_only_factories_honestly() {
         GraphNodeOpts::named("local"),
     );
     let _keep_active = derived.subscribe(|_| {});
-
-    let checkpoint = g.checkpoint().expect("checkpoint succeeds");
-    let err = match restore_graph(
-        checkpoint,
-        RestoreGraphOptions::new(default_restore_registry()),
-    ) {
-        Ok(_) => panic!("local-only derived restore must fail"),
-        Err(err) => err,
-    };
-    assert!(err.to_string().contains("local-only"));
+    let err = g
+        .checkpoint()
+        .expect_err("capture refuses a node without a recipe");
+    assert_eq!(
+        err.to_string(),
+        "not restorable: local: local-only, built or replaced without a recipe"
+    );
 }
 
 #[test]
@@ -1887,4 +1864,63 @@ fn operator_caller_opts_do_not_drop_intrinsic_partial_flag() {
 
     assert_eq!(*seen.borrow(), vec![7]);
     assert_eq!(merged.cache(), Some(7));
+}
+
+/// graphrefly-rs:D17 (12): node handles hold their graph weakly. A graph whose node
+/// functions hold handles into it is freed when its last Graph handle is dropped; a
+/// host write through a node handle then panics, and output through a kept
+/// DeferredCtx is dropped.
+#[test]
+fn a_graph_is_freed_when_its_last_graph_handle_is_dropped() {
+    struct Flag(Rc<Cell<bool>>);
+    impl Drop for Flag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+    let freed = Rc::new(Cell::new(false));
+    let kept: Rc<RefCell<Option<graphrefly::DeferredCtx>>> = Rc::new(RefCell::new(None));
+    let g = graph();
+    let s = g.state(1i32);
+    let s_core = s.erased();
+    let flag = Flag(freed.clone());
+    let slot = kept.clone();
+    let n = g.node::<i32, _>(vec![s.erased()], move |ctx| {
+        let _hold = (&flag, &s_core); // the function holds a handle into its own graph
+        *slot.borrow_mut() = Some(ctx.defer());
+    });
+    let stop = n.subscribe(|_| {});
+    let g2 = g.clone();
+    drop(g);
+    assert!(!freed.get(), "another Graph handle keeps it");
+    drop(g2);
+    assert!(freed.get(), "the graph and its node functions are freed");
+    let later = kept.borrow_mut().take().unwrap();
+    later.down(vec![Message::Data(Rc::new(5i32))]); // dropped, no panic
+    stop(); // nothing left to release
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.set(2)));
+    assert!(refused.is_err());
+}
+
+/// graphrefly-rs:D17 (12): a graph freed while a node is active closes its lifetime:
+/// the signal aborts and the cleanup runs.
+#[test]
+fn a_freed_graph_closes_its_open_lifetimes() {
+    let closed = Rc::new(Cell::new(false));
+    let signal: Rc<RefCell<Option<graphrefly::AbortSignal>>> = Rc::new(RefCell::new(None));
+    let g = graph();
+    let (flag, kept) = (closed.clone(), signal.clone());
+    let n = g.node_opts::<i32, _>(
+        vec![],
+        move |ctx| *kept.borrow_mut() = Some(ctx.signal()),
+        GraphNodeOpts::default().with_node(graphrefly::NodeOpts::default().with_setup(move |_| {
+            let flag = flag.clone();
+            graphrefly::cleanup(move |_| flag.set(true))
+        })),
+    );
+    let _stop = n.subscribe(|_| {});
+    assert!(!closed.get());
+    drop(g);
+    assert!(closed.get(), "the cleanup ran when the graph was freed");
+    assert!(signal.borrow().as_ref().unwrap().is_aborted());
 }

@@ -231,7 +231,7 @@ impl GraphKernel {
             .iter()
             .map(|d| {
                 assert!(
-                    Rc::ptr_eq(&d.k, &self.0),
+                    std::ptr::eq(d.k.as_ptr(), Rc::as_ptr(&self.0)),
                     "{id}: a dependency belongs to a different graph; cross-graph deps require a wire bridge"
                 );
                 d.idx
@@ -254,7 +254,7 @@ impl GraphKernel {
                 seed: seed.map(Seed::from),
             },
         );
-        Node::from_core(Core::from_parts(self.0.clone(), idx))
+        Node::from_core(Core::from_parts(Rc::downgrade(&self.0), idx))
     }
 
     /// A state node.
@@ -282,10 +282,12 @@ impl GraphKernel {
     }
 }
 
-/// A handle on one node of one graph. Cloning it names the same node.
+/// A handle on one node of one graph. Cloning it names the same node. It holds its
+/// graph weakly: the [`Graph`](crate::Graph) owns the graph, which is freed when its
+/// last `Graph` handle is dropped (graphrefly-rs:D17 (12)).
 #[derive(Clone)]
 pub struct Core {
-    pub(crate) k: Rc<Kernel>,
+    pub(crate) k: std::rc::Weak<Kernel>,
     pub(crate) idx: usize,
 }
 
@@ -302,12 +304,28 @@ pub(crate) fn in_wave(d: &Kernel) -> bool {
 }
 
 impl Core {
-    pub(crate) fn from_parts(k: Rc<Kernel>, idx: usize) -> Self {
+    pub(crate) fn from_parts(k: std::rc::Weak<Kernel>, idx: usize) -> Self {
         Self { k, idx }
     }
 
+    /// The node's graph.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the graph has been dropped (graphrefly-rs:D17 (12)).
+    pub(crate) fn kernel(&self) -> Rc<Kernel> {
+        self.k
+            .upgrade()
+            .expect("the node's graph has been dropped: a node lives as long as its Graph")
+    }
+
+    /// The node's graph, unless it has been dropped.
+    pub(crate) fn try_kernel(&self) -> Option<Rc<Kernel>> {
+        self.k.upgrade()
+    }
+
     fn knode(&self) -> Rc<crate::kernel::KNode> {
-        self.k.node(self.idx)
+        self.kernel().node(self.idx)
     }
 
     /// The node's graph id.
@@ -318,29 +336,29 @@ impl Core {
     /// True when both handles name the same node.
     #[must_use]
     pub fn ptr_eq(&self, other: &Core) -> bool {
-        Rc::ptr_eq(&self.k, &other.k) && self.idx == other.idx
+        self.k.ptr_eq(&other.k) && self.idx == other.idx
     }
 
     pub(crate) fn same_graph(&self, other: &Core) -> bool {
-        Rc::ptr_eq(&self.k, &other.k)
+        self.k.ptr_eq(&other.k)
     }
 
     pub(crate) fn same_graph_kernel(&self, kernel: &GraphKernel) -> bool {
-        Rc::ptr_eq(&self.k, &kernel.0)
+        std::ptr::eq(self.k.as_ptr(), Rc::as_ptr(&kernel.0))
     }
 
     pub(crate) fn graph_kernel(&self) -> GraphKernel {
-        GraphKernel(self.k.clone())
+        GraphKernel(self.kernel())
     }
 
     /// The current dependencies (a ctx.rewire's included).
     pub(crate) fn deps(&self) -> Vec<Core> {
         let deps = self.knode().d.borrow().deps.clone();
-        deps.into_iter().map(|i| self.k.core(i)).collect()
+        deps.into_iter().map(|i| self.kernel().core(i)).collect()
     }
 
     pub(crate) fn set_topology_deps_changed_observer(&self, observer: crate::kernel::TopologyHook) {
-        self.k.set_hook(self.idx, observer);
+        self.kernel().set_hook(self.idx, observer);
     }
 
     pub(crate) fn cache_any(&self) -> Option<AnyValue> {
@@ -353,7 +371,7 @@ impl Core {
         Status {
             cache: if d.cache.is_none() {
                 CacheStatus::Empty
-            } else if self.k.pending(self.idx) {
+            } else if self.kernel().pending(self.idx) {
                 CacheStatus::Stale
             } else {
                 CacheStatus::Ready
@@ -373,7 +391,7 @@ impl Core {
 
     /// No request runs and the node is not pending.
     pub(crate) fn runtime_is_quiescent_for_release(&self) -> bool {
-        !self.k.busy() && !self.k.collecting() && !self.k.pending(self.idx)
+        !self.kernel().busy() && !self.kernel().collecting() && !self.kernel().pending(self.idx)
     }
 
     pub(crate) fn is_quiescent_for_release(&self) -> bool {
@@ -387,7 +405,7 @@ impl Core {
     }
 
     pub(crate) fn external_subscriber_count_for_release(&self) -> usize {
-        self.k.subscriber_count(self.idx)
+        self.kernel().subscriber_count(self.idx)
     }
 
     pub(crate) fn checkpoint_policies(&self) -> (bool, Policy, Policy, Policy) {
@@ -408,13 +426,13 @@ impl Core {
             private_state: None,
             received: None,
             seed_note: None,
-            declared: d.declared.iter().map(|&i| self.k.core(i)).collect(),
+            declared: d.declared.iter().map(|&i| self.kernel().core(i)).collect(),
             lifetime_deps: None,
         };
         if is_state {
             return out;
         }
-        let seed_deps = self.k.seed_deps(self.idx);
+        let seed_deps = self.kernel().seed_deps(self.idx);
         let unconsumed = d.lifetime.is_none()
             && d.ended.is_none()
             && (d.seed_note.is_some() || seed_deps.is_some() || d.private_state.is_some());
@@ -424,25 +442,27 @@ impl Core {
             out.seed_note = d.seed_note.clone();
             out.lifetime_deps = seed_deps.map(|ids| {
                 ids.iter()
-                    .filter_map(|id| self.k.index_of(id).map(|i| self.k.core(i)))
+                    .filter_map(|id| self.kernel().index_of(id).map(|i| self.kernel().core(i)))
                     .collect()
             });
         } else if d.lifetime.is_some() {
             out.private_state = d.private_state.clone();
             drop(d);
             out.received = Some(
-                self.k
+                self.kernel()
                     .received(self.idx)
                     .into_iter()
-                    .map(|(values, ended)| SeedInput {
+                    .zip(self.kernel().replaced_inputs(self.idx))
+                    .map(|((values, ended), replaced)| SeedInput {
                         values,
                         ended: ended.as_ref().map(dep_terminal),
+                        replaced,
                     })
                     .collect(),
             );
             let d = n.d.borrow();
             if d.deps != d.declared {
-                out.lifetime_deps = Some(d.deps.iter().map(|&i| self.k.core(i)).collect());
+                out.lifetime_deps = Some(d.deps.iter().map(|&i| self.kernel().core(i)).collect());
             }
         } else if d.ended.is_none() {
             // A computed node without a lifetime holds nothing.
@@ -454,11 +474,11 @@ impl Core {
     pub(crate) fn local_async_driver(
         &self,
     ) -> Option<Rc<dyn crate::async_driver::LocalAsyncDriver>> {
-        self.k.environment().local_async_driver()
+        self.kernel().environment().local_async_driver()
     }
 
     pub(crate) fn environment(&self) -> EnvironmentDrivers {
-        self.k.environment()
+        self.kernel().environment()
     }
 
     pub(crate) fn factory(&self) -> Option<String> {
@@ -467,7 +487,7 @@ impl Core {
 
     /// A key naming this node among every graph's nodes.
     pub(crate) fn identity_key(&self) -> (usize, usize, u64) {
-        (Rc::as_ptr(&self.k) as usize, self.idx, 0)
+        (self.k.as_ptr() as usize, self.idx, 0)
     }
 
     /// Panics for a node of another graph: dependencies must be in the node's graph.
@@ -479,12 +499,12 @@ impl Core {
             );
         }
         let idxs: Vec<usize> = deps.iter().map(|d| d.idx).collect();
-        self.k.assert_acyclic(op, self.idx, &idxs);
+        self.kernel().assert_acyclic(op, self.idx, &idxs);
     }
 
     pub(crate) fn rewire(&self, lifetime: &Rc<Lifetime>, change: LifetimeRewire) {
         // As ctx.down after close: dropped before any check.
-        if !lifetime.open.get() {
+        if !lifetime.open.get() || self.try_kernel().is_none() {
             return;
         }
         let (now, compute): (Option<Vec<usize>>, crate::kernel::RewireFn) = match change {
@@ -515,16 +535,20 @@ impl Core {
                 }),
             ),
         };
-        self.k.rewire(self.idx, lifetime.clone(), compute, now);
+        if let Some(k) = self.try_kernel() {
+            k.rewire(self.idx, lifetime.clone(), compute, now);
+        }
     }
 
     pub(crate) fn later(&self, lifetime: &Rc<Lifetime>, frames: Vec<Wave<AnyValue>>) {
-        self.k.later(self.idx, lifetime.clone(), frames, false);
+        if let Some(k) = self.try_kernel() {
+            k.later(self.idx, lifetime.clone(), frames, false);
+        }
     }
 
     /// The lifetime's private state; `None` once it is not the node's lifetime.
     pub(crate) fn state_for(&self, lifetime: &Rc<Lifetime>) -> Option<AnyValue> {
-        let n = self.knode();
+        let n = self.try_kernel()?.node(self.idx);
         let d = n.d.borrow();
         match &d.lifetime {
             Some(l) if Rc::ptr_eq(l, lifetime) => d.private_state.clone(),
@@ -533,8 +557,11 @@ impl Core {
     }
 
     pub(crate) fn set_state_for(&self, lifetime: &Rc<Lifetime>, v: AnyValue) {
-        if self.k.lifetime_is(self.idx, lifetime) {
-            let old = self.knode().d.borrow_mut().private_state.replace(v);
+        let Some(k) = self.try_kernel() else {
+            return;
+        };
+        if k.lifetime_is(self.idx, lifetime) {
+            let old = k.node(self.idx).d.borrow_mut().private_state.replace(v);
             drop(old); // dropped with no borrow held
         }
     }
@@ -549,15 +576,20 @@ impl Core {
         if frames.is_empty() {
             return;
         }
+        let Some(k) = self.try_kernel() else {
+            return; // a module's output after its graph was dropped goes nowhere
+        };
         if self.is_state() {
-            self.k
-                .host_input(self.idx, frames.into_iter().flatten().collect(), None);
+            k.host_input(self.idx, frames.into_iter().flatten().collect(), None);
             return;
         }
-        let k = self.k.clone();
         let idx = self.idx;
-        k.clone()
-            .request(Box::new(move || k.run_wave_now(idx, frames)));
+        let weak = self.k.clone();
+        k.request(Box::new(move || {
+            if let Some(k) = weak.upgrade() {
+                k.run_wave_now(idx, frames);
+            }
+        }));
     }
 
     /// Replaces the node's function with `wrap` of it (a restore wraps a restored
@@ -580,7 +612,7 @@ impl Core {
     }
 
     pub(crate) fn subscriber_count(&self) -> usize {
-        self.k.subscriber_count(self.idx)
+        self.kernel().subscriber_count(self.idx)
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -595,23 +627,31 @@ impl Core {
     /// as a kernel extra.
     pub(crate) fn host_down(&self, msgs: Wave<AnyValue>) {
         if self.is_state() {
-            self.k.host_input(self.idx, msgs, None);
+            self.kernel().host_input(self.idx, msgs, None);
         } else {
             self.request_down_next(msgs);
         }
     }
 
     pub(crate) fn subscribe_sink(&self, sink: impl Fn(&[Msg]) + 'static) -> Unsub {
-        let serial = self.k.subscribe(self.idx, Rc::new(sink));
+        let serial = self.kernel().subscribe(self.idx, Rc::new(sink));
         let k = self.k.clone();
         let idx = self.idx;
-        Box::new(move || k.unsubscribe(idx, serial))
+        // An unsubscribe after the graph was dropped has nothing left to release.
+        Box::new(move || {
+            if let Some(k) = k.upgrade() {
+                k.unsubscribe(idx, serial);
+            }
+        })
     }
 }
 
 impl std::fmt::Debug for Core {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Core({})", self.graph_id())
+        match self.try_kernel() {
+            Some(k) => write!(f, "Core({})", k.node(self.idx).id),
+            None => write!(f, "Core(<dropped graph>)"),
+        }
     }
 }
 
@@ -621,6 +661,8 @@ impl std::fmt::Debug for Core {
 pub(crate) struct SeedInput {
     pub values: Vec<AnyValue>,
     pub ended: Option<DepTerminal>,
+    /// Replaced and not told yet (R-checkpoint@3).
+    pub replaced: bool,
 }
 
 /// What a checkpoint reads from a node at a wave boundary (R-checkpoint).
@@ -746,7 +788,7 @@ impl<T: 'static> Node<T> {
         // A new instance revokes the old one's checkpoint contributions (graphrefly-rs:D12),
         // when the replace runs and is not refused.
         let key = self.core.identity_key();
-        self.core.k.replace(
+        self.core.kernel().replace(
             self.core.idx,
             deps,
             Rc::new(f),
@@ -762,7 +804,11 @@ impl<T: 'static> Node<T> {
         let n = self.core.knode();
         let d = n.d.borrow();
         NodeDefinition {
-            deps: d.declared.iter().map(|&i| self.core.k.core(i)).collect(),
+            deps: d
+                .declared
+                .iter()
+                .map(|&i| self.core.kernel().core(i))
+                .collect(),
             function: d.fn_.clone(),
             setup: d.setup.clone(),
             recipe: d.recipe.clone(),
@@ -846,7 +892,7 @@ impl<T: 'static> State<T> {
                 });
                 self.node
                     .core
-                    .k
+                    .kernel()
                     .host_input(self.node.core.idx, Vec::new(), Some(erased));
             }
         }

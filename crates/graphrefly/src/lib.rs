@@ -51,7 +51,7 @@
 //! [`Ctx::dep`] and sends arrays with [`Ctx::down`], one array per call. The graph layer is [`Graph::find`], [`Graph::describe`] (exactly
 //! `{ id, kind, deps, quiet }` per node), [`Graph::observe`] and [`Graph::retain`]
 //! (R-graph-surface@1); [`Graph::checkpoint`] and [`restore_graph`] save and
-//! rebuild a graph's state (R-checkpoint@1), refusing what they cannot carry with
+//! rebuild a graph's state (R-checkpoint@3), refusing what they cannot carry with
 //! `not restorable: <id>: <reason>`.
 //!
 //! ```
@@ -111,6 +111,7 @@ mod kernel;
 mod ledger;
 pub mod lifetime;
 pub mod messaging;
+pub mod modules;
 pub mod node;
 pub mod operators;
 pub mod patterns;
@@ -200,7 +201,7 @@ pub use checkpoint::{
     GraphCheckpointMount, GraphCheckpointNode, GraphCheckpointNodeKind, GraphCheckpointPolicies,
     GraphCheckpointTerminal, GraphRestoreDefinition, GraphRestoreDescriptor, GraphRestoreEntry,
     GraphRestoreError, GraphRestoreRegistry, GraphRestoreResult, MapJsonRestoreDescriptor,
-    RestoreDefineCtx, RestoreGraphOptions, RestoreNodeDefinition, RestoreNodeKind,
+    RestoreDefineCtx, RestoreGraphOptions, RestoreMade, RestoreNodeDefinition, RestoreNodeKind,
     StateRestoreDescriptor, GRAPH_CHECKPOINT_VERSION,
 };
 
@@ -284,6 +285,11 @@ pub use messaging::{
     MessageBusTopicPolicy, MessageBusTopicProjection, MessageEnvelope, ToTopicBundle, TopicMessage,
     CONTEXT_TOPIC, DEFERRED_TOPIC, INJECTIONS_TOPIC, PROMPTS_TOPIC, RESPONSES_TOPIC, SPAWNS_TOPIC,
     STANDARD_TOPICS, TODOS_TOPIC,
+};
+pub use modules::{
+    history, is_paused, pausable, pausable_of, pause_locks, pullable, pullable_of, restartable,
+    restartable_of, HistoryOpts, Pausable, PausableOpts, PauseLocks, Pullable, PullableOpts,
+    RestartRetry, Restartable, RestartableOpts,
 };
 pub use node::{
     CacheStatus, Core, Lifecycle, Node, NodeDefinition, NodeFn, NodeOpts, OutputStatus, Policy,

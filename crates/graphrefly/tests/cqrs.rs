@@ -354,18 +354,10 @@ fn cqrs_runtime_state_is_checkpoint_json_friendly() {
     app.dispatch(CqrsCommand::new("cmd-1", "PlaceOrder", "o1".to_owned()));
     app.command.invalidate();
 
-    let checkpoint = g.checkpoint().expect("checkpoint succeeds");
-    let runtime = checkpoint
-        .nodes
-        .iter()
-        .find(|node| node.id == "orders/runtime")
-        .expect("runtime node checkpointed");
-    let data = runtime
-        .private_state
-        .as_ref()
-        .expect("runtime private state is saved");
-    assert_eq!(data["eventSeq"], 1);
-    assert_eq!(data["commandCount"], 1);
-    assert_eq!(data["seenCommandIds"][0], "cmd-1");
-    assert_eq!(data["seenEventIds"][0], "event-1");
+    // The runtime has no recipe, so capture refuses it, but as its last check: its
+    // private state passed the JSON checks (R-checkpoint@3).
+    assert_eq!(
+        g.checkpoint().unwrap_err().to_string(),
+        "not restorable: orders/runtime: local-only, built or replaced without a recipe"
+    );
 }

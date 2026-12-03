@@ -1880,10 +1880,11 @@ fn open_persistent_agentic_memory_records_preserves_loaded_change_cursor_on_atta
     changes
         .append(agentic_memory_record_change_frame(&[json_record("next", "next")]).unwrap())
         .unwrap();
+    // The graph lives as long as a Graph handle does (graphrefly-rs:D17 (12)).
     let g = graph();
     let opened =
         open_persistent_agentic_memory_records(OpenPersistentAgenticMemoryRecordsOptions {
-            graph: g,
+            graph: g.clone(),
             name: Some("agenticOpenCursor".to_owned()),
             initial: Vec::new(),
             persistence: PersistAgenticMemoryRecordsOptions {

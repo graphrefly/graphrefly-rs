@@ -355,7 +355,7 @@ impl Kernel {
     }
 
     pub(crate) fn core(&self, idx: usize) -> Core {
-        Core::from_parts(self.rc(), idx)
+        Core::from_parts(self.me.clone(), idx)
     }
 
     pub(crate) fn node(&self, idx: usize) -> Rc<KNode> {
@@ -374,16 +374,8 @@ impl Kernel {
         self.environment.borrow().clone()
     }
 
-    // Phase 2 of CURRENT-RULES-OPERATORS-RS gives the graph its require_recipe option
-    // (graphrefly:D812); the kernel's check is here already.
-    #[allow(dead_code)]
     pub(crate) fn set_require_recipe(&self, on: bool) {
         self.require_recipe.set(on);
-    }
-
-    #[allow(dead_code)] // phase 2, as set_require_recipe
-    pub(crate) fn requires_recipe(&self) -> bool {
-        self.require_recipe.get()
     }
 
     /// P10: a failure with no caller to return to goes to the host reporter.
@@ -1908,8 +1900,6 @@ impl Kernel {
         self.node(idx).d.borrow().seed_deps.clone()
     }
 
-    // Phase 2 saves it in a checkpoint (R-checkpoint@3).
-    #[allow(dead_code)]
     pub(crate) fn replaced_inputs(&self, idx: usize) -> Vec<bool> {
         self.node(idx)
             .d
@@ -1918,6 +1908,31 @@ impl Kernel {
             .iter()
             .map(|i| i.replaced)
             .collect()
+    }
+}
+
+/// A freed graph (graphrefly-rs:D17 (12)) closes the lifetimes still open: each
+/// signal aborts and each cleanup runs, so what a setup opened outside the graph is
+/// closed, and the graph's checkpoint registrations go with it.
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        crate::checkpoint::forget_graph_contributors(std::ptr::from_ref::<Kernel>(self) as usize);
+        let nodes = std::mem::take(&mut *self.nodes.borrow_mut());
+        for node in &nodes {
+            let (lifetime, state) = {
+                let mut d = node.d.borrow_mut();
+                (d.lifetime.take(), d.private_state.take())
+            };
+            let Some(lifetime) = lifetime.filter(|l| l.open.get()) else {
+                continue;
+            };
+            lifetime.open.set(false);
+            lifetime.signal.abort();
+            let cleanup = lifetime.cleanup.borrow_mut().take();
+            if let Some(cleanup) = cleanup {
+                self.run_cleanup(cleanup, state);
+            }
+        }
     }
 }
 

@@ -252,11 +252,8 @@ fn damaged_checkpoint_is_refused_before_any_recipe_side_effect() {
     let mut cycle = saved.clone();
     cycle["nodes"][1]["deps"] = json!(["n"]);
     cases.push(("cycle".into(), cycle));
-    let mut duplicate_lifetime = saved.clone();
-    duplicate_lifetime["nodes"][1]["lifetimeDeps"] = json!(["a", "a"]);
-    let input = saved["nodes"][1]["received"][0].clone();
-    duplicate_lifetime["nodes"][1]["received"] = json!([input.clone(), input]);
-    cases.push(("duplicate lifetime dependencies".into(), duplicate_lifetime));
+    // A lifetime dependency given twice is accepted since R-request-order@5
+    // (graphrefly:D821); tests/checkpoint_scenarios.rs restores one (C-53).
     let mut lifetime_self = saved.clone();
     lifetime_self["nodes"][1]["lifetimeDeps"] = json!(["n"]);
     cases.push(("lifetime self-cycle".into(), lifetime_self));
@@ -368,7 +365,7 @@ fn checkpoint_has_no_edges_and_rejects_old_edges_at_every_graph_boundary() {
     assert!(actual.get("edges").is_none());
     assert!(actual["mounts"][0]["checkpoint"].get("edges").is_none());
     let decoded: GraphCheckpoint = serde_json::from_value(actual.clone()).unwrap();
-    assert_eq!(decoded.version, "graphrefly-rs/checkpoint@1");
+    assert_eq!(decoded.version, "graphrefly-rs/checkpoint@2");
     let restored = restore_graph(
         decoded,
         RestoreGraphOptions::new(registry(Rc::default(), false)),

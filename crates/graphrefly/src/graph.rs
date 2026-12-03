@@ -41,6 +41,11 @@ pub struct GraphOptions {
     pub name: Option<String>,
     pub profile: bool,
     pub environment: EnvironmentDrivers,
+    /// Requires a recipe on every computed node the graph makes or replaces
+    /// (graphrefly:D812, R-checkpoint@3): one without is refused when it is made, not
+    /// at the next capture. A checkpoint does not hold it; a restore takes it from
+    /// the options it is given (graphrefly-rs:D17 (4)).
+    pub require_recipe: bool,
     /// The host reporter (R-failure@3): failures in this graph with no caller and no
     /// node to end, such as a panicking sink or cleanup, go to it, and only to it.
     /// Without one they are written to standard error; a panicking
@@ -54,6 +59,7 @@ impl fmt::Debug for GraphOptions {
             .field("name", &self.name)
             .field("profile", &self.profile)
             .field("environment", &self.environment)
+            .field("require_recipe", &self.require_recipe)
             .field("report", &self.report.is_some())
             .finish()
     }
@@ -63,9 +69,7 @@ impl GraphOptions {
     pub fn named(name: impl Into<String>) -> Self {
         Self {
             name: Some(name.into()),
-            profile: false,
-            environment: EnvironmentDrivers::default(),
-            report: None,
+            ..Self::default()
         }
     }
 
@@ -450,10 +454,12 @@ impl TopologyGroup {
 impl Graph {
     pub fn new(opts: GraphOptions) -> Self {
         let environment = opts.environment;
+        let kernel = GraphKernel::new(opts.report, environment);
+        kernel.0.set_require_recipe(opts.require_recipe);
         Self {
             inner: Rc::new(GraphInner {
                 name: opts.name,
-                kernel: GraphKernel::new(opts.report, environment),
+                kernel,
                 profile_enabled: Rc::new(Cell::new(opts.profile)),
                 profile_stats: Rc::new(RefCell::new(HashMap::new())),
                 restore_plans: RefCell::new(HashMap::new()),
@@ -797,10 +803,8 @@ impl Graph {
             .map(|entry| crate::checkpoint::CheckpointEntry {
                 id: entry.id.clone(),
                 name: entry.name.clone(),
-                factory: entry.factory.clone(),
                 meta: entry.meta.clone(),
                 core: entry.core.clone(),
-                unregistered: false,
             })
             .collect()
     }

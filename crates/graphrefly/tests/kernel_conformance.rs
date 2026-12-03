@@ -2795,7 +2795,6 @@ mod c38 {
 fn c38_capture_and_restore() {
     use c38::*;
     use graphrefly::restore_graph;
-    use graphrefly::GraphCheckpointFactory;
     use serde_json::json;
     let counters = Counters::default();
     let (g, p, _keep) = build(&counters);
@@ -2978,12 +2977,13 @@ fn c38_capture_and_restore() {
     );
     assert!(refused.is_err_and(|e| e.to_string().contains("received")));
     assert_eq!(
-        checkpoint.version, "graphrefly-rs/checkpoint@1",
+        checkpoint.version, "graphrefly-rs/checkpoint@2",
         "the tag names the package"
     );
     for other in [
         "graphrefly.checkpoint.v1",
         "graphrefly.checkpoint.v2",
+        "graphrefly-rs/checkpoint@1",
         "graphrefly-ts/checkpoint@1",
     ] {
         let mut tagged = checkpoint.clone();
@@ -3012,16 +3012,11 @@ fn c38_capture_and_restore() {
         graphrefly::GraphNodeOpts::named("local"),
     );
     let _ul = ln.subscribe(|_| {});
-    let cp = local.checkpoint().unwrap();
-    assert!(matches!(
-        cp.nodes.iter().find(|n| n.id == "local").unwrap().factory,
-        GraphCheckpointFactory::LocalOnly { .. }
-    ));
-    assert!(restore_graph(
-        cp,
-        graphrefly::RestoreGraphOptions::new(registry(&counters))
-    )
-    .is_err());
+    // A node built without a recipe is refused at capture (R-checkpoint@3).
+    assert_eq!(
+        local.checkpoint().unwrap_err().to_string(),
+        "not restorable: local: local-only, built or replaced without a recipe"
+    );
 
     let bad = graphrefly::graph();
     bad.state_opts(
@@ -3112,6 +3107,20 @@ fn c38_replace_and_rewire_are_restored_as_the_instance() {
     let r_ctx = kept.borrow_mut().take().unwrap();
     r_ctx.rewire(vec![a.erased(), b.erased()]);
 
+    // n2 was replaced without a recipe: capture refuses it (R-checkpoint@3,
+    // graphrefly:D812). A new instance with a recipe makes the graph capturable.
+    assert_eq!(
+        g.checkpoint().unwrap_err().to_string(),
+        "not restorable: n2: local-only, built or replaced without a recipe"
+    );
+    n2.replace(
+        vec![a.erased()],
+        fwd,
+        graphrefly::ReplaceOpts {
+            recipe: Some(json!({ "ref": "c38-fwd" })),
+            ..graphrefly::ReplaceOpts::default()
+        },
+    );
     let checkpoint = g.checkpoint().unwrap();
     let node = |id: &str| {
         checkpoint
@@ -3124,10 +3133,6 @@ fn c38_replace_and_rewire_are_restored_as_the_instance() {
     assert!(
         matches!(&node("n1").factory, GraphCheckpointFactory::RegistryRef { ref_, .. } if ref_ == "c38-p2")
     );
-    assert!(matches!(
-        node("n2").factory,
-        GraphCheckpointFactory::LocalOnly { .. }
-    ));
     assert_eq!(node("n3").deps, vec!["later".to_owned()]);
     assert_eq!(
         node("r").deps,
@@ -3139,16 +3144,8 @@ fn c38_replace_and_rewire_are_restored_as_the_instance() {
         Some(vec!["a".to_owned(), "b".to_owned()])
     );
 
-    // n2 is local-only, so this checkpoint does not restore; without it, it does.
-    assert!(restore_graph(
-        checkpoint.clone(),
-        graphrefly::RestoreGraphOptions::new(registry(&counters))
-    )
-    .is_err());
-    let mut without_local = checkpoint.clone();
-    without_local.nodes.retain(|n| n.id != "n2");
     let restored = restore_graph(
-        without_local,
+        checkpoint.clone(),
         graphrefly::RestoreGraphOptions::new(registry(&counters)),
     )
     .expect("restores after each node's dependencies");
@@ -4295,7 +4292,7 @@ mod restored_derived {
     }
 
     #[test]
-    fn a_local_only_node_is_refused_at_restore() {
+    fn a_local_only_node_is_refused_at_capture() {
         let g = graphrefly::graph();
         let s = g.state_opts(json!(1), GraphNodeOpts::named("s"));
         let _local = g.node_opts::<Value, _>(
@@ -4303,15 +4300,7 @@ mod restored_derived {
             forward_json,
             GraphNodeOpts::named("local"),
         );
-        let checkpoint = g
-            .checkpoint()
-            .expect("capture takes a local-only node as such");
-        let err = match restore_graph(
-            checkpoint,
-            RestoreGraphOptions::new(restore_registry([GraphRestoreEntry::descriptor(
-                StateRestoreDescriptor,
-            )])),
-        ) {
+        let err = match g.checkpoint() {
             Ok(_) => panic!("a local-only node is refused"),
             Err(err) => err,
         };
@@ -4362,9 +4351,11 @@ mod restored_derived {
         };
         let stop = effect.subscribe(|_| {});
         s.set(json!(2));
-        assert!(
-            g.checkpoint().is_ok(),
-            "the effect's cleanup is not private state"
+        // The effect has no recipe, so capture refuses it, and for that reason, not
+        // because of its cleanup: the cleanup is not private state.
+        assert_eq!(
+            g.checkpoint().unwrap_err().to_string(),
+            "not restorable: effect#0: local-only, built or replaced without a recipe"
         );
         stop();
         assert_eq!(ran.get(), 1, "the latest cleanup still runs at the close");
@@ -4667,6 +4658,7 @@ fn checkpoint_node_refusals_use_the_shared_reason_table() {
                 n.received = Some(vec![GraphCheckpointInput {
                     values: vec![invalid.clone()],
                     terminal: GraphCheckpointTerminal::None,
+                    replaced: false,
                 }])
             }
             "its recipe config is not JSON" => {
@@ -4689,7 +4681,9 @@ fn checkpoint_node_refusals_use_the_shared_reason_table() {
     let error = restore_graph(checkpoint, RestoreGraphOptions::new(restore_registry([])))
         .err()
         .unwrap();
-    assert_eq!(error.to_string(), "not restorable: n: missing recipe");
+    // A registry without the node's reference: the reference is named
+    // (R-checkpoint@3).
+    assert_eq!(error.to_string(), "not restorable: n: missing recipe state");
     let h = graphrefly::graph();
     h.state_opts(f64::NAN, named("n"));
     assert_eq!(
@@ -4893,7 +4887,10 @@ fn replacing_a_collection_helper_removes_its_checkpoint_exemption() {
     list.snapshot.replace(
         vec![],
         |ctx| ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(42i32))]),
-        graphrefly::ReplaceOpts::default(),
+        graphrefly::ReplaceOpts {
+            recipe: Some(serde_json::json!({ "ref": "test.replacedSnapshot" })),
+            ..graphrefly::ReplaceOpts::default()
+        },
     );
     let _stop = list.snapshot.subscribe(|_| {});
     let saved = g.checkpoint().unwrap();
@@ -4990,6 +4987,7 @@ fn restore_factory_errors_and_missing_dependencies_identify_the_node() {
     wrong_length.nodes[0].received = Some(vec![graphrefly::GraphCheckpointInput {
         values: vec![],
         terminal: graphrefly::GraphCheckpointTerminal::None,
+        replaced: false,
     }]);
     let error = graphrefly::restore_graph(
         wrong_length,

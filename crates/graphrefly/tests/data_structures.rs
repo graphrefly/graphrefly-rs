@@ -959,15 +959,12 @@ fn failed_reactive_log_page_dispose_emits_no_node_released_and_keeps_topology() 
         .collect::<Vec<_>>();
     assert!(describe_ids.contains(&"log/page/delta"));
     assert!(describe_ids.contains(&"log/page/snapshot"));
-    let checkpoint = g.checkpoint().expect("checkpoint succeeds");
-    assert!(checkpoint
-        .nodes
-        .iter()
-        .any(|node| node.id == "log/page/delta"));
-    assert!(checkpoint
-        .nodes
-        .iter()
-        .any(|node| node.id == "log/page/snapshot"));
+    // The page's nodes have no recipe: capture refuses them (R-checkpoint@3).
+    let error = g.checkpoint().expect_err("a page cannot be rebuilt");
+    assert_eq!(
+        error.to_string(),
+        "not restorable: log/page/delta: local-only, built or replaced without a recipe"
+    );
 }
 
 #[test]

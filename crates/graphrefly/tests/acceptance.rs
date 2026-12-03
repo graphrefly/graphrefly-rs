@@ -735,12 +735,13 @@ fn public_crate_root_b70_b71_composition_and_reactive_view_acceptance() {
     assert!(graphrefly::topology::profile(&g)
         .nodes
         .contains_key("acceptance/items/select/delta"));
+    // Capture refuses what it cannot rebuild (R-checkpoint@3): the graph holds nodes
+    // built without a recipe.
     assert!(g
         .checkpoint()
-        .unwrap()
-        .nodes
-        .iter()
-        .any(|node| node.id == "acceptance/items/select/snapshot"));
+        .unwrap_err()
+        .to_string()
+        .ends_with(": local-only, built or replaced without a recipe"));
 
     unsubscribe_selected_snapshot();
     selected.dispose();

@@ -50,7 +50,7 @@ use crate::protocol::AnyValue;
 /// each node's last-array values, terminal (an ERROR payload included), private state,
 /// received inputs and lifetime dependencies; no status, lifecycle or version
 /// evidence. A checkpoint with any other tag is refused.
-pub const GRAPH_CHECKPOINT_VERSION: &str = "graphrefly-rs/checkpoint@1";
+pub const GRAPH_CHECKPOINT_VERSION: &str = "graphrefly-rs/checkpoint@2";
 
 pub type GraphCheckpointJson = Value;
 
@@ -97,8 +97,6 @@ pub enum GraphCheckpointFactory {
         #[serde(skip_serializing_if = "Option::is_none")]
         config: Option<GraphCheckpointJson>,
     },
-    #[serde(rename = "local-only")]
-    LocalOnly { name: String, reason: String },
 }
 
 /// The kernel identity needed to admit lifetime data before invoking a recipe.
@@ -176,6 +174,10 @@ pub struct GraphCheckpointInput {
     pub values: Vec<GraphCheckpointJson>,
     /// The dependency's terminal.
     pub terminal: GraphCheckpointTerminal,
+    /// The dependency got a new instance and the node's function was not told yet
+    /// (R-checkpoint@3): a restored node counts it as changed at its first run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replaced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,10 +211,8 @@ pub struct GraphCheckpoint {
 pub(crate) struct CheckpointEntry {
     pub id: String,
     pub name: Option<String>,
-    pub factory: String,
     pub meta: BTreeMap<String, String>,
     pub core: Core,
-    pub unregistered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +300,18 @@ pub(crate) fn register_collection_checkpoint_helper(core: &Core) {
             .entry(core.identity_key())
             .or_default()
             .helper = true;
+    });
+}
+
+/// Forgets every registration of the graph at `graph`, its kernel's address, when the
+/// graph is freed (graphrefly-rs:D17 (12)): its closures go, and a later graph at the
+/// same address does not see them.
+pub(crate) fn forget_graph_contributors(graph: usize) {
+    BACKEND_STATE_CONTRIBUTORS.with(|contributors| {
+        // A thread ending drops its graphs after its thread-locals; nothing is left then.
+        if let Ok(mut contributors) = contributors.try_borrow_mut() {
+            contributors.retain(|key, _| key.0 != graph);
+        }
     });
 }
 
@@ -455,6 +467,11 @@ pub fn default_restore_registry() -> GraphRestoreRegistry {
         GraphRestoreEntry::descriptor(CollectionSnapshotRequestRestoreDescriptor(
             "reactiveIndex.snapshotRequest",
         )),
+        // The modules' recipes (R-pause@2, R-history@1, R-demand@1, R-restart@2).
+        GraphRestoreEntry::descriptor(crate::modules::pause::PausableRestoreDescriptor),
+        GraphRestoreEntry::descriptor(crate::modules::history::HistoryRestoreDescriptor),
+        GraphRestoreEntry::descriptor(crate::modules::demand::HolderRestoreDescriptor),
+        GraphRestoreEntry::descriptor(crate::modules::restart::OwnerRestoreDescriptor),
     ])
 }
 
@@ -463,14 +480,67 @@ pub struct RestoreDefineCtx<'a> {
     pub deps: &'a [String],
     pub config: Option<&'a GraphCheckpointJson>,
     pub checkpoint: &'a GraphCheckpointNode,
+    /// The graph being restored, with the node's declared dependencies already built
+    /// in it (R-checkpoint@3: a factory is given the graph being restored).
+    pub graph: &'a Graph,
     registry: &'a GraphRestoreRegistry,
+}
+
+/// What [`RestoreDefineCtx::make`] gives for a registered reference: the function and
+/// setup its factory builds (R-checkpoint@3, graphrefly-rs:D17 (10)).
+pub struct RestoreMade {
+    /// The function the reference builds.
+    pub function: NodeFn,
+    /// The setup the reference builds, if any.
+    pub setup: Option<crate::lifetime::Setup>,
 }
 
 impl RestoreDefineCtx<'_> {
     pub fn resolve_definition(&self, ref_: &str) -> RestoreResult<GraphRestoreDefinition> {
         self.registry
             .definition(ref_)
-            .ok_or_else(|| not_restorable(self.id, "missing recipe"))
+            .ok_or_else(|| not_restorable(self.id, &format!("missing recipe {ref_}")))
+    }
+
+    /// Builds another registered recipe, for a recipe that takes one by reference
+    /// (R-checkpoint@3, graphrefly-rs:D17 (10)), as the reference's registry call
+    /// `registry[ref](config, { g, id, make })` does: the descriptor registered under
+    /// `ref_` defines the node `self.id` with `config`, and its function and setup are
+    /// returned. A reference the registry lacks is refused as `missing recipe <ref>`; one
+    /// that builds a state or a custom node gives no function and is refused.
+    pub fn make(
+        &self,
+        ref_: &str,
+        config: Option<&GraphCheckpointJson>,
+    ) -> RestoreResult<RestoreMade> {
+        let descriptor = self
+            .registry
+            .descriptor(ref_)
+            .ok_or_else(|| not_restorable(self.id, &format!("missing recipe {ref_}")))?;
+        // As the reference's make(ref, config): the made recipe gets the graph, the id
+        // and make, not the holder's dependencies.
+        let definition = descriptor.define(RestoreDefineCtx {
+            id: self.id,
+            deps: &[],
+            config,
+            checkpoint: self.checkpoint,
+            graph: self.graph,
+            registry: self.registry,
+        })?;
+        match definition.kind {
+            RestoreNodeKind::NodeJson(function) => Ok(RestoreMade {
+                function,
+                setup: definition.opts.node.setup,
+            }),
+            RestoreNodeKind::Derived(callback) => Ok(RestoreMade {
+                function: Rc::new(move |ctx: &Ctx| crate::graph::run_derived(ctx, &*callback)),
+                setup: None,
+            }),
+            RestoreNodeKind::StateJson | RestoreNodeKind::Custom(_) => Err(not_restorable(
+                self.id,
+                &format!("recipe {ref_} gives no function"),
+            )),
+        }
     }
 }
 
@@ -1090,14 +1160,15 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
             entries.push(CheckpointEntry {
                 id: graph.checkpoint_synthetic_id_for_core(&dep),
                 name: None,
-                factory: dep.factory().unwrap_or_else(|| "?".to_owned()),
                 meta: BTreeMap::new(),
                 core: dep,
-                unregistered: true,
             });
         }
         i += 1;
     }
+    // The topology in creation order (R-checkpoint@3): a dependency found through a
+    // registered node takes its place among them.
+    entries.sort_by_key(|entry| entry.core.idx);
     let mut nodes = Vec::with_capacity(entries.len());
     let id_of = |core: &Core, owner: &str| -> RestoreResult<String> {
         entries
@@ -1164,6 +1235,7 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
                                 })?
                             },
                             terminal: terminal_to_json(input.ended.as_ref()),
+                            replaced: input.replaced,
                         })
                     })
                     .collect::<RestoreResult<Vec<_>>>()
@@ -1172,6 +1244,7 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
             // Restored and not run since: what it had received is its seed's note.
             .or_else(|| runtime.seed_note.as_ref().and_then(received_in_note));
         let (quiet, complete, error, invalidate) = entry.core.checkpoint_policies();
+        let factory = checkpoint_factory(entry, runtime.is_state);
         let saved_node = GraphCheckpointNode {
             id: entry.id.clone(),
             kind: if runtime.is_state {
@@ -1180,7 +1253,12 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
                 GraphCheckpointNodeKind::Computed
             },
             name: entry.name.clone(),
-            factory: checkpoint_factory(entry, runtime.is_state),
+            factory: factory
+                .clone()
+                .unwrap_or(GraphCheckpointFactory::RegistryRef {
+                    ref_: String::new(),
+                    config: None,
+                }),
             policies: GraphCheckpointPolicies {
                 quiet,
                 complete,
@@ -1206,6 +1284,11 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
             },
         };
         validate_checkpoint_node_json(&saved_node)?;
+        // A node that cannot be rebuilt is refused at capture, as this node's last
+        // check (R-checkpoint@3, graphrefly:D812): what is not JSON is named first.
+        if let Err(reason) = factory {
+            return Err(not_restorable(&entry.id, reason));
+        }
         nodes.push(saved_node);
     }
     let mounts = graph
@@ -1241,37 +1324,41 @@ fn is_non_authoritative_helper(core: &Core) -> bool {
     })
 }
 
-fn checkpoint_factory(entry: &CheckpointEntry, is_state: bool) -> GraphCheckpointFactory {
-    if entry.unregistered {
-        return GraphCheckpointFactory::LocalOnly {
-            name: entry.factory.clone(),
-            reason: "node is an unregistered live dependency auto-discovered from topology"
-                .to_owned(),
-        };
-    }
-    // The current instance's recipe (R-node): a replace without one makes the node
-    // local-only.
-    if let Some(recipe) = entry
-        .core
-        .recipe()
-        .as_ref()
-        .and_then(RestoreFactoryMeta::from_recipe)
-    {
-        return GraphCheckpointFactory::RegistryRef {
-            ref_: recipe.ref_,
-            config: recipe.config,
-        };
-    }
-    if is_state && entry.factory == "state" {
-        return GraphCheckpointFactory::RegistryRef {
+/// The node's current recipe (R-node): a state with none is rebuilt as a state; a
+/// computed node with none is local-only, and one whose recipe has no reference is
+/// missing its recipe (R-checkpoint@3).
+fn checkpoint_factory(
+    entry: &CheckpointEntry,
+    is_state: bool,
+) -> Result<GraphCheckpointFactory, &'static str> {
+    match entry.core.recipe() {
+        Some(recipe) => match RestoreFactoryMeta::from_recipe(&recipe) {
+            Some(meta) if !meta.ref_.is_empty() => Ok(GraphCheckpointFactory::RegistryRef {
+                ref_: meta.ref_,
+                config: meta.config,
+            }),
+            // A recipe with no reference: its config is still checked first, since
+            // what is not JSON is named before a missing recipe (R-checkpoint@3).
+            _ => match recipe.get("config") {
+                Some(config) if validate_checkpoint_json(config, "recipe.config").is_err() => {
+                    Err("its recipe config is not JSON")
+                }
+                _ => Err("missing recipe"),
+            },
+        },
+        None if is_state => Ok(GraphCheckpointFactory::RegistryRef {
             ref_: "state".to_owned(),
             config: None,
-        };
+        }),
+        None => Err("local-only, built or replaced without a recipe"),
     }
-    GraphCheckpointFactory::LocalOnly {
-        name: entry.factory.clone(),
-        reason: "built or replaced without a recipe".to_owned(),
-    }
+}
+
+/// Whether a restore reads the node's lifetime records: a computed node that has not
+/// ended (R-checkpoint@3). A state's or an ended node's other fields are not read.
+fn has_lifetime_records(node: &GraphCheckpointNode) -> bool {
+    node.kind == GraphCheckpointNodeKind::Computed
+        && matches!(node.terminal, GraphCheckpointTerminal::None)
 }
 
 /// The refusal of a node that a checkpoint cannot carry or a restore cannot rebuild
@@ -1363,8 +1450,13 @@ fn restored_first_run(real: NodeFn) -> NodeFn {
                         record.terminal.as_ref(),
                     )
                 });
-                changed |= !(values_same && ended_same);
+                // A dependency saved as replaced is a new input the function has not
+                // been told of: it counts as changed, and the function is told
+                // (R-checkpoint@3).
+                let replaced = saved.is_some_and(|saved| saved.replaced);
+                changed |= replaced || !(values_same && ended_same);
                 let mut shown = record.clone();
+                shown.replaced = replaced;
                 if values_same {
                     shown.wave_data.clear();
                     if ended_same {
@@ -1405,6 +1497,12 @@ fn same_values(a: &[AnyValue], b: &[AnyValue]) -> bool {
 /// operator's recipe config is only made from such a value.
 pub(crate) fn json_of<T: 'static>(value: &T) -> Option<GraphCheckpointJson> {
     dyn_to_json(value, "recipe").ok()
+}
+
+/// `value` as checkpoint JSON, through the registered encoders and the built-in
+/// types: the modules' encoders of their private state use it for each held value.
+pub(crate) fn value_json(value: &dyn Any, path: &str) -> RestoreResult<GraphCheckpointJson> {
+    dyn_to_json(value, path)
 }
 
 fn any_to_json(value: &AnyValue, path: &str) -> RestoreResult<GraphCheckpointJson> {
@@ -1486,7 +1584,6 @@ pub fn restored_opts(node: &GraphCheckpointNode) -> RestoreResult<GraphNodeOpts>
             ref_: ref_.clone(),
             config: config.clone(),
         }),
-        GraphCheckpointFactory::LocalOnly { .. } => None,
     };
     Ok(GraphNodeOpts {
         name: node.name.clone(),
@@ -1534,26 +1631,25 @@ fn prepare_checkpoint(
             )));
         }
         let descriptor = match &node.factory {
-            GraphCheckpointFactory::LocalOnly { .. } => {
-                return Err(not_restorable(
-                    &node.id,
-                    "local-only, built or replaced without a recipe",
-                ));
+            GraphCheckpointFactory::RegistryRef { ref_, .. } if ref_.is_empty() => {
+                return Err(not_restorable(&node.id, "missing recipe"));
             }
             GraphCheckpointFactory::RegistryRef { ref_, .. } => registry
                 .descriptor(ref_)
-                .ok_or_else(|| not_restorable(&node.id, "missing recipe"))?,
+                .ok_or_else(|| not_restorable(&node.id, &format!("missing recipe {ref_}")))?,
         };
         validate_checkpoint_node_json(node).map_err(|error| node_restore_error(&node.id, error))?;
-        if let Some(received) = &node.received {
+        // Only a computed node that has not ended has lifetime records; a restore reads
+        // nothing else of a state's or an ended node's record (R-checkpoint@3).
+        let has_lifetime = node.kind == GraphCheckpointNodeKind::Computed
+            && matches!(node.terminal, GraphCheckpointTerminal::None);
+        if let (true, Some(received)) = (has_lifetime, &node.received) {
             let current = node.lifetime_deps.as_ref().unwrap_or(&node.deps);
             if received.len() != current.len() {
                 return Err(not_restorable(&node.id, "missing received records"));
             }
         }
-        if node.kind == GraphCheckpointNodeKind::State
-            && (!node.deps.is_empty() || node.lifetime_deps.is_some() || node.received.is_some())
-        {
+        if node.kind == GraphCheckpointNodeKind::State && !node.deps.is_empty() {
             return Err(not_restorable(
                 &node.id,
                 "a state cannot have dependency records",
@@ -1578,15 +1674,12 @@ fn prepare_checkpoint(
             }
         }
     }
-    for node in nodes.values() {
-        let mut lifetime_ids = BTreeSet::new();
+    // A lifetime may hold a dependency more than once (R-request-order@5, graphrefly:D821).
+    for node in nodes
+        .values()
+        .filter(|n| has_lifetime_records(&n.checkpoint))
+    {
         for dep in node.checkpoint.lifetime_deps.iter().flatten() {
-            if !lifetime_ids.insert(dep) {
-                return Err(not_restorable(
-                    &node.checkpoint.id,
-                    "duplicate lifetime dependency",
-                ));
-            }
             if !nodes.contains_key(dep) {
                 return Err(not_restorable(
                     &node.checkpoint.id,
@@ -1601,10 +1694,7 @@ fn prepare_checkpoint(
         let saved_lifetime = node.private_state.is_some()
             || node.lifetime_deps.is_some()
             || (matches!(node.terminal, GraphCheckpointTerminal::None) && !node.values.is_empty());
-        if node.kind == GraphCheckpointNodeKind::Computed
-            && saved_lifetime
-            && node.received.is_none()
-        {
+        if has_lifetime_records(node) && saved_lifetime && node.received.is_none() {
             return Err(not_restorable(&node.id, "missing received records"));
         }
     }
@@ -1659,11 +1749,10 @@ fn validate_dependency_order(
         return Err(not_restorable(id, "dependency cycle"));
     }
     // R-request-order: acyclicity covers declared and current lifetime edges together.
-    for dep in nodes[id]
-        .deps
-        .iter()
-        .chain(nodes[id].checkpoint.lifetime_deps.iter().flatten())
-    {
+    let lifetime = has_lifetime_records(&nodes[id].checkpoint)
+        .then_some(&nodes[id].checkpoint.lifetime_deps)
+        .and_then(Option::as_ref);
+    for dep in nodes[id].deps.iter().chain(lifetime.into_iter().flatten()) {
         validate_dependency_order(dep, nodes, visiting, done)?;
     }
     visiting.remove(id);
@@ -1742,6 +1831,8 @@ fn construct_prepared(
             && matches!(node.terminal, GraphCheckpointTerminal::None)
             && node.received.is_some();
         let policies = node.policies;
+        // A state's or an ended node's record gives only its values and terminal.
+        let lifetime = has_lifetime_records(node);
         graph.plan_restore(
             node.id.clone(),
             crate::graph::RestorePlan {
@@ -1757,10 +1848,11 @@ fn construct_prepared(
                     private_state: node
                         .private_state
                         .as_ref()
+                        .filter(|_| lifetime)
                         .map(|state| Rc::new(state.clone()) as AnyValue),
-                    lifetime_deps: node.lifetime_deps.clone(),
+                    lifetime_deps: node.lifetime_deps.clone().filter(|_| lifetime),
                     // The note holds what the node had received (R-checkpoint@1).
-                    note: node.received.as_ref().map(|inputs| {
+                    note: node.received.as_ref().filter(|_| lifetime).map(|inputs| {
                         Rc::new(
                             serde_json::to_value(inputs)
                                 .expect("admitted JSON received records serialize infallibly"),
@@ -1800,10 +1892,8 @@ fn build_node(
         .iter()
         .map(|dep| build_node(dep, prepared, registry, graph, built))
         .collect::<RestoreResult<Vec<_>>>()?;
-    let config = match &item.checkpoint.factory {
-        GraphCheckpointFactory::RegistryRef { config, .. } => config.as_ref(),
-        GraphCheckpointFactory::LocalOnly { .. } => None,
-    };
+    let GraphCheckpointFactory::RegistryRef { config, .. } = &item.checkpoint.factory;
+    let config = config.as_ref();
     let definition = item
         .descriptor
         .define(RestoreDefineCtx {
@@ -1811,6 +1901,7 @@ fn build_node(
             deps: &item.deps,
             config,
             checkpoint: &item.checkpoint,
+            graph,
             registry,
         })
         .map_err(|error| node_restore_error(id, error))?;
@@ -2134,5 +2225,27 @@ mod tests {
         source.set(json!(2));
         let refused = in_wave.borrow_mut().take().expect("callback ran");
         assert!(refused.unwrap_err().to_string().contains("inside a wave"));
+    }
+}
+
+#[cfg(test)]
+mod freed_graph_tests {
+    // graphrefly-rs:D17 (12): a freed graph's checkpoint registrations go with it, so a
+    // later graph at the same address cannot see them.
+    #[test]
+    fn a_freed_graph_leaves_no_contributor_registered() {
+        let g = crate::graph::graph();
+        let list = crate::data_structures::reactive_list::<i32>(
+            &g,
+            vec![1],
+            crate::data_structures::ReactiveListOptions::named("list"),
+        );
+        let key = list.delta.erased().identity_key().0;
+        let registered =
+            || super::BACKEND_STATE_CONTRIBUTORS.with(|c| c.borrow().keys().any(|k| k.0 == key));
+        assert!(registered());
+        drop(list);
+        drop(g);
+        assert!(!registered());
     }
 }
