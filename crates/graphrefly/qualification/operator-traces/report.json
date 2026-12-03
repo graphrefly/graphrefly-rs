@@ -252,7 +252,7 @@
       "trace": "OT-61"
     },
     {
-      "detail": "scan's Rust function returns a value; it cannot return no value",
+      "detail": "the trace has scan's callback return no value, a result O-common calls an error; a Rust callback's type returns a value, so no such callback can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-62"
@@ -422,7 +422,7 @@
       "trace": "OT-104"
     },
     {
-      "detail": "map's Rust function returns a value; it cannot return no value",
+      "detail": "the trace has map's callback return no value, a result O-common calls an error; a Rust callback's type returns a value, so no such callback can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-105"
@@ -2824,38 +2824,38 @@
       "trace": "OT-704"
     },
     {
-      "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
+      "detail": "the trace has the project return what returnsOn gives, no node, a result O-common calls an error; a Rust project's type returns a Node, so no such project can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-705"
     },
     {
-      "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
+      "detail": "the trace has the project return what returnsOn gives, no node, a result O-common calls an error; a Rust project's type returns a Node, so no such project can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-706"
     },
     {
-      "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
+      "detail": "the trace has the project return what returnsOn gives, no node, a result O-common calls an error; a Rust project's type returns a Node, so no such project can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-707"
     },
     {
-      "detail": "a Rust project returns a Node; it cannot return what returnsOn gives",
+      "detail": "the trace has the project return what returnsOn gives, no node, a result O-common calls an error; a Rust project's type returns a Node, so no such project can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-708"
     },
     {
-      "detail": "a Rust handler returns a Node; it cannot return what returnsOn gives",
+      "detail": "the trace has the handler return what returnsOn gives, no node, a result O-common calls an error; a Rust handler's type returns a Node, so no such handler can be written",
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-709"
     }
   ],
   "root": {
-    "commit": "8bde25060511316a05ac0d6475a32b1773f1867d",
+    "commit": "7257785321179518e60e069bd6ca3fa887a7218f",
     "repository": "graphrefly",
     "traces": "operators/traces.jsonl"
   },
@@ -2899,7 +2899,7 @@
     "repeat",
     "latestAsync"
   ],
-  "source_revision": "d310216e1b970683e0090b8a6ad0328a0fdefe7e",
+  "source_revision": "b19b3a55d2792f5fcf70b34f9f38dd4267d0bb44",
   "totals": {
     "fail": 0,
     "not_run": 7,
