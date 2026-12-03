@@ -73,11 +73,21 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
-      - name: Checkout graphrefly authority fixtures
+      # The root commit is pinned in one place, the trace runner's ROOT_PIN;
+      # the fixtures, probes and operator traces are all read at it.
+      - name: Read the pinned graphrefly root commit
+        id: root
+        shell: bash
+        run: |
+          pin=$(sed -nE 's/^const ROOT_PIN: &str = "([0-9a-f]{40})";$/\1/p' crates/graphrefly/tests/operator_traces.rs)
+          test -n "$pin"
+          echo "commit=$pin" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout graphrefly authority at the pinned commit
         uses: actions/checkout@v7
         with:
           repository: graphrefly/graphrefly
-          ref: e0b4383af15bdfbf3b522dab7f35fdcfa42a460f
+          ref: ${{ steps.root.outputs.commit }}
           path: graphrefly-authority
 
       # nextest `ci` profile: `default-filter = "all()"`, so every test runs
@@ -88,15 +98,7 @@ jobs:
         run: cargo nextest run -p graphrefly-rs --profile ci --all-targets
         env:
           GRAPHREFLY_SPEC_ROOT: ${{ github.workspace }}/graphrefly-authority/spec
-          RUSTFLAGS: "-D warnings"
-
-      - name: Shared D808 behavior and checkpoint probes
-        run: |
-          cargo run -p graphrefly-rs --example d797_rereview_probe
-          cargo run -p graphrefly-rs --example d797_rereview_probe -- --reasons
-          cargo run -p graphrefly-rs --example node_naming_probe
-        env:
-          GRAPHREFLY_SPEC_ROOT: ${{ github.workspace }}/graphrefly-authority/spec
+          GRAPHREFLY_ROOT: ${{ github.workspace }}/graphrefly-authority
           RUSTFLAGS: "-D warnings"
 
       - name: Stale doc-phrase check
@@ -107,6 +109,16 @@ jobs:
         env:
           # `-D warnings` keeps rustdoc warnings, broken links included, fatal.
           RUSTDOCFLAGS: "-D warnings"
+
+      # Last, so a probe failure does not skip the checks above it.
+      - name: Shared D808 behavior and checkpoint probes
+        run: |
+          cargo run -p graphrefly-rs --example d797_rereview_probe
+          cargo run -p graphrefly-rs --example d797_rereview_probe -- --reasons
+          cargo run -p graphrefly-rs --example node_naming_probe
+        env:
+          GRAPHREFLY_SPEC_ROOT: ${{ github.workspace }}/graphrefly-authority/spec
+          RUSTFLAGS: "-D warnings"
 
   # ---------------------------------------------------------------------
   # Supply-chain audit via cargo-deny — license allowlist, advisory
