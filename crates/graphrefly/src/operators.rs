@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use crate::ctx::{Ctx, DepTerminal};
-use crate::node::{Core, GraphArena, Node, NodeOpts, Policy};
+use crate::node::{Core, GraphKernel, Node, NodeOpts, Policy};
 use crate::protocol::{AnyValue, Message, Wave};
 
 /// A free-standing operator/source definition.
@@ -93,20 +93,20 @@ fn saved_count(ctx: &Ctx) -> usize {
     })
 }
 
-/// A node of `op` in `arena`, with a generated id.
-pub(crate) fn init_node_in_arena<T: 'static>(
+/// A node of `op` in `kernel`, with a generated id.
+pub(crate) fn init_node_in_graph<T: 'static>(
     op: Operator<T>,
-    arena: &GraphArena,
+    kernel: &GraphKernel,
     deps: Vec<Core>,
     caller_opts: NodeOpts,
 ) -> Node<T> {
-    init_node_with(op, arena, None, deps, caller_opts, None)
+    init_node_with(op, kernel, None, deps, caller_opts, None)
 }
 
-/// A node of `op` in `arena` with the id `id` (or a generated one) and a restore's seed.
+/// A node of `op` in `kernel` with the id `id` (or a generated one) and a restore's seed.
 pub(crate) fn init_node_with<T: 'static>(
     op: Operator<T>,
-    arena: &GraphArena,
+    kernel: &GraphKernel,
     id: Option<String>,
     deps: Vec<Core>,
     caller_opts: NodeOpts,
@@ -124,7 +124,7 @@ pub(crate) fn init_node_with<T: 'static>(
     if opts.factory.is_none() {
         opts.factory = Some(op.factory.to_owned());
     }
-    arena.node(id, deps, opts, op.body.clone(), None, seed)
+    kernel.node(id, deps, opts, op.body.clone(), None, seed)
 }
 
 /// map: emit `fn(value)` for every upstream DATA occurrence.

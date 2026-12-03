@@ -2,7 +2,7 @@
 //!
 //! This module is per-language product surface (D24/D32), not behavioral
 //! conformance. It keeps naming/find/describe/observe on the graph side
-//! (R-node-thin / D39) while substrate nodes remain arena-slot handles.
+//! (R-node-thin / D39) while nodes are handles into the graph's kernel.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -13,7 +13,7 @@ use std::rc::Rc;
 use crate::checkpoint::GraphCheckpointJson;
 use crate::ctx::{Ctx, DepRecord};
 use crate::environment::EnvironmentDrivers;
-use crate::node::{Core, GraphArena, Node, NodeFn, NodeOpts, NodeSeed, State, Status};
+use crate::node::{Core, GraphKernel, Node, NodeFn, NodeOpts, NodeSeed, State, Status};
 use crate::operators::Operator;
 use crate::protocol::{AnyValue, Message};
 
@@ -235,7 +235,7 @@ struct TopologyObserverEntry {
 
 struct GraphInner {
     name: Option<String>,
-    arena: GraphArena,
+    kernel: GraphKernel,
     profile_enabled: Rc<Cell<bool>>,
     /// Per registered node: its function's invocation counters, while profiling is on.
     profile_stats: Rc<RefCell<HashMap<String, ProfileStat>>>,
@@ -453,7 +453,7 @@ impl Graph {
         Self {
             inner: Rc::new(GraphInner {
                 name: opts.name,
-                arena: GraphArena::new(opts.report, environment),
+                kernel: GraphKernel::new(opts.report, environment),
                 profile_enabled: Rc::new(Cell::new(opts.profile)),
                 profile_stats: Rc::new(RefCell::new(HashMap::new())),
                 restore_plans: RefCell::new(HashMap::new()),
@@ -527,8 +527,8 @@ impl Graph {
     ) -> Node<T> {
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("node"));
         let f: NodeFn = Rc::new(f);
-        self.add("node", opts, move |arena, id, node, seed| {
-            arena.node(Some(id), deps, node, f, initial, seed)
+        self.add("node", opts, move |kernel, id, node, seed| {
+            kernel.node(Some(id), deps, node, f, initial, seed)
         })
     }
 
@@ -539,8 +539,8 @@ impl Graph {
 
     /// Graph-owned state node with an initial value and options.
     pub fn state_opts<T: 'static>(&self, initial: T, opts: GraphNodeOpts) -> State<T> {
-        State::from_node(self.add("state", opts, move |arena, id, node, seed| {
-            arena.state(Some(id), Some(initial), node, seed)
+        State::from_node(self.add("state", opts, move |kernel, id, node, seed| {
+            kernel.state(Some(id), Some(initial), node, seed)
         }))
     }
 
@@ -551,8 +551,8 @@ impl Graph {
 
     /// Graph-owned state node with no value yet, with options.
     pub fn state_empty_opts<T: 'static>(&self, opts: GraphNodeOpts) -> State<T> {
-        State::from_node(self.add("state", opts, |arena, id, node, seed| {
-            arena.state::<T>(Some(id), None, node, seed)
+        State::from_node(self.add("state", opts, |kernel, id, node, seed| {
+            kernel.state::<T>(Some(id), None, node, seed)
         }))
     }
 
@@ -567,8 +567,8 @@ impl Graph {
         opts: GraphNodeOpts,
     ) -> Node<T> {
         let f: NodeFn = Rc::new(f);
-        self.add("producer", opts, move |arena, id, node, seed| {
-            arena.node::<T>(Some(id), Vec::new(), node, f, None, seed)
+        self.add("producer", opts, move |kernel, id, node, seed| {
+            kernel.node::<T>(Some(id), Vec::new(), node, f, None, seed)
         })
     }
 
@@ -593,8 +593,8 @@ impl Graph {
     ) -> Node<T> {
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("derived"));
         let f: NodeFn = Rc::new(move |ctx: &Ctx| run_derived(ctx, &f));
-        self.add("derived", opts, move |arena, id, node, seed| {
-            arena.node::<T>(Some(id), deps, node, f, None, seed)
+        self.add("derived", opts, move |kernel, id, node, seed| {
+            kernel.node::<T>(Some(id), deps, node, f, None, seed)
         })
     }
 
@@ -648,20 +648,20 @@ impl Graph {
             node: node_opts,
             ..opts
         };
-        self.add("effect", opts, move |arena, id, node, seed| {
-            arena.node::<()>(Some(id), deps, node, f, None, seed)
+        self.add("effect", opts, move |kernel, id, node, seed| {
+            kernel.node::<()>(Some(id), deps, node, f, None, seed)
         })
     }
 
     /// A transaction: `Ok` commits, `Err` or panic discards the body's writes and requests.
     pub fn batch<R, E>(&self, f: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
         // The graph's own batch (R-graph-domain@3).
-        crate::batch::batch_in(&self.inner.arena.domain(), f)
+        crate::batch::batch_in(&self.inner.kernel.domain(), f)
     }
 
     /// The graph's concurrency domain.
     pub(crate) fn domain(&self) -> crate::node::DomainRef {
-        self.inner.arena.domain()
+        self.inner.kernel.domain()
     }
 
     /// Instantiate a free-standing operator/source as a registered graph node (D43/D40).
@@ -677,8 +677,8 @@ impl Graph {
             opts.restore = op.recipe.clone();
         }
         let factory = op.factory;
-        self.add(factory, opts, move |arena, id, node, seed| {
-            crate::operators::init_node_with(op, arena, Some(id), deps, node, seed)
+        self.add(factory, opts, move |kernel, id, node, seed| {
+            crate::operators::init_node_with(op, kernel, Some(id), deps, node, seed)
         })
     }
 
@@ -819,7 +819,7 @@ impl Graph {
     }
 
     pub(crate) fn contains_core(&self, core: &Core) -> bool {
-        core.same_graph_arena(&self.inner.arena)
+        core.same_graph_kernel(&self.inner.kernel)
             && self
                 .inner
                 .entries
@@ -833,8 +833,8 @@ impl Graph {
         id: String,
         opts: GraphNodeOpts,
     ) -> Node<GraphCheckpointJson> {
-        self.add_with_id("state", id, opts, |arena, id, node, seed| {
-            arena.state::<GraphCheckpointJson>(Some(id), None, node, seed)
+        self.add_with_id("state", id, opts, |kernel, id, node, seed| {
+            kernel.state::<GraphCheckpointJson>(Some(id), None, node, seed)
         })
     }
 
@@ -847,8 +847,8 @@ impl Graph {
         opts: GraphNodeOpts,
     ) -> Node<GraphCheckpointJson> {
         self.assert_graph_local_deps(&deps, &id);
-        self.add_with_id(&factory, id, opts, move |arena, id, node, seed| {
-            arena.node::<GraphCheckpointJson>(Some(id), deps, node, f, None, seed)
+        self.add_with_id(&factory, id, opts, move |kernel, id, node, seed| {
+            kernel.node::<GraphCheckpointJson>(Some(id), deps, node, f, None, seed)
         })
     }
 
@@ -867,7 +867,7 @@ impl Graph {
         &self,
         factory: &str,
         opts: GraphNodeOpts,
-        build: impl FnOnce(&GraphArena, String, NodeOpts, Option<NodeSeed>) -> Node<T>,
+        build: impl FnOnce(&GraphKernel, String, NodeOpts, Option<NodeSeed>) -> Node<T>,
     ) -> Node<T> {
         let id = opts.name.clone().unwrap_or_else(|| {
             let next = self.inner.seq.get();
@@ -878,8 +878,8 @@ impl Graph {
     }
 
     pub(crate) fn empty_source<T: 'static>(&self, factory: &str, opts: GraphNodeOpts) -> Node<T> {
-        self.add(factory, opts, |arena, id, node, seed| {
-            arena.state::<T>(Some(id), None, node, seed)
+        self.add(factory, opts, |kernel, id, node, seed| {
+            kernel.state::<T>(Some(id), None, node, seed)
         })
     }
 
@@ -888,7 +888,7 @@ impl Graph {
         factory: &str,
         id: String,
         opts: GraphNodeOpts,
-        build: impl FnOnce(&GraphArena, String, NodeOpts, Option<NodeSeed>) -> Node<T>,
+        build: impl FnOnce(&GraphKernel, String, NodeOpts, Option<NodeSeed>) -> Node<T>,
     ) -> Node<T> {
         assert_local_name(&id);
         if let Some(name) = &opts.name {
@@ -922,7 +922,7 @@ impl Graph {
             seed = plan.seed;
             wrap = plan.wrap;
         }
-        let node = build(&self.inner.arena, id.clone(), node_opts, seed);
+        let node = build(&self.inner.kernel, id.clone(), node_opts, seed);
         let core = node.erased();
         if let Some(wrap) = wrap {
             core.wrap_fn(wrap);
@@ -1140,7 +1140,7 @@ impl Graph {
     fn assert_graph_local_deps(&self, deps: &[Core], label: &str) {
         for dep in deps {
             assert!(
-                dep.same_graph_arena(&self.inner.arena),
+                dep.same_graph_kernel(&self.inner.kernel),
                 "{label} dep belongs to a different graph; cross-graph deps require a wire bridge"
             );
         }
@@ -1148,7 +1148,7 @@ impl Graph {
 
     fn assert_registered_core(&self, core: &Core, label: &str) {
         assert!(
-            core.same_graph_arena(&self.inner.arena),
+            core.same_graph_kernel(&self.inner.kernel),
             "{label} belongs to a different graph; cross-graph deps require a wire bridge"
         );
         assert!(

@@ -1932,24 +1932,24 @@ mod tests {
 
     use crate::ctx::Ctx;
     use crate::environment::EnvironmentDrivers;
-    use crate::node::{Core, GraphArena, Node, NodeOpts, NodeSeed};
+    use crate::node::{Core, GraphKernel, Node, NodeOpts, NodeSeed};
     use crate::protocol::{AnyValue, Message};
     use crate::report::HostFailure;
 
     type Reports = Rc<RefCell<Vec<HostFailure>>>;
 
-    fn arena() -> (GraphArena, Reports) {
+    fn kernel() -> (GraphKernel, Reports) {
         let reports: Reports = Rc::new(RefCell::new(Vec::new()));
         let r = reports.clone();
         let reporter: crate::report::HostReporter =
             Rc::new(move |f: &HostFailure| r.borrow_mut().push(f.clone()));
         (
-            GraphArena::new(Some(reporter), EnvironmentDrivers::default()),
+            GraphKernel::new(Some(reporter), EnvironmentDrivers::default()),
             reports,
         )
     }
 
-    fn state(g: &GraphArena, id: &str, v: i32) -> Node<i32> {
+    fn state(g: &GraphKernel, id: &str, v: i32) -> Node<i32> {
         g.state(Some(id.to_owned()), Some(v), NodeOpts::default(), None)
     }
 
@@ -1960,7 +1960,7 @@ mod tests {
         }
     }
 
-    fn node(g: &GraphArena, id: &str, deps: &[&Node<i32>], seed: Option<NodeSeed>) -> Node<i32> {
+    fn node(g: &GraphKernel, id: &str, deps: &[&Node<i32>], seed: Option<NodeSeed>) -> Node<i32> {
         g.node(
             Some(id.to_owned()),
             deps.iter().map(|d| d.erased()).collect(),
@@ -2003,7 +2003,7 @@ mod tests {
     #[test]
     fn c58_creating_a_node_a_seed_named_is_checked_for_cycles() {
         // L over [X], where X's seed names L.
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let x = node(&g, "X", &[&a], seed_naming(&["L"]));
         let before = g.0.len();
@@ -2015,7 +2015,7 @@ mod tests {
         assert!(g.0.index_of("L").is_none());
 
         // M over [X], then L over [M].
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let x = node(&g, "X", &[&a], seed_naming(&["L"]));
         let m = node(&g, "M", &[&x], None);
@@ -2027,7 +2027,7 @@ mod tests {
         assert_eq!(g.0.len(), before);
 
         // L over [a] with a seed naming X.
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         node(&g, "X", &[&a], seed_naming(&["L"]));
         let before = g.0.len();
@@ -2038,7 +2038,7 @@ mod tests {
         assert_eq!(g.0.len(), before);
 
         // A node whose own seed names itself.
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let before = g.0.len();
         let msg = refused(|| {
@@ -2048,7 +2048,7 @@ mod tests {
         assert_eq!(g.0.len(), before);
 
         // L over [a] is taken: X starts on [L], and a write of a reaches X through L.
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let x = node(&g, "X", &[&a], seed_naming(&["L"]));
         node(&g, "L", &[&a], None);
@@ -2063,7 +2063,7 @@ mod tests {
     // C-59 (graphrefly:D827).
     #[test]
     fn c59_a_request_that_would_start_a_seed_naming_a_missing_node_is_refused() {
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let _b = state(&g, "b", 2);
         let x = node(&g, "X", &[&a], seed_naming(&["G"]));
@@ -2087,7 +2087,7 @@ mod tests {
         assert_eq!(*seen.borrow(), vec![3, 7]);
 
         // Y over [b, X]: refused the same way; nothing is activated.
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let b = state(&g, "b", 2);
         let x = node(&g, "X", &[&a], seed_naming(&["G"]));
@@ -2103,7 +2103,7 @@ mod tests {
         assert_eq!(ids(&x.erased().deps()), vec!["a"]);
 
         // Z over [a], active: its rewire to [a, X] and a replace onto [a, X] are refused.
-        let (g, reports) = arena();
+        let (g, reports) = kernel();
         let a = state(&g, "a", 1);
         let x = node(&g, "X", &[&a], seed_naming(&["G"]));
         let x_core = x.erased();
@@ -2150,7 +2150,7 @@ mod tests {
     // H4, R-invocation: the seed's note reaches only the seeded instance's first run.
     #[test]
     fn seed_note_reaches_only_the_seeded_first_run() {
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let a = state(&g, "a", 1);
         let notes = Rc::new(RefCell::new(Vec::new()));
         let log = notes.clone();
@@ -2187,7 +2187,7 @@ mod tests {
                 }
             })
         };
-        let g = GraphArena::new(Some(reporter), EnvironmentDrivers::default());
+        let g = GraphKernel::new(Some(reporter), EnvironmentDrivers::default());
         let trigger = state(&g, "trigger", 0);
         let ended = state(&g, "ended", 0);
         let other = state(&g, "other", 0);
@@ -2226,7 +2226,7 @@ mod tests {
     // before any check.
     #[test]
     fn a_rewire_through_a_closed_lifetime_is_dropped_before_any_check() {
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let kept: Rc<RefCell<Option<crate::ctx::DeferredCtx>>> = Rc::new(RefCell::new(None));
         let slot = kept.clone();
         let p: Node<i32> = g.node(
@@ -2257,7 +2257,7 @@ mod tests {
                 }
             }
         }
-        let (g, _) = arena();
+        let (g, _) = kernel();
         let core_slot = Rc::new(RefCell::new(None));
         let s: Node<ReadsOnDrop> = g.state(
             Some("s".to_owned()),
@@ -2271,5 +2271,92 @@ mod tests {
         )]);
         s.down(vec![Message::Invalidate]);
         *core_slot.borrow_mut() = None;
+    }
+
+    // A topology hook's panic goes to the host reporter and the work goes on: the
+    // closing lifetime's cleanup runs and the node ends inactive.
+    #[test]
+    fn a_panicking_topology_hook_is_reported_and_the_close_goes_on() {
+        let (g, reports) = kernel();
+        let a = state(&g, "a", 1);
+        let b = state(&g, "b", 2);
+        let b_core = b.erased();
+        let cleaned = Rc::new(std::cell::Cell::new(false));
+        let flag = cleaned.clone();
+        let opts = NodeOpts::default().with_setup(move |_| {
+            let flag = flag.clone();
+            crate::lifetime::cleanup(move |_| flag.set(true))
+        });
+        let x: Node<i32> = g.node(
+            Some("X".to_owned()),
+            vec![a.erased()],
+            opts,
+            Rc::new(move |ctx: &Ctx| {
+                if ctx.dep(0).is(&b_core) {
+                    return;
+                }
+                ctx.rewire(vec![b_core.clone()]);
+            }),
+            None,
+            None,
+        );
+        x.erased()
+            .set_topology_deps_changed_observer(Rc::new(|_, _| panic!("hook failed")));
+        let stop = x.subscribe(|_| {});
+        stop();
+        assert!(cleaned.get(), "the cleanup ran");
+        assert_eq!(x.status().lifecycle, crate::node::Lifecycle::Inactive);
+        assert!(reports
+            .borrow()
+            .iter()
+            .any(|r| r.source == "topology hook" && r.error == "hook failed"));
+    }
+
+    // What a replace does when it runs (revoking a checkpoint contribution) is not
+    // done for a replace that is refused, when it is asked for or when it runs.
+    #[test]
+    fn a_refused_replace_does_not_run_its_on_run() {
+        let (g, _) = kernel();
+        let a = state(&g, "a", 1);
+        let x = node(&g, "X", &[&a], seed_naming(&["G"]));
+        let y = node(&g, "Y", &[&a], None);
+        let _keep = y.subscribe(|_| {});
+        let ran = Rc::new(std::cell::Cell::new(0));
+        let on_run = |ran: &Rc<std::cell::Cell<i32>>| -> Box<dyn FnOnce()> {
+            let ran = ran.clone();
+            Box::new(move || ran.set(ran.get() + 1))
+        };
+        // Refused when asked: Y would depend on itself.
+        let _ = refused(|| {
+            g.0.replace(
+                y.erased().idx,
+                vec![y.erased().idx],
+                Rc::new(plus_one),
+                None,
+                None,
+                on_run(&ran),
+            )
+        });
+        // Refused when it runs: X cannot start, its seed names G.
+        let _ = refused(|| {
+            g.0.replace(
+                y.erased().idx,
+                vec![x.erased().idx],
+                Rc::new(plus_one),
+                None,
+                None,
+                on_run(&ran),
+            )
+        });
+        assert_eq!(ran.get(), 0);
+        g.0.replace(
+            y.erased().idx,
+            vec![a.erased().idx],
+            Rc::new(plus_one),
+            None,
+            None,
+            on_run(&ran),
+        );
+        assert_eq!(ran.get(), 1);
     }
 }

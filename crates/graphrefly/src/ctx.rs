@@ -258,7 +258,12 @@ impl Ctx {
         op: Operator<T>,
         deps: Vec<Core>,
     ) -> Node<T> {
-        crate::operators::init_node_in_arena(op, &self.node.arena(), deps, NodeOpts::default())
+        crate::operators::init_node_in_graph(
+            op,
+            &self.node.graph_kernel(),
+            deps,
+            NodeOpts::default(),
+        )
     }
 
     /// Changes this node's own dependencies for the current lifetime

@@ -330,11 +330,11 @@ pub fn timeout<S: Clone + 'static>(source: &Node<S>, ms: u64) -> Node<S> {
         run_timeout_body::<S>(ctx, ms, &initial_for_body, &source_for_body);
     });
 
-    crate::operators::init_node_in_arena(
+    crate::operators::init_node_in_graph(
         Operator::fixed("timeout", 2, time_helper_opts(), move |ctx| {
             body(ctx);
         }),
-        &source_core.arena(),
+        &source_core.graph_kernel(),
         vec![initial_timer, source_core.clone()],
         NodeOpts::default(),
     )
@@ -412,11 +412,11 @@ pub fn buffer_time<S: Clone + 'static>(source: &Node<S>, ms: u64) -> Node<Vec<S>
         run_buffer_time_body::<S>(ctx, &interval_for_body);
     });
 
-    crate::operators::init_node_in_arena(
+    crate::operators::init_node_in_graph(
         Operator::fixed("bufferTime", 2, time_helper_opts(), move |ctx| {
             body(ctx);
         }),
-        &source_core.arena(),
+        &source_core.graph_kernel(),
         vec![interval_node, source_core.clone()],
         NodeOpts::default(),
     )
@@ -488,7 +488,7 @@ fn scoped_interval(anchor: &Core, ms: u64) -> Node<u64> {
 }
 
 fn scoped_time_source(anchor: &Core, op: Operator<u64>) -> Node<u64> {
-    crate::operators::init_node_in_arena(op, &anchor.arena(), vec![], NodeOpts::default())
+    crate::operators::init_node_in_graph(op, &anchor.graph_kernel(), vec![], NodeOpts::default())
 }
 
 fn time_helper_opts() -> NodeOpts {

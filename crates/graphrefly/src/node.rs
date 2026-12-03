@@ -142,7 +142,7 @@ type Unsub = Box<dyn FnOnce()>;
 
 /// A graph's kernel, as the graph layer holds it.
 #[derive(Clone)]
-pub(crate) struct GraphArena(pub(crate) Rc<Kernel>);
+pub(crate) struct GraphKernel(pub(crate) Rc<Kernel>);
 
 /// The concurrency domain: one graph's kernel.
 pub(crate) type DomainRef = Rc<Kernel>;
@@ -185,7 +185,7 @@ impl From<NodeSeed> for Seed {
     }
 }
 
-impl GraphArena {
+impl GraphKernel {
     pub(crate) fn new(
         reporter: Option<crate::report::HostReporter>,
         environment: EnvironmentDrivers,
@@ -325,12 +325,12 @@ impl Core {
         Rc::ptr_eq(&self.k, &other.k)
     }
 
-    pub(crate) fn same_graph_arena(&self, arena: &GraphArena) -> bool {
-        Rc::ptr_eq(&self.k, &arena.0)
+    pub(crate) fn same_graph_kernel(&self, kernel: &GraphKernel) -> bool {
+        Rc::ptr_eq(&self.k, &kernel.0)
     }
 
-    pub(crate) fn arena(&self) -> GraphArena {
-        GraphArena(self.k.clone())
+    pub(crate) fn graph_kernel(&self) -> GraphKernel {
+        GraphKernel(self.k.clone())
     }
 
     /// The current dependencies (a ctx.rewire's included).
