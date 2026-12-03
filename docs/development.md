@@ -149,7 +149,7 @@ existing constraints; root rules and owner decisions still govern meaning.
    per-partition `ReentrantMutex` machinery of the old port are **gone** — they were
    the ~9.5× concurrency tax (memory `project_rust_perf_value_investigation`). Lock the
    `!Send`/`!Sync` boundary with `static_assertions` once types stabilize.
-2. **No async runtime in the core (R-invocation@2).** `dispatcher.invoke` is sync. `tokio`
+2. **No async runtime in the core (R-invocation@4).** A node function is sync. `tokio`
    enters only behind the local async driver and the wire bridge.
 3. **No `unsafe`. Anywhere.** `#![forbid(unsafe_code)]` at the crate root. Find a safe
    abstraction; if you truly cannot, escalate to spec-level discussion first.
@@ -161,7 +161,8 @@ existing constraints; root rules and owner decisions still govern meaning.
    comment).
 6. **`#[must_use]` on value-returning public fns; `clippy::pedantic` warn-by-default.**
    Allow per-need with a comment, never silently.
-7. **Public ids behind newtypes** (`Handle`, future `NodeId`) — never raw ints.
+7. **Public ids are graph ids** (strings a node gets when it is made, graphrefly-rs:D15) —
+   never raw ints.
 
 
 ## Workflow and command observation

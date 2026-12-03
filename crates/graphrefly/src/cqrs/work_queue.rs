@@ -383,10 +383,12 @@ fn reduce_record<TCommand: Clone + 'static>(
             if payload.kind == "cqrs-queued-command" {
                 state.payloads.insert(work_id.clone(), payload.clone());
             } else {
-                ctx.emit(CqrsQueueFact::<TCommand>::Issue(queue_issue(
-                    record,
-                    "cqrs-queue-malformed-payload",
-                )));
+                ctx.down(crate::protocol::data_wave([
+                    CqrsQueueFact::<TCommand>::Issue(queue_issue(
+                        record,
+                        "cqrs-queue-malformed-payload",
+                    )),
+                ]));
             }
         }
         WorkQueueRecord::WorkClaimed {
@@ -405,12 +407,14 @@ fn reduce_record<TCommand: Clone + 'static>(
                 return;
             }
             let Some(payload) = state.payloads.get(work_id).cloned() else {
-                ctx.emit(CqrsQueueFact::<TCommand>::Issue(queue_issue(
-                    record,
-                    "cqrs-claim-without-payload",
-                )));
-                ctx.emit(CqrsQueueFact::<TCommand>::Command(
-                    WorkQueueCommand::Release {
+                ctx.down(crate::protocol::data_wave([
+                    CqrsQueueFact::<TCommand>::Issue(queue_issue(
+                        record,
+                        "cqrs-claim-without-payload",
+                    )),
+                ]));
+                ctx.down(crate::protocol::data_wave([
+                    CqrsQueueFact::<TCommand>::Command(WorkQueueCommand::Release {
                         command_id: format!(
                             "cqrs:{work_id}:{lease_id}:{attempt}:release-no-payload"
                         ),
@@ -422,8 +426,8 @@ fn reduce_record<TCommand: Clone + 'static>(
                         worker_id: worker_id.clone(),
                         reason: Some("cqrs-claim-without-payload".to_owned()),
                         now_ms: None,
-                    },
-                ));
+                    }),
+                ]));
                 return;
             };
             let attempt_fact = CqrsWorkQueueAttempt {
@@ -441,8 +445,12 @@ fn reduce_record<TCommand: Clone + 'static>(
                 .entry(attempt_fact.command.id.clone())
                 .or_default()
                 .push(attempt_fact.clone());
-            ctx.emit(CqrsQueueFact::<TCommand>::Attempt(attempt_fact.clone()));
-            ctx.emit(CqrsQueueFact::<TCommand>::Dispatch(attempt_fact.command));
+            ctx.down(crate::protocol::data_wave([
+                CqrsQueueFact::<TCommand>::Attempt(attempt_fact.clone()),
+            ]));
+            ctx.down(crate::protocol::data_wave([
+                CqrsQueueFact::<TCommand>::Dispatch(attempt_fact.command),
+            ]));
         }
         _ => invalidate_claims_for_record(state, record),
     }
@@ -546,16 +554,18 @@ fn reduce_status<TCommand: Clone + 'static>(
         return;
     };
     let Some(attempt) = shift_active_claim(&mut state.active_claims, command_id) else {
-        ctx.emit(CqrsQueueFact::<TCommand>::Issue(DataIssue {
-            kind: "issue".to_owned(),
-            code: "cqrs-status-without-active-queue-claim".to_owned(),
-            message: "CQRS workQueue recipe observed status without an active queue claim"
-                .to_owned(),
-            severity: "error".to_owned(),
-            source: "cqrs.workQueue".to_owned(),
-            topic: None,
-            details: Some(format!("cqrs-command:{command_id}")),
-        }));
+        ctx.down(crate::protocol::data_wave([
+            CqrsQueueFact::<TCommand>::Issue(DataIssue {
+                kind: "issue".to_owned(),
+                code: "cqrs-status-without-active-queue-claim".to_owned(),
+                message: "CQRS workQueue recipe observed status without an active queue claim"
+                    .to_owned(),
+                severity: "error".to_owned(),
+                source: "cqrs.workQueue".to_owned(),
+                topic: None,
+                details: Some(format!("cqrs-command:{command_id}")),
+            }),
+        ]));
         return;
     };
     let claim_key = format!(
@@ -563,17 +573,19 @@ fn reduce_status<TCommand: Clone + 'static>(
         attempt.work_id, attempt.lease_id, attempt.queue_attempt
     );
     if !state.terminal_claims.insert(claim_key.clone()) {
-        ctx.emit(CqrsQueueFact::<TCommand>::Issue(DataIssue {
-            kind: "issue".to_owned(),
-            code: "cqrs-duplicate-terminal-outcome-for-queue-claim".to_owned(),
-            message: format!(
-                "CQRS queue claim '{claim_key}' already produced a terminal disposition"
-            ),
-            severity: "error".to_owned(),
-            source: "cqrs.workQueue".to_owned(),
-            topic: None,
-            details: Some(format!("cqrs-command:{command_id}")),
-        }));
+        ctx.down(crate::protocol::data_wave([
+            CqrsQueueFact::<TCommand>::Issue(DataIssue {
+                kind: "issue".to_owned(),
+                code: "cqrs-duplicate-terminal-outcome-for-queue-claim".to_owned(),
+                message: format!(
+                    "CQRS queue claim '{claim_key}' already produced a terminal disposition"
+                ),
+                severity: "error".to_owned(),
+                source: "cqrs.workQueue".to_owned(),
+                topic: None,
+                details: Some(format!("cqrs-command:{command_id}")),
+            }),
+        ]));
         return;
     }
     let outcome = if status.state == CqrsStatusState::Accepted {
@@ -586,9 +598,13 @@ fn reduce_status<TCommand: Clone + 'static>(
             error: state.errors.get(command_id).cloned().map(Box::new),
         }
     };
-    ctx.emit(CqrsQueueFact::<TCommand>::Command(
-        cqrs_work_queue_disposition_command(&attempt, outcome, &opts.policy),
-    ));
+    ctx.down(crate::protocol::data_wave([
+        CqrsQueueFact::<TCommand>::Command(cqrs_work_queue_disposition_command(
+            &attempt,
+            outcome,
+            &opts.policy,
+        )),
+    ]));
 }
 
 fn shift_active_claim<TCommand>(

@@ -872,7 +872,10 @@ impl<T: Clone + 'static> WorkQueue<T> {
                 let Some(params) = requested::<WorkQueueAvailableParams>(ctx, 1) else {
                     return;
                 };
-                ctx.emit(available_page(&state.borrow(), &params));
+                ctx.down(crate::protocol::data_wave([available_page(
+                    &state.borrow(),
+                    &params,
+                )]));
             },
             request_node_opts(projection_name, "workQueueAvailable"),
         );
@@ -910,7 +913,10 @@ impl<T: Clone + 'static> WorkQueue<T> {
                 if requested::<()>(ctx, 1).is_none() {
                     return;
                 }
-                ctx.emit(work_snapshot(&state.borrow(), &work_id_for_fn));
+                ctx.down(crate::protocol::data_wave([work_snapshot(
+                    &state.borrow(),
+                    &work_id_for_fn,
+                )]));
             },
             request_node_opts(projection_name, "workQueueWorkSnapshot"),
         );
@@ -944,7 +950,10 @@ impl<T: Clone + 'static> WorkQueue<T> {
                 let Some(params) = requested::<WorkQueueDeadLetterParams>(ctx, 1) else {
                     return;
                 };
-                ctx.emit(dead_letter_page(&state.borrow(), &params));
+                ctx.down(crate::protocol::data_wave([dead_letter_page(
+                    &state.borrow(),
+                    &params,
+                )]));
             },
             request_node_opts(projection_name, "workQueueDeadLetter"),
         );
@@ -1096,7 +1105,7 @@ pub fn work_queue<T: Clone + 'static>(graph: &Graph, opts: WorkQueueOptions<T>) 
                     .dep(0)
                     .values::<MessageBusAvailablePage<WorkQueueSubmit<T>>>()
                 {
-                    ctx.emit((*page).clone());
+                    ctx.down(crate::protocol::data_wave([(*page).clone()]));
                 }
                 let mut should_pull = !ctx.dep(1).values::<String>().is_empty();
                 for message in ctx.dep(2).values::<MessageEnvelope<WorkQueueSubmit<T>>>() {

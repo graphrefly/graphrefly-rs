@@ -229,8 +229,6 @@ impl std::fmt::Display for JsonError {
     }
 }
 
-impl std::error::Error for JsonError {}
-
 fn any_to_json(value: &AnyValue) -> Value {
     if let Some(v) = value.downcast_ref::<Value>() {
         return v.clone();
@@ -691,7 +689,7 @@ fn build(env: &Rc<Env>, node: &OpNode, deps: usize) -> Result<Built, Outcome> {
                             Value::String(s) if s == "INVALIDATE" => vec![Message::Invalidate],
                             Value::String(s) if s == "COMPLETE" => vec![Message::Complete],
                             Value::Object(o) if o.contains_key("error") => {
-                                vec![Message::Error(Box::new(JsonError(o["error"].clone())))]
+                                vec![Message::error(JsonError(o["error"].clone()))]
                             }
                             other => panic!("arrays: no element {other}"),
                         };
@@ -1061,7 +1059,7 @@ impl Run {
             "error" => self
                 .state(&text(1))
                 .map_err(|e| ("error", e))?
-                .error(Box::new(JsonError(req[2].clone())) as graphrefly::GraphError),
+                .error(JsonError(req[2].clone())),
             "batch" => {
                 let inner = req[1].as_array().expect("a batch").clone();
                 self.graph().batch(|| {

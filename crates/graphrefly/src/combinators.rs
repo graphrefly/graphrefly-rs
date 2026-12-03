@@ -27,7 +27,7 @@ pub fn combine<T: Clone + 'static>() -> Operator<Vec<T>> {
                 };
                 values.push((*value).clone());
             }
-            ctx.emit(values);
+            ctx.down(crate::protocol::data_wave([values]));
         },
     )
 }
@@ -285,14 +285,14 @@ pub fn buffer<T: Clone + 'static>() -> Operator<Vec<T>> {
             }
             if is_complete(ctx.dep(0).terminal()) {
                 if !buf.is_empty() {
-                    ctx.emit(buf.clone());
+                    ctx.down(crate::protocol::data_wave([buf.clone()]));
                 }
                 ctx.state_set(Vec::<T>::new());
                 ctx.down(vec![Message::Complete]);
                 return;
             }
             if dep_has_data(ctx, 1) {
-                ctx.emit(std::mem::take(&mut buf));
+                ctx.down(crate::protocol::data_wave([std::mem::take(&mut buf)]));
                 ctx.state_set(Vec::<T>::new());
             } else {
                 ctx.state_set(buf);
@@ -384,7 +384,7 @@ pub fn sample<T: Clone + 'static>() -> Operator<T> {
             }
             if dep_has_data(ctx, 1) && !st.source_done {
                 if let Some(value) = st.last.clone() {
-                    ctx.emit(value);
+                    ctx.down(crate::protocol::data_wave([value]));
                 }
             }
             ctx.state_set(st);

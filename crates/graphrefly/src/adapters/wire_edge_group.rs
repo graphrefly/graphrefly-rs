@@ -246,7 +246,7 @@ pub fn wire_edge_group_out(
                 edges: carried,
             };
             drop(st);
-            ctx.emit(frame);
+            ctx.down(crate::protocol::data_wave([frame]));
         },
         opts,
     )
@@ -285,7 +285,8 @@ pub fn frame_source(
         |_| {},
         GraphNodeOpts::named(name).with_node(NodeOpts::default().with_setup(move |ctx| {
             let out = Rc::new(ctx.defer());
-            let deliver: FrameDeliver = Rc::new(move |frame| out.emit(frame));
+            let deliver: FrameDeliver =
+                Rc::new(move |frame| out.down(crate::protocol::data_wave([frame])));
             let close = open(deliver);
             crate::lifetime::cleanup(move |_| close())
         })),
@@ -403,11 +404,11 @@ fn gate_fn(group: String, declared: BTreeSet<String>) -> impl Fn(&Ctx) + 'static
         let view = st.view.clone();
         ctx.state_set(st);
         if !released.is_empty() || !issues.is_empty() {
-            ctx.emit(WireEdgeGateValue {
+            ctx.down(crate::protocol::data_wave([WireEdgeGateValue {
                 released,
                 issues,
                 view,
-            });
+            }]));
         }
     }
 }

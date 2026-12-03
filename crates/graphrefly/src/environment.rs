@@ -999,8 +999,8 @@ fn websocket_close_frame(
 /// Graph-local environment capabilities for source/adapter boundaries.
 ///
 /// First slice carries the existing local async/time driver. Process, network,
-/// messaging, and resilience driver groups grow here rather than on
-/// [`crate::dispatcher::Dispatcher`] (D131).
+/// messaging, and resilience driver groups grow here (D131). The graph is their only
+/// source: no node or operator has its own (graphrefly-rs:D15 (3)).
 #[derive(Clone, Default)]
 pub struct EnvironmentDrivers {
     local_async: Option<Rc<dyn LocalAsyncDriver>>,
@@ -1078,10 +1078,6 @@ impl EnvironmentDrivers {
 
     pub fn webhook_driver(&self) -> Option<Rc<dyn LocalWebhookDriver>> {
         self.webhook.clone()
-    }
-
-    pub(crate) fn set_local_async_driver(&mut self, driver: Option<Rc<dyn LocalAsyncDriver>>) {
-        self.local_async = driver;
     }
 }
 

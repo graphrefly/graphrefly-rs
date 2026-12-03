@@ -47,17 +47,3 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "panicked".to_owned())
 }
-
-/// Wraps a user sink so its panic goes to the host reporter and the fanout goes on
-/// (R-failure@3): a sink failure has no node to end.
-/// `reporter` looks up the reporter of the domain the sink's node runs in.
-pub(crate) fn guard_sink<M>(
-    sink: impl Fn(&[M]) + 'static,
-    reporter: impl Fn() -> Option<HostReporter> + 'static,
-) -> impl Fn(&[M]) + 'static {
-    move |msgs: &[M]| {
-        if let Err(payload) = catch_unwind(AssertUnwindSafe(|| sink(msgs))) {
-            report(reporter().as_ref(), "sink", payload.as_ref());
-        }
-    }
-}

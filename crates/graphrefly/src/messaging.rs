@@ -1066,7 +1066,11 @@ impl<T: Clone + 'static> MessageBus<T> {
                 let Some(params) = requested::<MessageBusTopicParams>(ctx, 1) else {
                     return;
                 };
-                ctx.emit(topic_page(&state.borrow(), &topic_for_fn, &params));
+                ctx.down(crate::protocol::data_wave([topic_page(
+                    &state.borrow(),
+                    &topic_for_fn,
+                    &params,
+                )]));
             },
             request_node_opts(projection_name, "messageBusTopicProjection"),
         );
@@ -1098,7 +1102,10 @@ impl<T: Clone + 'static> MessageBus<T> {
                 let Some(params) = requested::<MessageBusCatalogParams>(ctx, 1) else {
                     return;
                 };
-                ctx.emit(catalog_page(&state.borrow(), &params));
+                ctx.down(crate::protocol::data_wave([catalog_page(
+                    &state.borrow(),
+                    &params,
+                )]));
             },
             request_node_opts(projection_name, "messageBusCatalog"),
         );
@@ -1136,7 +1143,10 @@ impl<T: Clone + 'static> MessageBus<T> {
                 let Some(params) = requested::<MessageBusDeadLetterParams>(ctx, 2) else {
                     return;
                 };
-                ctx.emit(dead_letter_page(&state.borrow(), &params));
+                ctx.down(crate::protocol::data_wave([dead_letter_page(
+                    &state.borrow(),
+                    &params,
+                )]));
             },
             request_node_opts(projection_name, "messageBusDeadLetter"),
         );
@@ -1175,11 +1185,11 @@ impl<T: Clone + 'static> MessageBus<T> {
                 let Some(params) = requested::<MessageBusAvailableParams>(ctx, 2) else {
                     return;
                 };
-                ctx.emit(available_page(
+                ctx.down(crate::protocol::data_wave([available_page(
                     &available_state.borrow(),
                     &available_sub,
                     &params,
-                ));
+                )]));
             },
             request_node_opts(
                 format!("{projection_name}/available"),

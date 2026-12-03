@@ -2,8 +2,8 @@
 //!
 //! Worker work never receives `Ctx`, `Node`, `Rc<RefCell<...>>`, live topology,
 //! or erased graph values. The graph-thread kickoff prepares one owned `Send`
-//! input from normal ctx dep reads, then submits the owned compute to the
-//! dispatcher-owned worker backend. Completion is awaited on the graph-local
+//! input from normal ctx dep reads, then submits the owned compute to Tokio's
+//! blocking pool. Completion is awaited on the graph-local
 //! async driver and emitted through `DeferredCtx` as a fresh later wave.
 
 use std::cell::Cell;
@@ -12,11 +12,45 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::ctx::Ctx;
-use crate::dispatcher::WorkerSubmitError;
 use crate::graph::{Graph, GraphNodeOpts};
 use crate::node::{Core, Node, NodeOpts, Policy};
 use crate::operators::Operator;
 use crate::protocol::Message;
+
+/// Why a worker job could not be submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerSubmitError {
+    MissingRuntime,
+}
+
+type WorkerTask<R> = Box<dyn FnOnce() -> Result<R, String> + Send + 'static>;
+
+/// One job for Tokio's blocking pool.
+struct WorkerJob<R> {
+    handle: tokio::runtime::Handle,
+    task: WorkerTask<R>,
+}
+
+impl<R: Send + 'static> WorkerJob<R> {
+    fn spawn(self) -> tokio::task::JoinHandle<Result<R, String>> {
+        self.handle.spawn_blocking(self.task)
+    }
+}
+
+fn submit_worker<I, R, E, C>(input: I, compute: Arc<C>) -> Result<WorkerJob<R>, WorkerSubmitError>
+where
+    I: Send + 'static,
+    R: Send + 'static,
+    E: fmt::Display + Send + 'static,
+    C: Fn(I) -> Result<R, E> + Send + Sync + 'static,
+{
+    let handle =
+        tokio::runtime::Handle::try_current().map_err(|_| WorkerSubmitError::MissingRuntime)?;
+    Ok(WorkerJob {
+        handle,
+        task: Box::new(move || compute(input).map_err(|error| error.to_string())),
+    })
+}
 
 /// Create an async derived node whose CPU-heavy part runs on Tokio's
 /// blocking worker pool.
@@ -81,14 +115,8 @@ where
             };
             let out = ctx.defer();
             let compute = compute.clone();
-            let job = match ctx.dispatcher().submit_worker(input, compute) {
+            let job = match submit_worker(input, compute) {
                 Ok(job) => job,
-                Err(WorkerSubmitError::MissingBackend) => {
-                    ctx.down(vec![Message::Error(
-                        "worker_derived: missing worker backend".into(),
-                    )]);
-                    return;
-                }
                 Err(WorkerSubmitError::MissingRuntime) => {
                     ctx.down(vec![Message::Error(
                         "worker_derived: missing Tokio runtime".into(),
@@ -102,8 +130,8 @@ where
                     return;
                 }
                 match joined {
-                    Ok(Ok(value)) => out.emit(value),
-                    Ok(Err(error)) => out.down(vec![Message::Error(error.into())]),
+                    Ok(Ok(value)) => out.down(vec![Message::Data(Rc::new(value))]),
+                    Ok(Err(error)) => out.down(vec![Message::error(error)]),
                     Err(error) => out.down(vec![Message::Error(
                         format!("worker_derived: worker task failed: {error}").into(),
                     )]),
@@ -131,7 +159,6 @@ mod tests {
     use std::time::Duration;
 
     use crate::async_driver::{DriverCancel, LocalAsyncDriver, TokioLocalDriver};
-    use crate::dispatcher::Dispatcher;
     use crate::environment::EnvironmentDrivers;
     use crate::graph::{graph_opts, GraphOptions};
 
@@ -447,46 +474,6 @@ mod tests {
         assert_eq!(
             &*errors.borrow(),
             &["worker_derived: missing local async driver".to_owned()]
-        );
-    }
-
-    #[test]
-    fn worker_derived_missing_worker_backend_errors_before_spawning_local_task() {
-        let dispatcher = Dispatcher::new();
-        dispatcher.set_worker_backend_for_test(false);
-        let g = graph_opts(GraphOptions {
-            dispatcher: Some(dispatcher),
-            environment: EnvironmentDrivers::new().with_local_async(Rc::new(NeverDriver)),
-            ..GraphOptions::default()
-        });
-        let source = g.state_empty_opts::<i32>(GraphNodeOpts::named("source"));
-        let worker = worker_derived(
-            &g,
-            vec![source.erased()],
-            |ctx| ctx.dep(0).value::<i32>().map(|v| *v),
-            Ok::<_, String>,
-            GraphNodeOpts::named("worker"),
-        );
-        let errors = Rc::new(RefCell::new(Vec::new()));
-        let errors_sink = errors.clone();
-        let _sub = worker.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |msg: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    if let Message::Error(error) = msg {
-                        errors_sink.borrow_mut().push(error.to_string());
-                    }
-                };
-                for msg in msgs {
-                    handle(msg);
-                }
-            },
-        );
-
-        source.set(1);
-
-        assert_eq!(
-            &*errors.borrow(),
-            &["worker_derived: missing worker backend".to_owned()]
         );
     }
 

@@ -259,7 +259,7 @@ pub fn retry_status_node(
                     },
                 };
             }
-            ctx.emit(next);
+            ctx.down(crate::protocol::data_wave([next]));
         },
         GraphNodeOpts::named(format!("{name}/status")),
     )
@@ -309,7 +309,7 @@ pub fn breaker_status_node(
                 }
             }
             ctx.state_set(status.clone());
-            ctx.emit(status);
+            ctx.down(crate::protocol::data_wave([status]));
         },
         GraphNodeOpts::named(format!("{name}/status")),
     )
@@ -433,11 +433,15 @@ where
     let status = graph.node_opts::<TimeoutStatus, _>(
         vec![node.erased()],
         move |ctx| match ctx.dep(0).terminal() {
-            Some(DepTerminal::Complete) => ctx.emit(TimeoutStatus::Completed),
-            Some(DepTerminal::Error(_)) => ctx.emit(TimeoutStatus::Errored),
+            Some(DepTerminal::Complete) => {
+                ctx.down(crate::protocol::data_wave([TimeoutStatus::Completed]))
+            }
+            Some(DepTerminal::Error(_)) => {
+                ctx.down(crate::protocol::data_wave([TimeoutStatus::Errored]))
+            }
             None => {
                 if !ctx.dep(0).values::<T>().is_empty() {
-                    ctx.emit(TimeoutStatus::Running);
+                    ctx.down(crate::protocol::data_wave([TimeoutStatus::Running]));
                 }
             }
         },
@@ -447,7 +451,7 @@ where
         vec![node.erased()],
         move |ctx| {
             if let Some(DepTerminal::Error(error)) = ctx.dep(0).terminal() {
-                ctx.emit(error.to_string());
+                ctx.down(crate::protocol::data_wave([error.to_string()]));
             }
         },
         timeout_projection_opts(format!("{name}/errors")),

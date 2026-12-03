@@ -17,20 +17,6 @@ use std::rc::Rc;
 /// boundary.
 pub type AnyValue = Rc<dyn std::any::Any>;
 
-/// A node function's place in its dispatcher's one function table — **pure data, no
-/// methods** (D7). The table is this crate's implementation, not protocol, and has
-/// no pools (graphrefly:D807): a handle is the function's index, plus the slot's
-/// `generation` (B32), because the table frees a dropped node's slot and reuses it,
-/// and a stale handle must never reach the slot's next function. A node is NOT a
-/// handle; a handle is inert routing data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Handle {
-    /// The function's index in the table.
-    pub index: u32,
-    /// The slot's generation when the function was registered (B32).
-    pub generation: u32,
-}
-
 /// The cross-language "top" error type — error is **unknown** (D31).
 ///
 /// `Node<T>` carries a single value generic; the error channel is untyped to
@@ -64,16 +50,29 @@ pub enum Message<T> {
     Invalidate,
     /// Clean end of the node's current instance (R-terminals).
     Complete,
-    /// Error end of the node's current instance, carrying the untyped error (D31).
-    Error(GraphError),
+    /// Error end of the node's current instance. Its payload is a string
+    /// (R-messages, graphrefly:D814, graphrefly-rs:D15 (6)).
+    Error(Rc<str>),
+}
+
+impl<T: Clone> Clone for Message<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Message::Start => Message::Start,
+            Message::Pending => Message::Pending,
+            Message::Data(v) => Message::Data(v.clone()),
+            Message::Resolved => Message::Resolved,
+            Message::Invalidate => Message::Invalidate,
+            Message::Complete => Message::Complete,
+            Message::Error(e) => Message::Error(e.clone()),
+        }
+    }
 }
 
 impl<T> Message<T> {
-    /// Whether this message is a value (DATA or RESOLVED) or a later class, the part
-    /// of an array a batch holds until its commit.
-    #[inline]
-    pub(crate) fn is_settling(&self) -> bool {
-        !matches!(self, Message::Start | Message::Pending)
+    /// An ERROR whose payload is `error`'s message.
+    pub fn error(error: impl std::fmt::Display) -> Self {
+        Message::Error(Rc::from(error.to_string()))
     }
 
     /// Whether this message is COMPLETE or ERROR.
@@ -107,8 +106,8 @@ impl<T> std::fmt::Debug for Message<T> {
 /// One array of messages delivered by one call (R-wave).
 pub type Wave<T> = Vec<Message<T>>;
 
-/// `values` as one array of DATA, in order, for a single `ctx.down`. The
-/// kernel's only per-call value sugar is `ctx.emit`; an empty array sends nothing.
+/// `values` as one array of DATA, in order, for a single `ctx.down`; an empty
+/// array sends nothing.
 pub(crate) fn data_wave<T: 'static>(values: impl IntoIterator<Item = T>) -> Wave<AnyValue> {
     values
         .into_iter()
@@ -116,35 +115,9 @@ pub(crate) fn data_wave<T: 'static>(values: impl IntoIterator<Item = T>) -> Wave
         .collect()
 }
 
-/// Rejects node output that only the kernel may send (R-wave, R-subscription,
-/// R-failure).
-///
-/// START, PENDING and RESOLVED are the kernel's alone (graphrefly:D801 for START); an
-/// array carrying any of them is rejected before anything of it is applied. The rejection panics, the Rust
-/// form of a throw from `ctx.down`: uncaught, it becomes the node's ERROR at
-/// the wave boundary.
-pub(crate) fn reject_kernel_only_output<T>(msgs: &[Message<T>]) {
-    if let Some(m) = msgs.iter().find(|m| m.is_kernel_only()) {
-        panic!(
-            "node output may not contain {m:?}: START, PENDING and RESOLVED are sent only by the kernel (R-subscription, R-wave)"
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // R-wave: everything but START and PENDING settles a pending mark.
-    #[test]
-    fn only_start_and_pending_do_not_settle() {
-        assert!(!Message::<i32>::Start.is_settling());
-        assert!(!Message::<i32>::Pending.is_settling());
-        assert!(Message::Data(1).is_settling());
-        assert!(Message::<i32>::Resolved.is_settling());
-        assert!(Message::<i32>::Invalidate.is_settling());
-        assert!(Message::<i32>::Complete.is_settling());
-    }
 
     // R-subscription, R-wave: START, PENDING and RESOLVED are kernel-only.
     #[test]

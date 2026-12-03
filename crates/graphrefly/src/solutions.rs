@@ -834,14 +834,14 @@ pub fn agentic_memory_bundle<T: Clone + 'static>(
                         cursor: cursor.clone(),
                     })
                     .collect();
-                ctx.emit(AgenticMemoryProjection {
+                ctx.down(crate::protocol::data_wave([AgenticMemoryProjection {
                     records,
                     fragments,
                     metadata_by_fragment_id,
                     sources,
                     errors,
                     cursor,
-                });
+                }]));
             },
         ),
         {
@@ -871,10 +871,10 @@ pub fn agentic_memory_bundle<T: Clone + 'static>(
             let Some(snapshot) = ctx.dep(1).value::<MemoryRetrievalSnapshot<T>>() else {
                 return;
             };
-            ctx.emit(context_from_snapshot(
+            ctx.down(crate::protocol::data_wave([context_from_snapshot(
                 projection.as_ref(),
                 snapshot.as_ref(),
-            ));
+            )]));
         }),
         vec![projection.erased(), retrieval.snapshot.erased()],
         named_solution_node_opts(format!("{name}/context")),
@@ -1066,12 +1066,12 @@ pub fn agentic_memory_kg_projection_bundle<T: Clone + 'static>(
                     cursor: kg_error_cursor(&cursor),
                 })
                 .collect();
-            ctx.emit(AgenticMemoryKgProjectionSnapshot {
+            ctx.down(crate::protocol::data_wave([AgenticMemoryKgProjectionSnapshot {
                 assertions,
                 status,
                 errors,
                 cursor,
-            });
+            }]));
         }),
         {
             let mut deps = vec![records.erased(), drafts.erased()];
@@ -1249,14 +1249,16 @@ pub fn agentic_memory_retention_bundle<T: Clone + 'static>(
                         cursor: retention_error_cursor(&cursor),
                     })
                     .collect();
-                ctx.emit(AgenticMemoryRetentionSnapshot {
-                    active_records,
-                    archived_records,
-                    consolidation_requests,
-                    status,
-                    errors,
-                    cursor,
-                });
+                ctx.down(crate::protocol::data_wave([
+                    AgenticMemoryRetentionSnapshot {
+                        active_records,
+                        archived_records,
+                        consolidation_requests,
+                        status,
+                        errors,
+                        cursor,
+                    },
+                ]));
             },
         ),
         {
@@ -1391,14 +1393,16 @@ pub fn agentic_memory_consolidation_bundle<T: Clone + 'static>(
                     cursor: cursor.clone(),
                 };
                 crate::ledger::store(ctx, &evaluation);
-                ctx.emit(AgenticMemoryConsolidationSnapshot {
-                    results: projected.results,
-                    proposed_record_drafts: projected.proposed_record_drafts,
-                    commands: projected.commands,
-                    status,
-                    errors,
-                    cursor,
-                });
+                ctx.down(crate::protocol::data_wave([
+                    AgenticMemoryConsolidationSnapshot {
+                        results: projected.results,
+                        proposed_record_drafts: projected.proposed_record_drafts,
+                        commands: projected.commands,
+                        status,
+                        errors,
+                        cursor,
+                    },
+                ]));
             },
         ),
         {
@@ -1517,12 +1521,14 @@ pub fn agentic_memory_context_packing_bundle<T: Clone + 'static>(
                         cursor: packing_error_cursor(&cursor),
                     })
                     .collect();
-                ctx.emit(AgenticMemoryContextPackingSnapshot {
-                    packed_context,
-                    status,
-                    errors,
-                    cursor,
-                });
+                ctx.down(crate::protocol::data_wave([
+                    AgenticMemoryContextPackingSnapshot {
+                        packed_context,
+                        status,
+                        errors,
+                        cursor,
+                    },
+                ]));
             },
         ),
         {

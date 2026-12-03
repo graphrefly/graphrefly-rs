@@ -363,7 +363,7 @@ pub fn reactive_cascading_cache<V: Clone + 'static>(
                     } if *request_seq == st.seq => {
                         if *status == TieredReadThroughStatus::Hit {
                             if let Some(value) = value.clone() {
-                                ctx.emit(value);
+                                ctx.down(crate::protocol::data_wave([value]));
                             } else {
                                 ctx.down(vec![Message::Invalidate]);
                             }

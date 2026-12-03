@@ -23,7 +23,7 @@ use graphrefly::{
     pairwise, parse_cron, race, reduce, repeat, rescue, run_process, sample, scan, settle,
     settle_by, single_sync_value_from, skip, stream_local, switch_map, take, take_until,
     take_while, tap, throttle, throw_error, timeout, timer, valve, with_latest_from, zip,
-    CronInstant, CronTick, Dispatcher, EnvironmentDrivers, FromCronOptions, FromFsWatchOptions,
+    CronInstant, CronTick, EnvironmentDrivers, FromCronOptions, FromFsWatchOptions,
     FromGitHookOptions, FsEvent, FsEventKind, GitEvent, GraphNodeOpts, GraphOptions, HttpRequest,
     HttpResponse, HttpStreamDriverEvent, HttpStreamHead, LocalAsyncDriver, LocalHttpDriver,
     LocalHttpStreamDriver, LocalProcessDriver, LocalSseDriver, LocalWebSocketDriver,
@@ -561,7 +561,7 @@ impl ProducerSource {
     }
 
     fn set(&self, v: i32) {
-        self.with_out(|out| out.emit(v));
+        self.with_out(|out| out.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]));
     }
 
     fn complete(&self) {
@@ -764,7 +764,7 @@ fn sync_value_from_helpers_fail_closed_on_terminal_mixed_windows() {
 
     let data_then_error_first: Node<i32> = g.init_node(
         Operator::new("syncDataThenError", |ctx| {
-            ctx.emit(1i32);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(1i32))]);
             ctx.down(vec![Message::Error("after data".into())]);
         }),
         vec![],
@@ -777,7 +777,7 @@ fn sync_value_from_helpers_fail_closed_on_terminal_mixed_windows() {
     );
     let data_then_error_single: Node<i32> = g.init_node(
         Operator::new("syncDataThenErrorSingle", |ctx| {
-            ctx.emit(1i32);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(1i32))]);
             ctx.down(vec![Message::Error("after data".into())]);
         }),
         vec![],
@@ -2252,43 +2252,19 @@ fn from_webhook_unsubscribe_cancels_registration_and_suppresses_late_events() {
 }
 
 #[test]
-fn graph_with_explicit_dispatcher_uses_preinstalled_driver() {
-    let driver = Rc::new(ManualDriver::default());
-    let dispatcher = Dispatcher::new();
-    dispatcher.set_local_async_driver(Some(driver.clone()));
-    let g = graphrefly::graph_opts(GraphOptions {
-        dispatcher: Some(dispatcher),
-        ..GraphOptions::default()
-    });
-
-    let once = g.init_node(
-        timer(5),
-        vec![],
-        GraphNodeOpts::named("explicit_dispatcher_timer"),
-    );
-    let seen = collect_data(&once);
-    driver.fire_sleepers();
-    assert_eq!(*seen.borrow(), vec![0]);
-}
-
-#[test]
-fn graph_local_driver_does_not_mutate_shared_dispatcher_scope() {
-    let dispatcher = Dispatcher::new();
+fn each_graph_uses_its_own_driver() {
     let first_driver = Rc::new(ManualDriver::default());
     let second_driver = Rc::new(ManualDriver::default());
 
     let first = graphrefly::graph_opts(GraphOptions {
-        dispatcher: Some(dispatcher.clone()),
         environment: EnvironmentDrivers::new().with_local_async(first_driver.clone()),
         ..GraphOptions::default()
     });
     let second = graphrefly::graph_opts(GraphOptions {
-        dispatcher: Some(dispatcher.clone()),
         environment: EnvironmentDrivers::new().with_local_async(second_driver.clone()),
         ..GraphOptions::default()
     });
     let no_driver = graphrefly::graph_opts(GraphOptions {
-        dispatcher: Some(dispatcher),
         ..GraphOptions::default()
     });
 
@@ -4336,7 +4312,7 @@ fn higher_order_switch_and_exhaust_use_visible_rewire_deps() {
                 let value = *v * 10;
                 let switch_cleanups = switch_cleanups.clone();
                 g.producer_opts(
-                    move |ctx| ctx.emit(value),
+                    move |ctx| ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(value))]),
                     GraphNodeOpts::default().with_node(graphrefly::NodeOpts::default().with_setup(
                         move |_| {
                             let switch_cleanups = switch_cleanups.clone();

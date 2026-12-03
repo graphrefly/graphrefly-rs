@@ -1,77 +1,58 @@
-//! The fn-body context — the substrate↔user-fn boundary (D8).
+//! The function's context (R-invocation@4): what a node function and its setup get.
 //!
-//! A node fn receives a [`Ctx`] and communicates **only** through it: `down` is
-//! the function's only output (R-invocation). Nothing travels up the graph
-//! (R-messages): there is no `up`. Values cross erased as [`AnyValue`]; the typed
-//! `data`/`emit` helpers downcast.
-//!
-//! Slice scope: `down` (DATA/INVALIDATE/terminal; START, PENDING and RESOLVED are the
-//! kernel's and are rejected), typed `data`/`emit`, the lifetime's private state and
-//! abort signal (R-lifetime@2). A function registers no cleanup: what must last for
-//! the lifetime is opened by the node's setup ([`crate::NodeOpts::with_setup`]).
-//! Every ctx belongs to one lifetime; output through a closed lifetime's ctx is
-//! dropped.
+//! A function reads its input through [`Ctx::dep`] and [`Ctx::deps`] and sends only
+//! through [`Ctx::down`]; each call is its own array (R-wave). START, PENDING and
+//! RESOLVED are the kernel's and are refused. The lifetime's private state, abort
+//! signal and [`Ctx::rewire`] belong to the lifetime of the invocation that received
+//! the ctx (R-lifetime@2): through a closed lifetime, output and requests are dropped.
+//! [`Ctx::defer`] gives an owned handle for output after the invocation returned.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::kernel::{prepare, Frame, Lifetime};
 use crate::lifetime::AbortSignal;
-use crate::node::{Core, LifetimeRewire, Node, NodeOpts};
+use crate::node::{Core, Node, NodeOpts};
 use crate::operators::Operator;
-use crate::protocol::{reject_kernel_only_output, AnyValue, Message, Wave};
+use crate::protocol::{AnyValue, Wave};
 
-/// A dep's terminal state, visible to the fn via [`DepView::terminal`]
-/// (R-deps-terminal / C-15). `None` ⇔ the dep is live; `Some(..)` ⇔ it COMPLETEd
-/// or ERRORed. Read by `terminalAsRealInput` operators (rescue/reduce/*Map) that
-/// treat an inner terminal as a real input rather than an absorbed settle.
-///
-/// `Error` carries the dep's error **message** (an `Rc<str>`), not the original
-/// `GraphError`: `Box<dyn Error>` is not `Clone`, and a message crosses a dep
-/// subscription as a borrow (`&Message`), so the concrete error type cannot be
-/// preserved into this per-wave-cloneable record. Per-language (D24, D31
-/// error=unknown — the top type); the message survives, the downcast does not.
-#[derive(Clone)]
+/// A dependency's terminal, as [`DepView::terminal`] gives it (R-invocation).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DepTerminal {
-    /// The dep emitted COMPLETE.
+    /// The dependency sent COMPLETE.
     Complete,
-    /// The dep emitted ERROR; carries its `Display` message (see type doc).
+    /// The dependency sent ERROR with this payload.
     Error(Rc<str>),
 }
 
-/// Internal per-dependency snapshot backing Ctx helpers. Raw ctx exposes only
-/// `wave_data` + `terminal` as public dep-input surfaces (R-fn-contract / D77);
-/// latest/prev helpers are derived reads over this snapshot and node-owned cache.
+/// What one dependency gave one invocation.
 #[derive(Clone)]
 pub(crate) struct DepRecord {
-    /// Which node this dependency is (R-invocation: ctx.deps[i] gives its id).
-    pub(crate) dep: crate::node::NodeIdentity,
+    pub(crate) core: Core,
     pub(crate) id: String,
-    /// The arrays this dependency delivered to this invocation, each as its DATA
-    /// payloads in order (a RESOLVED array is empty), keeping array boundaries
-    /// (R-invocation).
+    /// Each array's DATA payloads, for the arrays that carried a value (DATA or
+    /// RESOLVED), keeping array boundaries.
     pub(crate) wave_data: Vec<Vec<AnyValue>>,
-    /// Last committed DATA before the current batch; `None` = SENTINEL (never emitted DATA) —
-    /// the canonical never-emitted detector (R-sentinel).
+    /// The value before this invocation's arrays, for the derived sugar.
     pub(crate) prev_data: Option<AnyValue>,
-    /// Latest DATA = last of `batch` if present, else `prev_data`.
+    /// The dependency's latest value.
     pub(crate) latest: Option<AnyValue>,
-    /// The dependency's terminal in this invocation, if any (R-invocation).
+    /// The dependency's terminal in this invocation, if any.
     pub(crate) terminal: Option<DepTerminal>,
-    /// An INVALIDATE arrived on this input in this invocation; set only under the
-    /// manual INVALIDATE policy (R-invalidation).
+    /// An INVALIDATE arrived on this input, under the manual INVALIDATE policy.
     pub(crate) invalidated: bool,
+    /// The dependency got a new instance and this node's function has not run since.
+    pub(crate) replaced: bool,
 }
 
-/// One dependency's input to an invocation (R-invocation@2: `ctx.deps[i]`), from
-/// [`Ctx::dep`]: which dependency it is, the arrays it
-/// delivered to this invocation, its terminal, its latest value and whether an
-/// INVALIDATE arrived on it. This is the function's only per-dependency read.
+/// One dependency's input to an invocation (R-invocation@4: `ctx.deps[i]`).
 #[derive(Clone, Copy)]
 pub struct DepView<'a> {
     record: &'a DepRecord,
 }
 
 impl<'a> DepView<'a> {
-    /// Which dependency this is.
+    /// Which dependency this is: its graph id.
     #[must_use]
     pub fn id(&self) -> &'a str {
         &self.record.id
@@ -80,7 +61,7 @@ impl<'a> DepView<'a> {
     /// Whether this dependency is `node`.
     #[must_use]
     pub fn is(&self, node: &Core) -> bool {
-        self.record.dep.matches(node)
+        self.record.core.ptr_eq(node)
     }
 
     /// The arrays this dependency delivered to this invocation, each as its DATA
@@ -111,8 +92,7 @@ impl<'a> DepView<'a> {
         self.waves().into_iter().flatten().collect()
     }
 
-    /// The dependency's latest value: the last DATA it delivered, in this invocation
-    /// or before; `None` if it holds none (or it is not a `U`).
+    /// The dependency's latest value; `None` if it holds none (or it is not a `U`).
     #[must_use]
     pub fn value<U: 'static>(&self) -> Option<Rc<U>> {
         self.record
@@ -127,39 +107,33 @@ impl<'a> DepView<'a> {
         self.record.latest.is_some()
     }
 
-    /// The dependency's terminal, if it has ended.
+    /// The dependency's terminal, if it ended in this invocation's input.
     #[must_use]
     pub fn terminal(&self) -> Option<&'a DepTerminal> {
         self.record.terminal.as_ref()
     }
 
-    /// Whether an INVALIDATE arrived on this input in this invocation, under the
-    /// manual INVALIDATE policy (R-invalidation); always false under the auto
-    /// policy, where the kernel handles the INVALIDATE without running the function.
+    /// Whether an INVALIDATE arrived on this input, under the manual INVALIDATE policy
+    /// (R-invalidation); always false under the auto policy.
     #[must_use]
     pub fn invalidated(&self) -> bool {
         self.record.invalidated
     }
-}
 
-/// The view of dependency `i` of `records`.
-#[track_caller]
-fn dep_view(records: &[DepRecord], i: usize) -> DepView<'_> {
-    let n = records.len();
-    DepView {
-        record: records
-            .get(i)
-            .unwrap_or_else(|| panic!("ctx.dep({i}): the node has {n} dependencies")),
+    /// Whether this dependency got a new instance while this node stayed active, and
+    /// the function has not run since (R-invocation@4).
+    #[must_use]
+    pub fn replaced(&self) -> bool {
+        self.record.replaced
     }
 }
 
-/// The single argument to a node fn. All emission is explicit via [`Ctx::down`] /
-/// [`Ctx::emit`]; there is no return-value framing (R-fn-contract / D8).
+/// The single argument of a node function and of its setup.
 pub struct Ctx {
     pub(crate) node: Core,
     dep_records: Vec<DepRecord>,
-    lifetime: u64,
-    signal: AbortSignal,
+    lifetime: Rc<Lifetime>,
+    out: Rc<RefCell<Vec<Frame>>>,
     pub(crate) seed: Option<AnyValue>,
 }
 
@@ -167,55 +141,51 @@ impl Ctx {
     pub(crate) fn new(
         node: Core,
         dep_records: Vec<DepRecord>,
-        lifetime: u64,
-        signal: AbortSignal,
+        lifetime: Rc<Lifetime>,
+        seed: Option<AnyValue>,
     ) -> Self {
         Self {
             node,
             dep_records,
             lifetime,
-            signal,
-            seed: None,
+            out: Rc::new(RefCell::new(Vec::new())),
+            seed,
         }
     }
 
-    /// The seed's note on a seeded instance's first run, typed; `None` on every
-    /// other run (R-invocation@2, R-subscription@3). A restored node's note holds what
-    /// it had received, as the checkpoint's `received` records.
+    /// The arrays this invocation sent.
+    pub(crate) fn take_out(&self) -> Vec<Frame> {
+        std::mem::take(&mut *self.out.borrow_mut())
+    }
+
+    /// The seed's note on a seeded instance's first run, typed; `None` on every other
+    /// run (R-invocation, R-subscription).
     pub fn seed<S: 'static>(&self) -> Option<Rc<S>> {
         self.seed.clone().and_then(|note| note.downcast::<S>().ok())
     }
 
-    /// This ctx with `dep_records` in place of its own: the same node, lifetime and
-    /// note (a restored node's first run sees only its changed dependencies).
+    /// This ctx with `dep_records` in place of its own: the same node, lifetime, note
+    /// and output.
     pub(crate) fn with_dep_records(&self, dep_records: Vec<DepRecord>) -> Ctx {
         Ctx {
             node: self.node.clone(),
             dep_records,
-            lifetime: self.lifetime,
-            signal: self.signal.clone(),
+            lifetime: self.lifetime.clone(),
+            out: self.out.clone(),
             seed: self.seed.clone(),
         }
     }
 
-    pub(crate) fn lifetime_id(&self) -> u64 {
-        self.lifetime
-    }
-
-    fn open(&self) -> bool {
-        self.node.lifetime_open(self.lifetime)
-    }
-
     /// The lifetime's abort signal (R-lifetime@2), aborted when the lifetime closes.
     pub fn signal(&self) -> AbortSignal {
-        self.signal.clone()
+        self.lifetime.signal.clone()
     }
 
     pub(crate) fn dep_records(&self) -> &[DepRecord] {
         &self.dep_records
     }
 
-    /// Dependency `i`'s input to this invocation (R-invocation@2).
+    /// Dependency `i`'s input to this invocation.
     ///
     /// # Panics
     ///
@@ -223,13 +193,13 @@ impl Ctx {
     #[track_caller]
     #[must_use]
     pub fn dep(&self, i: usize) -> DepView<'_> {
-        dep_view(&self.dep_records, i)
-    }
-
-    /// Dependency `i`'s input, or `None` past the current dependencies: for nodes
-    /// that rewire themselves, whose dependency count changes between runs.
-    pub(crate) fn dep_if(&self, i: usize) -> Option<DepView<'_>> {
-        self.dep_records.get(i).map(|record| DepView { record })
+        let n = self.dep_records.len();
+        DepView {
+            record: self
+                .dep_records
+                .get(i)
+                .unwrap_or_else(|| panic!("ctx.dep({i}): the node has {n} dependencies")),
+        }
     }
 
     /// Every dependency's input to this invocation, in order.
@@ -237,130 +207,89 @@ impl Ctx {
         self.dep_records.iter().map(|record| DepView { record })
     }
 
-    /// Number of declared deps in this fn invocation.
+    /// The number of dependencies.
     pub fn dep_len(&self) -> usize {
         self.dep_records.len()
     }
 
-    /// True iff no deps are declared.
+    /// True when the node has no dependencies.
     pub fn deps_empty(&self) -> bool {
         self.dep_records.is_empty()
     }
 
-    /// Emit one typed DATA downstream as one array of its own, the value-level sugar
-    /// (R-primary-api-clean): `ctx.emit(v)` is `ctx.down(vec![Message::Data(v)])`. Each
-    /// call is its own array (R-wave-boundary); the PENDING prefix is the kernel's.
-    pub fn emit<T: 'static>(&self, v: T) {
-        self.down(vec![Message::Data(Rc::new(v) as AnyValue)]);
-    }
-
-    /// Emit a raw array downstream toward sinks (the ctx-level power surface, DR-1).
+    /// Sends one array downstream (R-wave): this invocation's output.
     ///
     /// # Panics
     ///
     /// Panics when `msgs` contains START, PENDING or RESOLVED, which only the kernel
-    /// sends (R-subscription, R-wave, R-failure); nothing of the array is applied.
+    /// sends, or a message after a terminal; nothing of the array is accepted.
     /// Uncaught, the panic is the node's ERROR.
     pub fn down(&self, msgs: Wave<AnyValue>) {
-        reject_kernel_only_output(&msgs);
-        if self.open() {
-            self.node.down(msgs);
-        }
+        let frames = prepare(msgs);
+        self.out.borrow_mut().extend(frames);
     }
 
-    /// Read the lifetime's private state (R-lifetime@2), typed. It lasts across the
-    /// lifetime's waves, INVALIDATE included, and is dropped when the lifetime closes.
+    /// The lifetime's private state (R-lifetime@2), typed.
     pub fn state_get<S: 'static>(&self) -> Option<Rc<S>> {
-        if !self.open() {
-            return None;
-        }
-        self.node.get_state().and_then(|a| a.downcast::<S>().ok())
+        self.node
+            .state_for(&self.lifetime)
+            .and_then(|a| a.downcast::<S>().ok())
     }
 
-    /// Set the lifetime's private state (R-lifetime@2); dropped through a closed ctx.
+    /// Sets the lifetime's private state; dropped through a closed ctx.
     pub fn state_set<S: 'static>(&self, v: S) {
-        if self.open() {
-            self.node.set_state(Rc::new(v));
-        }
+        self.node.set_state_for(&self.lifetime, Rc::new(v));
     }
 
-    /// Graph-local async/time driver for source bodies (D111).
+    /// The graph's async driver for timers and futures (R-graph-domain).
     pub(crate) fn local_async_driver(
         &self,
     ) -> Option<Rc<dyn crate::async_driver::LocalAsyncDriver>> {
         self.node.local_async_driver()
     }
 
-    #[cfg(feature = "tokio-worker")]
-    pub(crate) fn dispatcher(&self) -> crate::dispatcher::Dispatcher {
-        self.node.dispatcher()
-    }
-
     pub(crate) fn environment(&self) -> crate::environment::EnvironmentDrivers {
         self.node.environment()
     }
 
+    /// An operator node in this node's graph, with a generated id.
     pub(crate) fn init_node_in_scope<T: 'static>(
         &self,
         op: Operator<T>,
         deps: Vec<Core>,
     ) -> Node<T> {
-        let node = crate::operators::init_node_in_arena_with_dispatcher(
-            op,
-            &self.node.arena(),
-            self.node.dispatcher(),
-            deps,
-            NodeOpts::default(),
-        );
-        node.erased().set_environment(self.node.environment());
-        node
+        crate::operators::init_node_in_arena(op, &self.node.arena(), deps, NodeOpts::default())
     }
 
     /// Changes this node's own dependencies for the current lifetime
-    /// (R-request-order@2), keeping its instance, values, private state, function and
+    /// (R-request-order), keeping its instance, values, private state, function and
     /// subscribers. A request: it runs after the wave, and is dropped if the lifetime
-    /// has closed by then. Kept dependencies keep their records, removed ones are
-    /// released silently, added ones are acquired; if an added one has a snapshot, the
-    /// snapshots are the function's input as one wave. When the lifetime closes, the
-    /// declared dependencies come back.
+    /// has closed by then. When the lifetime closes, the declared dependencies come
+    /// back.
     ///
     /// # Panics
     ///
-    /// Panics for a duplicate dependency, another graph's node, the node itself, or a
-    /// node that depends on it through current or declared dependencies.
+    /// Panics for another graph's node, the node itself, or a node that depends on it.
     pub fn rewire(&self, deps: Vec<Core>) {
-        if !self.open() {
-            return;
-        }
-        self.node.check_new_deps("rewire", &deps);
         self.node
-            .request_lifetime_rewire(self.lifetime, LifetimeRewire::Set(deps));
+            .rewire(&self.lifetime, crate::node::LifetimeRewire::Set(deps));
     }
 
     /// [`Ctx::rewire`] adding `dep` to the list current when the rewire runs.
     pub(crate) fn rewire_add(&self, dep: Core) {
-        if self.open() {
-            self.node
-                .request_lifetime_rewire(self.lifetime, LifetimeRewire::Add(dep));
-        }
+        self.node
+            .rewire(&self.lifetime, crate::node::LifetimeRewire::Add(dep));
     }
 
-    /// [`Ctx::rewire`] removing `dep` from the list current when the rewire runs; a
-    /// no-op if it is absent then.
+    /// [`Ctx::rewire`] removing `dep` from the list current when the rewire runs.
     pub(crate) fn rewire_remove(&self, dep: Core) {
-        if self.open() {
-            self.node
-                .request_lifetime_rewire(self.lifetime, LifetimeRewire::Remove(dep));
-        }
+        self.node
+            .rewire(&self.lifetime, crate::node::LifetimeRewire::Remove(dep));
     }
 
-    /// Obtain an owned, `'static` deferred-emit handle for late emission
-    /// (R-wave@2 / R-no-raw-async: async lives in the fn body; the emit serializes
-    /// back onto the single thread). The Rust analogue of the TS async fn capturing its
-    /// `ctx` — here `&Ctx` is a borrow that cannot outlive `invoke`, so an async fn must
-    /// stash this owned handle and call [`DeferredCtx::emit`] / [`DeferredCtx::down`]
-    /// later. Dependency views stay borrowed from this invocation and cannot cross
-    /// that boundary; capture ordinary values while the function or setup runs.
+    /// An owned handle for output after the invocation returned (R-wave): each
+    /// [`DeferredCtx::down`] is a later wave of this node, dropped once the lifetime
+    /// has closed. Dependency views stay borrowed from this invocation:
     ///
     /// ```compile_fail
     /// let g = graphrefly::graph();
@@ -372,78 +301,57 @@ impl Ctx {
     pub fn defer(&self) -> DeferredCtx {
         DeferredCtx {
             node: self.node.clone(),
-            lifetime: self.lifetime,
-            signal: self.signal.clone(),
+            lifetime: self.lifetime.clone(),
         }
     }
 }
 
-/// An owned, `'static` late-emit handle obtained via [`Ctx::defer`] — the async
-/// boundary. An async node fn stashes one and emits LATER (the deferred result of
-/// async work). The emit re-enters the wave engine as a FRESH external wave (its own
-/// wave-owner / D30 catch boundary; the leading PENDING is the kernel's, R-wave). Holds the node handle ([`Core`] = an `Rc`) + the
-/// lifetime-scoped output, state, rewire and signal capabilities.
+/// An owned handle on a lifetime's output, private state, rewire and signal, from
+/// [`Ctx::defer`].
+#[derive(Clone)]
 pub struct DeferredCtx {
     node: Core,
-    lifetime: u64,
-    signal: AbortSignal,
+    lifetime: Rc<Lifetime>,
 }
 
 impl DeferredCtx {
     /// The lifetime's abort signal (R-lifetime@2).
     pub fn signal(&self) -> AbortSignal {
-        self.signal.clone()
+        self.lifetime.signal.clone()
     }
 
-    /// The lifetime's private state, including during its cleanup; `None` after it closes.
+    /// The lifetime's private state, including during its cleanup.
     pub fn state_get<S: 'static>(&self) -> Option<Rc<S>> {
         self.node
-            .state_for_lifetime(self.lifetime)
+            .state_for(&self.lifetime)
             .and_then(|a| a.downcast::<S>().ok())
     }
 
     /// Sets the lifetime's private state; dropped once the lifetime has closed.
     pub fn state_set<S: 'static>(&self, v: S) {
-        if self.node.lifetime_open(self.lifetime) {
-            self.node.set_state(Rc::new(v));
-        }
+        self.node.set_state_for(&self.lifetime, Rc::new(v));
     }
 
-    /// [`Ctx::rewire`] through this kept ctx: a request scoped to its lifetime, dropped
-    /// if the lifetime has closed.
+    /// [`Ctx::rewire`] through this handle.
     ///
     /// # Panics
     ///
     /// Panics as [`Ctx::rewire`] does.
     pub fn rewire(&self, deps: Vec<Core>) {
-        if !self.node.lifetime_open(self.lifetime) {
-            return;
-        }
-        self.node.check_new_deps("rewire", &deps);
         self.node
-            .request_lifetime_rewire(self.lifetime, LifetimeRewire::Set(deps));
+            .rewire(&self.lifetime, crate::node::LifetimeRewire::Set(deps));
     }
 
-    /// Emit one typed DATA downstream as the deferred async result.
-    pub fn emit<T: 'static>(&self, v: T) {
-        if self.node.lifetime_open(self.lifetime) {
-            self.node
-                .owned_down_from(self.lifetime, vec![Message::Data(Rc::new(v))]);
-        }
-    }
-
-    /// Emit a raw array downstream as the deferred async result (the ctx-level power
-    /// surface, DR-1).
+    /// Sends one array as a later wave of this node (P9), dropped if the lifetime has
+    /// closed by the time it runs. Called while the function still runs, it is a later
+    /// wave too, not this invocation's output: that is [`Ctx::down`].
     ///
     /// # Panics
     ///
-    /// Panics when `msgs` contains PENDING or RESOLVED, which only the kernel sends
-    /// (R-wave); nothing of the array is applied.
+    /// Panics when `msgs` contains START, PENDING or RESOLVED, or a message after a
+    /// terminal.
     pub fn down(&self, msgs: Wave<AnyValue>) {
-        reject_kernel_only_output(&msgs);
-        // Output through a closed lifetime's ctx is dropped (R-lifetime@2).
-        if self.node.lifetime_open(self.lifetime) {
-            self.node.owned_down_from(self.lifetime, msgs);
-        }
+        let frames = prepare(msgs);
+        self.node.later(&self.lifetime, frames);
     }
 }

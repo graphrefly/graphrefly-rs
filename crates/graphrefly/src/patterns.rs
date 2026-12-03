@@ -769,7 +769,7 @@ pub fn memory_retrieval_bundle<T: Clone + 'static>(
                         cursor: cursor.clone(),
                     })
                     .collect();
-                ctx.emit(MemoryRetrievalSnapshot {
+                ctx.down(crate::protocol::data_wave([MemoryRetrievalSnapshot {
                     fragments: valid,
                     indexed,
                     ranked: MemoryAnswer {
@@ -779,7 +779,7 @@ pub fn memory_retrieval_bundle<T: Clone + 'static>(
                     status,
                     errors,
                     cursor,
-                });
+                }]));
             },
         ),
         {
@@ -913,7 +913,7 @@ pub fn knowledge_graph_reducer_bundle(
                     cursor: cursor.clone(),
                 };
                 crate::ledger::store(ctx, &evaluation);
-                ctx.emit(KnowledgeGraphSnapshot {
+                ctx.down(crate::protocol::data_wave([KnowledgeGraphSnapshot {
                     assertions: reduced.assertions,
                     entities: reduced.entities,
                     relations: reduced.relations,
@@ -922,7 +922,7 @@ pub fn knowledge_graph_reducer_bundle(
                     status,
                     errors,
                     cursor,
-                });
+                }]));
             },
         ),
         {

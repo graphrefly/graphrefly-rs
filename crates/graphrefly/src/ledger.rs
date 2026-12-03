@@ -131,7 +131,7 @@ mod tests {
     fn counter(ctx: &Ctx) {
         let count = load::<u64>(ctx, ctx.dep_len() - 1) + ctx.dep(0).values::<Value>().len() as u64;
         store(ctx, &count);
-        ctx.emit(json!(count));
+        ctx.down(crate::protocol::data_wave([json!(count)]));
     }
 
     struct Counter;

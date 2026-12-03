@@ -308,16 +308,16 @@ fn reduce_record<TEffect: Clone + 'static>(
                 return;
             };
             let evidence = evidence_from_record(record, &payload);
-            ctx.emit(ProcessQueueFact::Evidence(evidence.clone()));
-            ctx.emit(ProcessQueueFact::Status(status_from_evidence(
-                &evidence, &payload,
-            )));
+            ctx.down(crate::protocol::data_wave([ProcessQueueFact::Evidence(
+                evidence.clone(),
+            )]));
+            ctx.down(crate::protocol::data_wave([ProcessQueueFact::Status(
+                status_from_evidence(&evidence, &payload),
+            )]));
             state.audit_seq += 1;
-            ctx.emit(ProcessQueueFact::Audit(audit_from_evidence(
-                state.audit_seq,
-                &evidence,
-                &payload,
-            )));
+            ctx.down(crate::protocol::data_wave([ProcessQueueFact::Audit(
+                audit_from_evidence(state.audit_seq, &evidence, &payload),
+            )]));
         }
         _ => {}
     }
@@ -430,28 +430,34 @@ fn emit_issue<TEffect: Clone + 'static>(
             record.record_seq()
         )),
     };
-    ctx.emit(ProcessQueueFact::Issue(issue.clone()));
-    ctx.emit(ProcessQueueFact::Status(ProcessQueueStatus {
-        kind: "process-queue-status".to_owned(),
-        state: "mapping-issue".to_owned(),
-        effect_id: None,
-        effect_type: None,
-        work_id: Some(record.work_id().to_owned()),
-        queue_record_kind: Some(record_kind(record).to_owned()),
-        evidence_id: None,
-        issue_codes: vec![issue.code.clone()],
-    }));
+    ctx.down(crate::protocol::data_wave([ProcessQueueFact::Issue(
+        issue.clone(),
+    )]));
+    ctx.down(crate::protocol::data_wave([ProcessQueueFact::Status(
+        ProcessQueueStatus {
+            kind: "process-queue-status".to_owned(),
+            state: "mapping-issue".to_owned(),
+            effect_id: None,
+            effect_type: None,
+            work_id: Some(record.work_id().to_owned()),
+            queue_record_kind: Some(record_kind(record).to_owned()),
+            evidence_id: None,
+            issue_codes: vec![issue.code.clone()],
+        },
+    )]));
     state.audit_seq += 1;
-    ctx.emit(ProcessQueueFact::Audit(ProcessQueueAuditRecord {
-        kind: "process-queue-audit".to_owned(),
-        seq: state.audit_seq,
-        outcome: "issue".to_owned(),
-        effect_id: None,
-        effect_type: None,
-        work_id: Some(record.work_id().to_owned()),
-        queue_record_kind: Some(record_kind(record).to_owned()),
-        evidence_id: None,
-    }));
+    ctx.down(crate::protocol::data_wave([ProcessQueueFact::Audit(
+        ProcessQueueAuditRecord {
+            kind: "process-queue-audit".to_owned(),
+            seq: state.audit_seq,
+            outcome: "issue".to_owned(),
+            effect_id: None,
+            effect_type: None,
+            work_id: Some(record.work_id().to_owned()),
+            queue_record_kind: Some(record_kind(record).to_owned()),
+            evidence_id: None,
+        },
+    )]));
 }
 
 fn project<TIn: Clone + 'static, TOut: 'static>(

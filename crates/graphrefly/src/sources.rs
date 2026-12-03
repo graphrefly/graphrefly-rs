@@ -355,7 +355,7 @@ fn process_source(factory: &'static str, command: ProcessCommand) -> Operator<Pr
                             out.down(vec![Message::Data(Rc::new(result)), Message::Complete]);
                         }
                         Err(error) => {
-                            out.down(vec![Message::Error(error)]);
+                            out.down(vec![Message::error(error)]);
                         }
                     }
                 }),
@@ -406,7 +406,7 @@ pub fn from_http_with_options(request: HttpRequest) -> Operator<HttpResponse> {
                         Ok(response) => {
                             out.down(vec![Message::Data(Rc::new(response)), Message::Complete]);
                         }
-                        Err(error) => out.down(vec![Message::Error(error)]),
+                        Err(error) => out.down(vec![Message::error(error)]),
                     }
                 }),
             );
@@ -447,7 +447,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                     SseDriverEvent::Error(error) => {
                         if callback_active.get() {
                             cleanup_driver_work(&callback_active, &callback_cancel);
-                            out.down(vec![Message::Error(error)]);
+                            out.down(vec![Message::error(error)]);
                         }
                     }
                     SseDriverEvent::Complete => {
@@ -489,7 +489,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                         }
                         if let Err(error) = validate_sse_head(&head) {
                             cleanup_driver_work(&callback_active, &callback_cancel);
-                            out.down(vec![Message::Error(error)]);
+                            out.down(vec![Message::error(error)]);
                         }
                     }
                     HttpStreamDriverEvent::Chunk(chunk) => {
@@ -519,7 +519,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                                 }
                                 if callback_active.get() {
                                     cleanup_driver_work(&callback_active, &callback_cancel);
-                                    out.down(vec![Message::Error(error)]);
+                                    out.down(vec![Message::error(error)]);
                                 }
                             }
                         }
@@ -527,7 +527,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                     HttpStreamDriverEvent::Error(error) => {
                         if callback_active.get() {
                             cleanup_driver_work(&callback_active, &callback_cancel);
-                            out.down(vec![Message::Error(error)]);
+                            out.down(vec![Message::error(error)]);
                         }
                     }
                     HttpStreamDriverEvent::Complete => {
@@ -554,7 +554,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
                                 }
                                 if callback_active.get() {
                                     cleanup_driver_work(&callback_active, &callback_cancel);
-                                    out.down(vec![Message::Error(error)]);
+                                    out.down(vec![Message::error(error)]);
                                 }
                                 return;
                             }
@@ -788,7 +788,7 @@ pub fn from_websocket_with_options(request: WebSocketRequest) -> Operator<WebSoc
                 WebSocketDriverEvent::Error(error) => {
                     if callback_active.get() {
                         cleanup_driver_work(&callback_active, &callback_cancel);
-                        out.down(vec![Message::Error(error)]);
+                        out.down(vec![Message::error(error)]);
                     }
                 }
                 WebSocketDriverEvent::Complete => {
@@ -850,7 +850,7 @@ pub fn from_webhook_with_options(registration: WebhookRegistration) -> Operator<
                 WebhookDriverEvent::Error(error) => {
                     if callback_active.get() {
                         cleanup_driver_work(&callback_active, &callback_cancel);
-                        out.down(vec![Message::Error(error)]);
+                        out.down(vec![Message::error(error)]);
                     }
                 }
                 WebhookDriverEvent::Complete => {
@@ -1101,7 +1101,7 @@ where
             let mut watcher = match notify::recommended_watcher(tx) {
                 Ok(watcher) => watcher,
                 Err(error) => {
-                    ctx.down(vec![Message::Error(error.into())]);
+                    ctx.down(vec![Message::error(error)]);
                     return;
                 }
             };
@@ -1112,7 +1112,7 @@ where
             };
             for root in &roots {
                 if let Err(error) = watcher.watch(&root.root, mode) {
-                    ctx.down(vec![Message::Error(error.into())]);
+                    ctx.down(vec![Message::error(error)]);
                     return;
                 }
             }
@@ -1145,7 +1145,7 @@ where
                             }
                             Ok(Err(error)) => {
                                 cleanup_fs_watch(&active_tick, &cancel_tick, &watcher_tick);
-                                out.down(vec![Message::Error(error.into())]);
+                                out.down(vec![Message::error(error)]);
                                 return;
                             }
                             Err(mpsc::TryRecvError::Empty) => break,
@@ -1839,7 +1839,7 @@ where
                             consecutive_errors_interval.set(next);
                             if next >= opts_interval.max_consecutive_errors {
                                 cleanup_driver_interval(&active_interval, &cancel_interval);
-                                out.down(vec![Message::Error(error.into())]);
+                                out.down(vec![Message::error(error)]);
                             }
                         }
                     }
@@ -1865,7 +1865,7 @@ where
                     consecutive_errors.set(next);
                     if next >= opts.max_consecutive_errors {
                         cleanup_driver_interval(&active, &cancel_slot);
-                        ctx.down(vec![Message::Error(error.into())]);
+                        ctx.down(vec![Message::error(error)]);
                     }
                 }
             }
@@ -1971,7 +1971,7 @@ where
             let cancel = driver.spawn_local(Box::pin(async move {
                 match future.await {
                     Ok(value) => out.down(vec![Message::Data(Rc::new(value)), Message::Complete]),
-                    Err(error) => out.down(vec![Message::Error(error.into())]),
+                    Err(error) => out.down(vec![Message::error(error)]),
                 }
             }));
             on_close.set(cancel);
@@ -2008,7 +2008,7 @@ where
                     match next {
                         Some(Ok(value)) => out.down(vec![Message::Data(Rc::new(value))]),
                         Some(Err(error)) => {
-                            out.down(vec![Message::Error(error.into())]);
+                            out.down(vec![Message::error(error)]);
                             break;
                         }
                         None => {

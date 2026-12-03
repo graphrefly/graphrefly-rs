@@ -947,7 +947,7 @@ fn project_fact<T: Clone + 'static>(
 }
 
 fn emit_fact(ctx: &Ctx, fact: ScheduledReadinessFact) {
-    ctx.emit(fact);
+    ctx.down(crate::protocol::data_wave([fact]));
 }
 
 fn node_opts(name: impl Into<String>, factory: impl Into<String>) -> GraphNodeOpts {

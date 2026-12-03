@@ -8,7 +8,6 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 
 use crate::ctx::{Ctx, DepTerminal};
-use crate::dispatcher::Dispatcher;
 use crate::node::{Core, GraphArena, Node, NodeOpts, Policy};
 use crate::protocol::{AnyValue, Message, Wave};
 
@@ -94,12 +93,24 @@ fn saved_count(ctx: &Ctx) -> usize {
     })
 }
 
-pub(crate) fn init_node_in_arena_with_dispatcher<T: 'static>(
+/// A node of `op` in `arena`, with a generated id.
+pub(crate) fn init_node_in_arena<T: 'static>(
     op: Operator<T>,
     arena: &GraphArena,
-    dispatcher: Dispatcher,
     deps: Vec<Core>,
     caller_opts: NodeOpts,
+) -> Node<T> {
+    init_node_with(op, arena, None, deps, caller_opts, None)
+}
+
+/// A node of `op` in `arena` with the id `id` (or a generated one) and a restore's seed.
+pub(crate) fn init_node_with<T: 'static>(
+    op: Operator<T>,
+    arena: &GraphArena,
+    id: Option<String>,
+    deps: Vec<Core>,
+    caller_opts: NodeOpts,
+    seed: Option<crate::node::NodeSeed>,
 ) -> Node<T> {
     if let Some(arity) = op.arity {
         assert_eq!(
@@ -113,9 +124,7 @@ pub(crate) fn init_node_in_arena_with_dispatcher<T: 'static>(
     if opts.factory.is_none() {
         opts.factory = Some(op.factory.to_owned());
     }
-    Node::derived_opts_in_arena_with_dispatcher(arena, dispatcher, deps, opts, move |ctx| {
-        (op.body)(ctx)
-    })
+    arena.node(id, deps, opts, op.body.clone(), None, seed)
 }
 
 /// map: emit `fn(value)` for every upstream DATA occurrence.
@@ -581,7 +590,9 @@ pub fn rescue<S: Clone + 'static>(recover: impl Fn(&str) -> S + 'static) -> Oper
             ctx.down(crate::protocol::data_wave(emitted));
             match ctx.dep(0).terminal() {
                 Some(DepTerminal::Complete) => ctx.down(vec![Message::Complete]),
-                Some(DepTerminal::Error(error)) => ctx.emit(recover(error.as_ref())),
+                Some(DepTerminal::Error(error)) => {
+                    ctx.down(crate::protocol::data_wave([recover(error.as_ref())]))
+                }
                 None => {}
             }
         },
@@ -624,7 +635,7 @@ fn valve_op<S: Clone + 'static>() -> Operator<S> {
                 let control_fired = !ctx.dep(1).values::<bool>().is_empty();
                 if control_fired {
                     if let Some(latest) = ctx.dep(0).value::<S>() {
-                        ctx.emit((*latest).clone());
+                        ctx.down(crate::protocol::data_wave([(*latest).clone()]));
                     }
                 }
             } else {
@@ -648,6 +659,7 @@ fn is_default_node_opts(opts: &NodeOpts) -> bool {
         && opts.complete == Policy::Auto
         && opts.error == Policy::Auto
         && opts.invalidate == Policy::Auto
+        && opts.recipe.is_none()
 }
 
 fn merge_node_opts(base: &NodeOpts, caller: NodeOpts) -> NodeOpts {
@@ -670,6 +682,10 @@ fn merge_node_opts(base: &NodeOpts, caller: NodeOpts) -> NodeOpts {
     }
     if caller.invalidate != default.invalidate {
         opts.invalidate = caller.invalidate;
+    }
+    // The graph puts the node's recipe in the caller's options (graphrefly-rs:D15 (5)).
+    if caller.recipe.is_some() {
+        opts.recipe = caller.recipe;
     }
     opts
 }

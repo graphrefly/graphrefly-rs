@@ -30,7 +30,7 @@ fn main() {
             vec![source.erased()],
             |ctx| {
                 if ctx.dep(0).terminal().is_some() {
-                    ctx.emit(99i32);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(99i32))]);
                 }
             },
             GraphNodeOpts::named("q").with_node(NodeOpts {
@@ -58,8 +58,8 @@ fn main() {
             vec![s.erased()],
             |ctx| {
                 if ctx.dep(0).value::<i32>().is_some_and(|v| *v == 1) {
-                    ctx.emit(1i32);
-                    ctx.emit(2i32);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(1i32))]);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(2i32))]);
                 }
             },
             GraphNodeOpts::named("n"),
@@ -230,7 +230,7 @@ fn main() {
                 move |ctx| {
                     if retained {
                         if let Some(value) = ctx.dep(0).value::<i32>() {
-                            ctx.emit(*value);
+                            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*value))]);
                         }
                     }
                 },
@@ -242,7 +242,7 @@ fn main() {
             );
             let d = g.node::<i32, _>(vec![q.erased(), b.erased()], |ctx| {
                 if let (Some(a), Some(b)) = (ctx.dep(0).value::<i32>(), ctx.dep(1).value::<i32>()) {
-                    ctx.emit(*a + *b);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*a + *b))]);
                 }
             });
             let data: Values = Rc::default();

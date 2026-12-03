@@ -96,7 +96,7 @@ fn c26_message_set_is_closed() {
         let held = ctx.dep(1).value::<bool>().is_some_and(|held| *held);
         if !held {
             if let Some(v) = ctx.dep(0).value::<i32>() {
-                ctx.emit(*v);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v))]);
             }
         }
     });
@@ -138,7 +138,7 @@ fn c42_rejected_output_is_applied_nowhere_and_uncaught_is_error() {
             rejections_in_fn.set(rejections_in_fn.get() + 1);
         }
         let v = ctx.dep(0).value::<i32>().map_or(0, |v| *v);
-        ctx.emit(v * 10);
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v * 10))]);
     });
     let (log, _u) = record(&n);
     assert_eq!(rejections.get(), 4);
@@ -184,7 +184,7 @@ fn c12c_function_sending_resolved_ends_with_error() {
         if flag.get() {
             ctx.down(vec![Message::Resolved]);
         } else if let Some(v) = ctx.dep(0).value::<i32>() {
-            ctx.emit(*v);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v))]);
         }
     });
     let (log, _u) = record(&n);
@@ -209,7 +209,7 @@ fn c12c_function_sending_resolved_ends_with_error() {
 /// (the kernel has no first-run gate, review Q1).
 fn forward_i32(ctx: &graphrefly::Ctx) {
     if let Some(v) = ctx.dep(0).value::<i32>() {
-        ctx.emit(*v);
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v))]);
     }
 }
 
@@ -696,7 +696,7 @@ fn c28_arrays_stay_intact_with_one_kernel_prefix_each() {
                 Message::Data(Rc::new(3i32) as AnyValue),
             ]);
         } else {
-            ctx.emit(0);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(0))]);
         }
     });
     let (sp, _usp) = record_arrays(&split);
@@ -736,7 +736,7 @@ fn c44_kernel_adds_only_the_settling_resolved_and_quiet_nodes_hold_no_wave() {
     let f = g.node::<i32, _>(vec![a.erased()], |ctx| {
         let v = *ctx.dep(0).value::<i32>().unwrap();
         if v % 2 == 0 {
-            ctx.emit(v);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
         }
     });
     let q_out: Rc<RefCell<Option<graphrefly::DeferredCtx>>> = Rc::new(RefCell::new(None));
@@ -747,7 +747,7 @@ fn c44_kernel_adds_only_the_settling_resolved_and_quiet_nodes_hold_no_wave() {
             move |ctx| {
                 *slot.borrow_mut() = Some(ctx.defer());
                 if ctx.dep(0).values::<i32>().iter().any(|v| **v == 2) {
-                    ctx.emit(200);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(200))]);
                 }
             },
             graphrefly::GraphNodeOpts::default().with_node(graphrefly::NodeOpts {
@@ -768,7 +768,7 @@ fn c44_kernel_adds_only_the_settling_resolved_and_quiet_nodes_hold_no_wave() {
                 );
                 runs.borrow_mut().push(pair);
                 // D retains a value, so an INVALIDATE is effective at D (R-invalidation).
-                ctx.emit(pair.0);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(pair.0))]);
             },
             graphrefly::GraphNodeOpts::default().with_node(graphrefly::NodeOpts {
                 ..graphrefly::NodeOpts::default()
@@ -873,10 +873,14 @@ fn c3_invalidate_through_a_diamond() {
     for policy in [Auto, Manual] {
         let s = g.state::<i32>(1);
         let b = g.node::<i32, _>(vec![s.erased()], |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap())
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap(),
+            ))])
         });
         let c = g.node::<i32, _>(vec![s.erased()], |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap() * 10)
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap() * 10,
+            ))])
         });
         let runs = Rc::new(RefCell::new(Vec::<(i32, bool, bool)>::new()));
         let d = {
@@ -896,7 +900,7 @@ fn c3_invalidate_through_a_diamond() {
                     if let (Some(x), Some(y)) =
                         (ctx.dep(0).value::<i32>(), ctx.dep(1).value::<i32>())
                     {
-                        ctx.emit(*x + *y);
+                        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*x + *y))]);
                     }
                 },
                 graphrefly::GraphNodeOpts::default().with_node(opts(Auto, Auto, policy)),
@@ -964,12 +968,12 @@ fn c15_dependency_terminal_settles_its_pending_mark() {
         let a2 = g.state::<i32>(10);
         let b = g.node::<i32, _>(vec![a.erased()], |ctx| {
             if let Some(v) = ctx.dep(0).values::<i32>().last() {
-                ctx.emit(**v);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(**v))]);
             }
         });
         let c = g.node::<i32, _>(vec![a2.erased()], |ctx| {
             if let Some(v) = ctx.dep(0).values::<i32>().last() {
-                ctx.emit(**v);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(**v))]);
             }
         });
         let runs: Runs = Rc::new(RefCell::new(Vec::new()));
@@ -1176,7 +1180,7 @@ fn c36_input_arrays_and_terminal_admission() {
         vec![a.erased()],
         |ctx| {
             if let Some(v) = ctx.dep(0).values::<i32>().last() {
-                ctx.emit(**v);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(**v))]);
             }
         },
         graphrefly::GraphNodeOpts::default().with_node(opts(Auto, Auto, Auto)),
@@ -1205,7 +1209,7 @@ fn c36_input_arrays_and_terminal_admission() {
             move |ctx| {
                 runs.set(runs.get() + 1);
                 if let Some(v) = ctx.dep(0).values::<i32>().last() {
-                    ctx.emit(**v);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(**v))]);
                 }
             },
             graphrefly::GraphNodeOpts::default().with_node(opts(Auto, Auto, Auto)),
@@ -1388,7 +1392,7 @@ fn c34_terminal_fanout_closes_the_lifetime() {
             }),
             move |ctx| {
                 *keep.borrow_mut() = Some(ctx.defer());
-                ctx.emit(0);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(0))]);
             },
         )
     };
@@ -1516,7 +1520,7 @@ fn auto_error_applies_an_earlier_invalidate_first() {
                     if let (Some(x), Some(y)) =
                         (ctx.dep(0).value::<i32>(), ctx.dep(1).value::<i32>())
                     {
-                        ctx.emit(*x + *y);
+                        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*x + *y))]);
                     }
                 },
                 graphrefly::GraphNodeOpts::default().with_node(opts(Auto, Auto, invalidate)),
@@ -1565,7 +1569,9 @@ fn c4_async_result_is_a_later_wave_and_dropped_after_close() {
     let g = graphrefly::graph();
     let a = g.state::<i32>(1);
     let b = g.node::<i32, _>(vec![a.erased()], |ctx| {
-        ctx.emit(*ctx.dep(0).value::<i32>().unwrap() * 10)
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+            *ctx.dep(0).value::<i32>().unwrap() * 10,
+        ))])
     });
     // C answers its first run at once, and later runs through async work.
     type Work = Rc<RefCell<Vec<(graphrefly::DeferredCtx, i32)>>>;
@@ -1576,7 +1582,7 @@ fn c4_async_result_is_a_later_wave_and_dropped_after_close() {
             let v = *ctx.dep(0).value::<i32>().unwrap();
             if ctx.state_get::<bool>().is_none() {
                 ctx.state_set(true);
-                ctx.emit(v * 100);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v * 100))]);
             } else {
                 work.borrow_mut().push((ctx.defer(), v * 100));
             }
@@ -1612,7 +1618,7 @@ fn c4_async_result_is_a_later_wave_and_dropped_after_close() {
     );
 
     let (ctx, v) = work.borrow_mut().remove(0);
-    ctx.emit(v);
+    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
     assert_eq!(
         *d_runs.borrow(),
         vec![(20, 100), (20, 200)],
@@ -1625,7 +1631,7 @@ fn c4_async_result_is_a_later_wave_and_dropped_after_close() {
     uc();
     ud();
     assert_eq!(c.status().lifecycle, Lifecycle::Inactive);
-    late.emit(v);
+    late.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
     late.down(vec![data(v)]);
     assert_eq!(c.cache(), None, "the late result is dropped");
 }
@@ -1656,7 +1662,7 @@ fn c33_closed_lifetime_revokes_ctx_and_cleanup_failures_stay_isolated() {
             }),
             |ctx| {
                 if let Some(v) = ctx.dep(0).value::<i32>() {
-                    ctx.emit(*v)
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v))])
                 }
             },
         )
@@ -1698,7 +1704,7 @@ fn c33_closed_lifetime_revokes_ctx_and_cleanup_failures_stay_isolated() {
                 *late.borrow_mut() = Some(ctx.defer());
                 if let Some(v) = ctx.dep(0).value::<i32>() {
                     ctx.state_set((*v, Dropped(state_dropped.clone())));
-                    ctx.emit(*v);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v))]);
                 }
             },
         )
@@ -1810,7 +1816,7 @@ fn c6_write_to_own_upstream_is_a_later_request() {
     let s = g.state_empty::<i32>();
     let d = g.node::<i32, _>(vec![s.erased()], |ctx| {
         if let Some(v) = ctx.dep(0).value::<i32>() {
-            ctx.emit(*v + 1)
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v + 1))])
         }
     });
     let running = Rc::new(Cell::new(false));
@@ -1840,7 +1846,7 @@ fn c6_write_to_own_upstream_is_a_later_request() {
             scan_runs.set(scan_runs.get() + 1);
             let total = ctx.state_get::<i32>().map_or(0, |t| *t) + *v;
             ctx.state_set(total);
-            ctx.emit(total);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(total))]);
         })
     };
     let (e_log, _ue) = record_arrays(&e);
@@ -1917,7 +1923,7 @@ fn c11_a_node_rewires_itself_for_its_lifetime() {
                 }
                 if ctx.dep_len() > 1 {
                     for x in ctx.dep(1).values::<i32>() {
-                        ctx.emit(*x);
+                        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*x))]);
                     }
                 }
             },
@@ -2005,7 +2011,7 @@ fn c35_rewire_keeps_the_instance_and_runs_between_waves() {
                     }
                 }
                 if let Some(v) = out {
-                    ctx.emit(v);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
                 }
             },
             graphrefly::GraphNodeOpts {
@@ -2079,20 +2085,17 @@ fn c35_rewire_keeps_the_instance_and_runs_between_waves() {
     assert_eq!(deps_during_run.get(), 1, "not applied during the run");
     assert_eq!(deps_of(&g, "d"), vec!["b", "c"], "applied after the wave");
 
-    // Refused: the node itself, a duplicate, a node that depends on D.
+    // Refused: the node itself, a node that depends on D. (A dependency given twice
+    // is taken since R-request-order@5, graphrefly:D821; C-53 covers it.)
     let x = g.node_opts::<i32, _>(vec![d.erased()], |_| {}, named("x"));
-    for bad in [
-        vec![d.erased()],
-        vec![b.erased(), b.erased()],
-        vec![x.erased()],
-    ] {
+    for bad in [vec![d.erased()], vec![x.erased()]] {
         let refused = catch_unwind(AssertUnwindSafe(|| rewire(bad)));
         let message = refused
             .err()
             .and_then(|p| p.downcast_ref::<String>().cloned())
             .unwrap_or_default();
         assert!(
-            message.contains("depend on itself") || message.contains("duplicate"),
+            message.contains("depend on itself"),
             "refused by the rewire check, got {message:?}"
         );
     }
@@ -2211,7 +2214,9 @@ fn c40_replace_gives_an_ended_node_a_new_instance() {
     let s = g.state::<i32>(1);
     s.complete();
     let d = g.node::<i32, _>(vec![s.erased()], |ctx| {
-        ctx.emit(*ctx.dep(0).value::<i32>().unwrap())
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+            *ctx.dep(0).value::<i32>().unwrap(),
+        ))])
     });
     let (log, _u) = record_arrays(&d);
     assert_eq!(d.status().output, OutputStatus::Completed);
@@ -2219,7 +2224,11 @@ fn c40_replace_gives_an_ended_node_a_new_instance() {
     log.borrow_mut().clear();
     d.replace(
         vec![s2.erased()],
-        |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap() * 2),
+        |ctx| {
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap() * 2,
+            ))])
+        },
         graphrefly::ReplaceOpts::default(),
     );
     assert_eq!(arrays(&log), vec![shape(&["START", "DATA"])]);
@@ -2253,7 +2262,7 @@ fn c33_requests_wait_and_closed_lifetime_staging_is_dropped() {
                     flag.set(true);
                 }
             }
-            ctx.emit(v);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
         })
     };
     let (log, u) = record_values(&n);
@@ -2321,7 +2330,7 @@ fn c29_batch_delivers_nothing_before_commit() {
             move |ctx| {
                 *kept.borrow_mut() = Some(ctx.defer());
                 if let Some(v) = ctx.dep(0).values::<i32>().last() {
-                    ctx.emit(**v);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(**v))]);
                 }
             },
             named("b"),
@@ -2642,14 +2651,18 @@ mod c38 {
             }
             ctx.state_set(json!(total));
             if !batch.is_empty() {
-                ctx.emit(json!(total));
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(json!(
+                    total
+                )))]);
             }
         }
     }
 
     fn fwd(ctx: &graphrefly::Ctx) {
         if let Some(v) = ctx.dep(0).values::<Json>().last() {
-            ctx.emit((**v).clone());
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                (**v).clone(),
+            ))]);
         }
     }
 
@@ -2991,7 +3004,9 @@ fn c38_capture_and_restore() {
         vec![la.erased()],
         |ctx| {
             if let Some(v) = ctx.dep(0).values::<serde_json::Value>().last() {
-                ctx.emit((**v).clone());
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                    (**v).clone(),
+                ))]);
             }
         },
         graphrefly::GraphNodeOpts::named("local"),
@@ -3046,7 +3061,9 @@ fn c38_replace_and_rewire_are_restored_as_the_instance() {
     let a = g.state_opts(json!(1), graphrefly::GraphNodeOpts::named("a"));
     let fwd = |ctx: &graphrefly::Ctx| {
         if let Some(v) = ctx.dep(0).values::<serde_json::Value>().last() {
-            ctx.emit((**v).clone());
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                (**v).clone(),
+            ))]);
         }
     };
     let n1 =
@@ -3439,7 +3456,7 @@ fn quiet_output_after_its_lifetime_closed_is_dropped() {
     };
     let q = derived_in::<i32>(&g, vec![a.erased()], quiet_opts(), |ctx| {
         let v = ctx.dep(0).value::<i32>().map_or(0, |v| *v);
-        ctx.emit(v * 10);
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v * 10))]);
     });
     *q_unsub.borrow_mut() = Some(q.subscribe(|_| {}));
     a.set(2);
@@ -3466,7 +3483,7 @@ fn quiet_output_runs_in_request_order() {
     };
     let q = derived_in::<i32>(&g, vec![a.erased()], quiet_opts(), |ctx| {
         let v = ctx.dep(0).value::<i32>().map_or(0, |v| *v);
-        ctx.emit(v + 100);
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v + 100))]);
     });
     let sink = |name: &'static str| {
         let order = order.clone();
@@ -3494,11 +3511,11 @@ fn quiet_auto_invalidate_settles_a_diamond_once() {
     let a = state_in(&g, 1i32);
     let q = derived_in::<i32>(&g, vec![a.erased()], quiet_opts(), |ctx| {
         let v = ctx.dep(0).value::<i32>().map_or(0, |v| *v);
-        ctx.emit(v);
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
     });
     let fwd = |ctx: &graphrefly::Ctx| {
         let v = ctx.dep(0).value::<i32>().map_or(0, |v| *v);
-        ctx.emit(v);
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(v))]);
     };
     let b = derived_in::<i32>(&g, vec![q.erased()], graphrefly::NodeOpts::default(), fwd);
     let c = derived_in::<i32>(&g, vec![q.erased()], graphrefly::NodeOpts::default(), fwd);
@@ -3558,11 +3575,14 @@ fn a_write_queued_behind_a_terminal_is_refused_and_reported() {
         .iter()
         .map(|f| (f.source.clone(), f.error.clone()))
         .collect();
-    let refused = (
-        "queued request".to_owned(),
-        "host input to an ended node is refused (R-terminals)".to_owned(),
-    );
-    assert_eq!(errors, vec![refused.clone(), refused]);
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    for (source, error) in &errors {
+        assert_eq!(source, "queued request");
+        assert!(
+            error.ends_with("has ended: host input to an ended node is refused (R-terminals)"),
+            "{error}"
+        );
+    }
 }
 
 /// R-request-order@2 (review F 2.9, C F5): a queued replace is checked again when it
@@ -3596,7 +3616,7 @@ fn queued_replaces_cannot_commit_a_cycle() {
         errors,
         vec![(
             "queued request".to_owned(),
-            "replace: the node would depend on itself (R-request-order)".to_owned()
+            "replace: producer#2 would depend on itself through producer#0".to_owned()
         )]
     );
 }
@@ -3743,8 +3763,8 @@ fn each_emit_is_one_array() {
     let trigger = g.state(0i32);
     let n = g.node::<i32, _>(vec![trigger.erased()], |ctx| {
         if ctx.dep(0).values::<i32>().iter().any(|v| **v == 1) {
-            ctx.emit(1i32);
-            ctx.emit(2i32);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(1i32))]);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(2i32))]);
         }
     });
     let (log, _u) = record_values(&n);
@@ -3899,7 +3919,7 @@ fn c48_find_describe_observe_and_retain() {
             move |ctx| {
                 b_runs.set(b_runs.get() + 1);
                 if let Some(v) = ctx.dep(0).value::<i32>() {
-                    ctx.emit(*v * 10);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v * 10))]);
                 }
             },
             named("b"),
@@ -4157,7 +4177,7 @@ fn queued_rewires_cannot_commit_a_cycle() {
         errors,
         vec![(
             "queued request".to_owned(),
-            "rewire: the node would depend on itself (R-request-order)".to_owned()
+            "rewire: producer#1 would depend on itself through producer#0".to_owned()
         )]
     );
 }
@@ -4303,7 +4323,9 @@ mod restored_derived {
 
     fn forward_json(ctx: &graphrefly::Ctx) {
         if let Some(v) = ctx.dep(0).value::<Value>() {
-            ctx.emit((*v).clone());
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                (*v).clone(),
+            ))]);
         }
     }
 
@@ -4432,7 +4454,7 @@ fn a_chain_of_many_thousand_nodes_runs_on_a_small_stack() {
     for _ in 0..N {
         let node = g.node::<i32, _>(vec![last.clone()], |ctx| {
             if let Some(v) = ctx.dep(0).value::<i32>() {
-                ctx.emit(*v + 1);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v + 1))]);
             }
         });
         last = node.erased();
@@ -4682,7 +4704,7 @@ fn quiet_last_terminal_and_function_output_share_one_later_wave() {
     let source = g.state(1i32);
     let quiet = g.node_opts::<i32, _>(
         vec![source.erased()],
-        |ctx| ctx.emit(99),
+        |ctx| ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(99))]),
         named("quiet").with_node(quiet_opts()),
     );
     let inputs = Rc::new(RefCell::new(Vec::new()));
@@ -4870,7 +4892,7 @@ fn replacing_a_collection_helper_removes_its_checkpoint_exemption() {
     );
     list.snapshot.replace(
         vec![],
-        |ctx| ctx.emit(42i32),
+        |ctx| ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(42i32))]),
         graphrefly::ReplaceOpts::default(),
     );
     let _stop = list.snapshot.subscribe(|_| {});
@@ -5006,7 +5028,7 @@ fn quiet_auto_error_invalidates_before_sibling_data_for_both_policies() {
                 move |ctx| {
                     if retained {
                         if let Some(value) = ctx.dep(0).value::<i32>() {
-                            ctx.emit(*value);
+                            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*value))]);
                         }
                     }
                 },
@@ -5018,7 +5040,7 @@ fn quiet_auto_error_invalidates_before_sibling_data_for_both_policies() {
             );
             let d = g.node::<i32, _>(vec![q.erased(), b.erased()], |ctx| {
                 if let (Some(a), Some(b)) = (ctx.dep(0).value::<i32>(), ctx.dep(1).value::<i32>()) {
-                    ctx.emit(*a + *b);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*a + *b))]);
                 }
             });
             let data: Values = Rc::default();
@@ -5060,7 +5082,7 @@ fn quiet_auto_error_later_output_is_revoked_when_invalidation_stops_lifetime() {
         vec![a.erased()],
         |ctx| {
             if let Some(v) = ctx.dep(0).value::<i32>() {
-                ctx.emit(*v);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(*v))]);
             }
         },
         named("q").with_node(quiet_opts()),

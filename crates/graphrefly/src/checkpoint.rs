@@ -39,9 +39,9 @@ use serde_json::{Number, Value};
 
 use crate::ctx::Ctx;
 use crate::ctx::DepTerminal;
-use crate::dispatcher::NodeFn;
 use crate::graph::{Graph, GraphNodeOpts, GraphOptions, RestoreFactoryMeta};
 use crate::json::validate_strict_json_value;
+use crate::node::NodeFn;
 use crate::node::{Core, NodeSeed, Policy};
 use crate::protocol::AnyValue;
 
@@ -1734,6 +1734,44 @@ fn construct_prepared(
     let mut opts = options.graph.clone();
     opts.name = prepared.checkpoint.name.clone();
     let graph = crate::graph::graph_opts(opts);
+    // No recipe function runs: each node gets its saved policies and state as a seed
+    // when it is made (graphrefly-rs:D15 (5)).
+    for item in prepared.nodes.values() {
+        let node = &item.checkpoint;
+        let seeded = node.kind != GraphCheckpointNodeKind::State
+            && matches!(node.terminal, GraphCheckpointTerminal::None)
+            && node.received.is_some();
+        let policies = node.policies;
+        graph.plan_restore(
+            node.id.clone(),
+            crate::graph::RestorePlan {
+                policies: (
+                    policies.quiet,
+                    policies.complete,
+                    policies.error,
+                    policies.invalidate,
+                ),
+                seed: Some(NodeSeed {
+                    values: json_values(&node.values),
+                    ended: terminal_from_json(&node.terminal),
+                    private_state: node
+                        .private_state
+                        .as_ref()
+                        .map(|state| Rc::new(state.clone()) as AnyValue),
+                    lifetime_deps: node.lifetime_deps.clone(),
+                    // The note holds what the node had received (R-checkpoint@1).
+                    note: node.received.as_ref().map(|inputs| {
+                        Rc::new(
+                            serde_json::to_value(inputs)
+                                .expect("admitted JSON received records serialize infallibly"),
+                        ) as AnyValue
+                    }),
+                }),
+                wrap: seeded
+                    .then(|| Box::new(restored_first_run) as Box<dyn FnOnce(NodeFn) -> NodeFn>),
+            },
+        );
+    }
     let mut built = BTreeMap::<String, Core>::new();
     // Each node after its declared dependencies, and otherwise in checkpoint order.
     for node in &prepared.checkpoint.nodes {
@@ -1741,41 +1779,6 @@ fn construct_prepared(
     }
     for (at, child) in &prepared.mounts {
         graph.mount_restored(construct_prepared(child, options)?, at.clone());
-    }
-    // No recipe function runs: each node gets its saved state as a seed.
-    for (id, core) in &built {
-        let node = &prepared
-            .nodes
-            .get(id)
-            .expect("built map only contains prepared nodes")
-            .checkpoint;
-        // Admission validated these ids before any recipe ran, and every node is built.
-        let lifetime_deps = node
-            .lifetime_deps
-            .as_ref()
-            .map(|ids| ids.iter().map(|dep| built[dep].clone()).collect());
-        let seeded = !core.is_state()
-            && matches!(node.terminal, GraphCheckpointTerminal::None)
-            && node.received.is_some();
-        if seeded {
-            core.wrap_fn(restored_first_run);
-        }
-        core.restore_seed(NodeSeed {
-            values: json_values(&node.values),
-            ended: terminal_from_json(&node.terminal),
-            private_state: node
-                .private_state
-                .as_ref()
-                .map(|state| Rc::new(state.clone()) as AnyValue),
-            lifetime_deps,
-            // The note holds what the node had received (R-checkpoint@1).
-            note: node.received.as_ref().map(|inputs| {
-                Rc::new(
-                    serde_json::to_value(inputs)
-                        .expect("admitted JSON received records serialize infallibly"),
-                ) as AnyValue
-            }),
-        });
     }
     Ok(graph)
 }
@@ -1849,14 +1852,8 @@ fn build_node(
     if core.is_state() != (item.checkpoint.kind == GraphCheckpointNodeKind::State) {
         return Err(not_restorable(id, "recipe constructed the wrong node kind"));
     }
-    // Policies belong to the saved node, never to the reconstruction recipe.
-    let policies = item.checkpoint.policies;
-    core.restore_policies(
-        policies.quiet,
-        policies.complete,
-        policies.error,
-        policies.invalidate,
-    );
+    // Policies belong to the saved node, never to the reconstruction recipe: they
+    // were given at construction.
     let restored_deps = core.deps();
     if restored_deps.len() != deps.len()
         || restored_deps

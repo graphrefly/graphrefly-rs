@@ -1292,7 +1292,7 @@ impl<T: Clone + 'static> ReactiveLog<T> {
             Operator::new("reactiveLog.tail", move |ctx| {
                 let all = backend.snapshot();
                 let start = all.len().saturating_sub(n);
-                ctx.emit(all[start..].to_vec());
+                ctx.down(crate::protocol::data_wave([all[start..].to_vec()]));
             }),
             vec![self.delta.erased()],
             GraphNodeOpts::named(self.graph.module_name(&format!("{}/tail", self.id_prefix))),
@@ -1306,7 +1306,7 @@ impl<T: Clone + 'static> ReactiveLog<T> {
                 let all = backend.snapshot();
                 let end = stop.unwrap_or(all.len()).min(all.len());
                 let start = start.min(end);
-                ctx.emit(all[start..end].to_vec());
+                ctx.down(crate::protocol::data_wave([all[start..end].to_vec()]));
             }),
             vec![self.delta.erased()],
             GraphNodeOpts::named(self.graph.module_name(&format!("{}/slice", self.id_prefix))),
@@ -1401,7 +1401,7 @@ impl<T: Clone + 'static> ReactiveLog<T> {
                 state.processed = all.len();
                 let out = state.acc.clone();
                 ctx.state_set(state);
-                ctx.emit(out);
+                ctx.down(crate::protocol::data_wave([out]));
             }),
             vec![self.delta.erased()],
             GraphNodeOpts::named(self.graph.module_name(&format!("{}/scan", self.id_prefix))),
@@ -1717,7 +1717,7 @@ fn make_snapshot_node<T: Clone + 'static>(
                 return;
             }
             ctx.state_set(version);
-            ctx.emit(backend.snapshot());
+            ctx.down(crate::protocol::data_wave([backend.snapshot()]));
         },
     );
     checkpoint_helper(graph.init_node(
@@ -1758,7 +1758,7 @@ fn make_log_snapshot_node<T: Clone + 'static>(
                 return;
             }
             ctx.state_set(version);
-            ctx.emit(backend.snapshot());
+            ctx.down(crate::protocol::data_wave([backend.snapshot()]));
         },
     );
     checkpoint_helper(graph.init_node(
@@ -1803,7 +1803,7 @@ fn make_index_snapshot_node<
                 return;
             }
             ctx.state_set(version);
-            ctx.emit(backend.snapshot());
+            ctx.down(crate::protocol::data_wave([backend.snapshot()]));
         },
     );
     checkpoint_helper(graph.init_node(
@@ -1844,7 +1844,7 @@ fn make_map_snapshot_node<K: Clone + Ord + 'static, V: Clone + 'static>(
                 return;
             }
             ctx.state_set(version);
-            ctx.emit(backend.snapshot());
+            ctx.down(crate::protocol::data_wave([backend.snapshot()]));
         },
     );
     checkpoint_helper(graph.init_node(
@@ -2098,7 +2098,7 @@ fn light_reactive_view<C: Clone + 'static, S: Clone + 'static, F: Fn() -> S + 's
             if requested::<()>(ctx, 1).is_none() {
                 return;
             }
-            ctx.emit(materialize_snapshot());
+            ctx.down(crate::protocol::data_wave([materialize_snapshot()]));
         },
     );
     let snapshot_deps = vec![delta.erased(), snapshot_request.erased()];

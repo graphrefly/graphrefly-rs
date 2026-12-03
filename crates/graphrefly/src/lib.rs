@@ -34,11 +34,13 @@
 //!   `Arc<Mutex<…>>`. Parallelism = pool callback or several graphs joined by the
 //!   wire bridge. Each graph has its own wave, request queue and batch
 //!   (R-graph-domain@3).
-//! - **R-invocation@2** — the wave core is synchronous; a node function is
-//!   `Fn(&Ctx)` returning `()`. Async work runs through the local async driver, a
-//!   worker or the wire bridge, and comes back as a later wave (R-wave@2).
-//! - Every node function is registered in the dispatcher's one function table;
-//!   the table is implementation, with no pool kind (graphrefly:D807).
+//! - **R-invocation@4** — the wave core is synchronous; a node function is
+//!   `Fn(&Ctx)` returning `()`. Async work runs through the graph's async driver, a
+//!   worker or the wire bridge, and comes back as a later wave (R-wave).
+//! - The kernel is a port of the root reference kernel (graphrefly:D817,
+//!   graphrefly-rs:D15): one per graph, keeping its nodes in creation order and
+//!   deleting none. The clock, timers and async runner come only from the graph's
+//!   environment ([`GraphOptions::environment`]).
 //!
 //! ## The kernel and its graph (graphrefly:D797)
 //!
@@ -46,8 +48,7 @@
 //! (the ctx-level kernel node), `graph.producer`, or the value-level sugar
 //! `graph.derived` and `graph.effect`, which wait until every dependency has a
 //! value (graphrefly:D797 (9)). A function reads each dependency through
-//! [`Ctx::dep`] and sends arrays with [`Ctx::down`] (or [`Ctx::emit`], one DATA
-//! array per call). The graph layer is [`Graph::find`], [`Graph::describe`] (exactly
+//! [`Ctx::dep`] and sends arrays with [`Ctx::down`], one array per call. The graph layer is [`Graph::find`], [`Graph::describe`] (exactly
 //! `{ id, kind, deps, quiet }` per node), [`Graph::observe`] and [`Graph::retain`]
 //! (R-graph-surface@1); [`Graph::checkpoint`] and [`restore_graph`] save and
 //! rebuild a graph's state (R-checkpoint@1), refusing what they cannot carry with
@@ -99,7 +100,6 @@ pub mod cqrs;
 pub mod ctx;
 pub mod data_structures;
 pub mod diagnostics;
-pub mod dispatcher;
 pub mod environment;
 mod fan_in;
 pub mod graph;
@@ -107,6 +107,7 @@ pub mod higher_order;
 #[doc(hidden)]
 mod identity;
 pub mod json;
+mod kernel;
 mod ledger;
 pub mod lifetime;
 pub mod messaging;
@@ -236,7 +237,6 @@ pub use diagnostics::{
     ProfileSummaryStatus, ReachableDirection, ReachableOptions, ReachableResult,
     ValidateNoIslandsResult,
 };
-pub use dispatcher::{default_dispatcher, Dispatcher, NodeFn};
 #[cfg(feature = "tokio-http")]
 pub use environment::TokioHttpDriver;
 #[cfg(feature = "tokio-http-stream")]
@@ -286,7 +286,7 @@ pub use messaging::{
     STANDARD_TOPICS, TODOS_TOPIC,
 };
 pub use node::{
-    CacheStatus, Core, Lifecycle, Node, NodeDefinition, NodeOpts, OutputStatus, Policy,
+    CacheStatus, Core, Lifecycle, Node, NodeDefinition, NodeFn, NodeOpts, OutputStatus, Policy,
     ReplaceOpts, State, StateWrite, Status,
 };
 pub use operators::{
@@ -322,7 +322,7 @@ pub use process::{
     ProcessEventDraft, ProcessReducer, ProcessReducerFn, ProcessReduction, ProcessRuntimeFact,
     ProcessStatus, ProcessStatusState,
 };
-pub use protocol::{AnyValue, GraphError, Handle, Message, Wave};
+pub use protocol::{AnyValue, GraphError, Message, Wave};
 pub use render::{
     mermaid_live_url, topology_to_ascii, topology_to_d2, topology_to_d2_with_direction,
     topology_to_json, topology_to_mermaid, topology_to_mermaid_url,

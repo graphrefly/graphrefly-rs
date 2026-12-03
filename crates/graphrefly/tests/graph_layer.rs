@@ -3,17 +3,17 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 
 use graphrefly::{
-    default_dispatcher, default_restore_registry, distinct_until_changed, explain_path, filter,
-    from_iter, graph, graph_opts, map, merge, profile_summary, profile_summary_from_snapshots,
-    reachable, restore_graph, restore_registry, scan, take, timeout, topology_to_ascii,
-    topology_to_d2, topology_to_d2_with_direction, topology_to_json, topology_to_mermaid,
-    topology_to_mermaid_url, topology_to_mermaid_with_direction, topology_to_pretty,
-    validate_no_islands, DescribeEvent, DiagramDirection, Dispatcher, Explain, ExplainPathOptions,
-    ExplainPathReason, GraphCheckpointFactory, GraphCheckpointJson, GraphNodeOpts, GraphOptions,
-    GraphRestoreDefinition, GraphRestoreEntry, IslandReport, Message, NodeOpts,
-    ProfileSummaryOptions, ReachableDirection, ReachableOptions, RestoreFactoryMeta,
-    RestoreGraphOptions, TopologyEdge, TopologyEvent, TopologyEventKind, TopologyGroupOptions,
-    TopologyNode, TopologyOpts, TopologySnapshot, Values, GRAPH_CHECKPOINT_VERSION,
+    default_restore_registry, distinct_until_changed, explain_path, filter, from_iter, graph,
+    graph_opts, map, merge, profile_summary, profile_summary_from_snapshots, reachable,
+    restore_graph, restore_registry, scan, take, timeout, topology_to_ascii, topology_to_d2,
+    topology_to_d2_with_direction, topology_to_json, topology_to_mermaid, topology_to_mermaid_url,
+    topology_to_mermaid_with_direction, topology_to_pretty, validate_no_islands, DescribeEvent,
+    DiagramDirection, Explain, ExplainPathOptions, ExplainPathReason, GraphCheckpointFactory,
+    GraphCheckpointJson, GraphNodeOpts, GraphOptions, GraphRestoreDefinition, GraphRestoreEntry,
+    IslandReport, Message, NodeOpts, ProfileSummaryOptions, ReachableDirection, ReachableOptions,
+    RestoreFactoryMeta, RestoreGraphOptions, TopologyEdge, TopologyEvent, TopologyEventKind,
+    TopologyGroupOptions, TopologyNode, TopologyOpts, TopologySnapshot, Values,
+    GRAPH_CHECKPOINT_VERSION,
 };
 use serde_json::json;
 
@@ -112,10 +112,17 @@ fn graph_state_derived_effect_and_batch_are_graph_owned() {
 #[test]
 fn graph_producer_node_find_describe_and_observe_first_cut() {
     let g = graph_opts(GraphOptions::named("demo"));
-    let source = g.producer_opts::<i32, _>(|ctx| ctx.emit(7i32), GraphNodeOpts::named("source"));
+    let source = g.producer_opts::<i32, _>(
+        |ctx| ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(7i32))]),
+        GraphNodeOpts::named("source"),
+    );
     let raw = g.node_opts::<i32, _>(
         vec![source.erased()],
-        |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap() + 1),
+        |ctx| {
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap() + 1,
+            ))])
+        },
         GraphNodeOpts::named("raw"),
     );
 
@@ -188,7 +195,11 @@ fn observe_topology_deps_changed_matches_describe_edges() {
     let b = g.state_opts(2i32, GraphNodeOpts::named("b"));
     let d = g.node_opts::<i32, _>(
         vec![a.erased()],
-        |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap()),
+        |ctx| {
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap(),
+            ))])
+        },
         GraphNodeOpts::named("d"),
     );
     let events = Rc::new(RefCell::new(Vec::<TopologyEvent>::new()));
@@ -199,7 +210,9 @@ fn observe_topology_deps_changed_matches_describe_edges() {
     d.replace(
         vec![b.erased()],
         |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap());
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap(),
+            ))]);
         },
         graphrefly::ReplaceOpts::default(),
     );
@@ -266,13 +279,19 @@ fn observe_topology_forwards_mounted_child_events_with_parent_paths() {
     let b = child.state_opts(2i32, GraphNodeOpts::named("b"));
     let d = child.node_opts::<i32, _>(
         vec![a.erased()],
-        |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap()),
+        |ctx| {
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap(),
+            ))])
+        },
         GraphNodeOpts::named("d"),
     );
     d.replace(
         vec![b.erased()],
         |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap());
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap(),
+            ))]);
         },
         graphrefly::ReplaceOpts::default(),
     );
@@ -484,7 +503,7 @@ fn observe_topology_is_read_only_and_separate_from_protocol_observe() {
     let cold = g.producer_opts::<i32, _>(
         move |ctx| {
             runs_for_fn.set(runs_for_fn.get() + 1);
-            ctx.emit(7i32);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(7i32))]);
         },
         GraphNodeOpts::named("cold"),
     );
@@ -1077,7 +1096,9 @@ fn restore_registry_definitions_rebuild_declared_json_map_nodes() {
         vec![source.erased()],
         |ctx| {
             for value in ctx.dep(0).values::<GraphCheckpointJson>() {
-                ctx.emit(json!(value.as_i64().expect("number input") * 2));
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(json!(
+                    value.as_i64().expect("number input") * 2
+                )))]);
             }
         },
         opts,
@@ -1320,7 +1341,9 @@ fn kernel_node_rejects_cross_graph_deps() {
     let graph_owned = g.state(1i32);
 
     let _bad = other.node::<i32, _>(vec![graph_owned.erased()], |ctx| {
-        ctx.emit(*ctx.dep(0).value::<i32>().unwrap())
+        ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+            *ctx.dep(0).value::<i32>().unwrap(),
+        ))])
     });
 }
 
@@ -1334,7 +1357,11 @@ fn substrate_rewire_rejects_cross_arena_deps() {
 
     target.replace(
         vec![source.erased()],
-        |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap()),
+        |ctx| {
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                *ctx.dep(0).value::<i32>().unwrap(),
+            ))])
+        },
         graphrefly::ReplaceOpts::default(),
     );
 }
@@ -1536,12 +1563,9 @@ fn explain_filters_mounted_subgraphs_without_leaking_unrelated_nodes() {
 }
 
 #[test]
-fn profile_enabled_graph_defaults_to_default_dispatcher_and_injection_isolates() {
-    let default = default_dispatcher();
-    default.set_recording(false);
-
+fn profile_records_only_in_a_graph_created_with_profile_on() {
     let g = graph_opts(GraphOptions {
-        name: Some("default-profile".to_owned()),
+        name: Some("profiled".to_owned()),
         profile: true,
         ..GraphOptions::default()
     });
@@ -1553,36 +1577,13 @@ fn profile_enabled_graph_defaults_to_default_dispatcher_and_injection_isolates()
     );
     let _keep_alive = doubled.subscribe(|_| {});
     source.set(2);
-    assert!(
-        graphrefly::topology::profile(&g).nodes["doubled"].invokes >= 2,
-        "profile:true records through the default dispatcher when no dispatcher is injected"
-    );
-
-    default.set_recording(false);
-
-    let injected = Dispatcher::new();
-    let g = graph_opts(GraphOptions {
-        name: Some("injected-profile".to_owned()),
-        profile: true,
-        dispatcher: Some(injected.clone()),
-        ..GraphOptions::default()
-    });
-    let source = g.state_opts(1i32, GraphNodeOpts::named("source"));
-    let doubled = g.derived_opts(
-        vec![source.erased()],
-        |values| Some(*last_or_prev(values, 0).unwrap() * 2),
-        GraphNodeOpts::named("doubled"),
-    );
-    let _keep_alive = doubled.subscribe(|_| {});
-    source.set(2);
-
     let profile = graphrefly::topology::profile(&g);
     assert_eq!(profile.nodes["source"].invokes, 0);
     assert!(profile.nodes["doubled"].invokes >= 2);
 
-    let unprofiled_default = graph_opts(GraphOptions::named("unprofiled-default"));
-    let source = unprofiled_default.state_opts(1i32, GraphNodeOpts::named("source"));
-    let doubled = unprofiled_default.derived_opts(
+    let unprofiled = graph_opts(GraphOptions::named("unprofiled"));
+    let source = unprofiled.state_opts(1i32, GraphNodeOpts::named("source"));
+    let doubled = unprofiled.derived_opts(
         vec![source.erased()],
         |values| Some(*last_or_prev(values, 0).unwrap() * 2),
         GraphNodeOpts::named("doubled"),
@@ -1590,9 +1591,8 @@ fn profile_enabled_graph_defaults_to_default_dispatcher_and_injection_isolates()
     let _keep_alive = doubled.subscribe(|_| {});
     source.set(2);
     assert_eq!(
-        graphrefly::topology::profile(&unprofiled_default).nodes["doubled"].invokes,
-        0,
-        "explicit injection records on the injected dispatcher, not the default"
+        graphrefly::topology::profile(&unprofiled).nodes["doubled"].invokes,
+        0
     );
 }
 
@@ -1669,7 +1669,6 @@ fn profile_summary_rolls_up_existing_profile_and_describe_facts() {
     let g = graph_opts(GraphOptions {
         name: Some("profile-summary".to_owned()),
         profile: true,
-        dispatcher: Some(Dispatcher::new()),
         ..GraphOptions::default()
     });
     let source = g.state_opts(0i32, GraphNodeOpts::named("source"));
@@ -1724,7 +1723,6 @@ fn profile_summary_rolls_up_existing_profile_and_describe_facts() {
 fn profile_summary_does_not_activate_cold_nodes_or_create_topology_events() {
     let g = graph_opts(GraphOptions {
         profile: true,
-        dispatcher: Some(Dispatcher::new()),
         ..GraphOptions::default()
     });
     let runs = Rc::new(Cell::new(0usize));
@@ -1732,7 +1730,7 @@ fn profile_summary_does_not_activate_cold_nodes_or_create_topology_events() {
     let cold = g.producer_opts::<i32, _>(
         move |ctx| {
             runs_for_fn.set(runs_for_fn.get() + 1);
-            ctx.emit(7i32);
+            ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(7i32))]);
         },
         GraphNodeOpts::named("cold"),
     );

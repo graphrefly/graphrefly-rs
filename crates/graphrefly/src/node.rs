@@ -1,52 +1,18 @@
-//! The node — the thinnest substrate primitive (D5 / R-node-thin).
+//! Nodes: the typed handles over the kernel (graphrefly-rs:D15 (1)).
 //!
-//! Holds a fn handle + deps + the wave state machine; **zero inspection cruft**
-//! (naming/find/describe are the graph layer). Single-thread (D22) ⇒ the shared
-//! state lives in a graph-local arena behind `Rc<RefCell<GraphCore>>` ([`Core`] =
-//! graph handle + node id), `!Send + !Sync`.
-//!
-//! Values cross the substrate **erased** as [`AnyValue`] (`Rc<dyn Any>`) — the
-//! Rust analogue of TS's `unknown`. A typed [`Node<T>`] facade re-types the boundary
-//! (downcast at `cache` and in [`crate::ctx::DepView`]).
-//!
-//! ## Borrow discipline (the Rust-vs-TS divergence)
-//!
-//! TS has no runtime borrow check; here the wave engine must never hold a
-//! `RefCell` borrow across a call that may re-enter the arena: a function, a sink,
-//! a setup or a cleanup. The rule throughout
-//! is **clone the callable out, drop the borrow, then call** (subscribers,
-//! dispatcher fns, dep handles). Short `borrow_mut` scopes mutate; calls happen
-//! borrow-free.
-//!
-//! ## What the kernel does (graphrefly:D797, R-wave@2, R-lifetime@2)
-//!
-//! Seven message types travel down the graph only: START, PENDING, DATA, RESOLVED,
-//! INVALIDATE, COMPLETE and ERROR; START, PENDING and RESOLVED are the kernel's own.
-//! Each `ctx.down` call is one array; a wave marks the sender's cone pending, every
-//! node settles once on everything the wave brought, and a pending node that sent
-//! nothing gets one RESOLVED. A node has an instance (dependencies, function,
-//! setup, recipe) and lifetimes: a lifetime opens at the first subscriber, runs the
-//! setup, then the function on the dependencies' snapshots (there is no first-run
-//! gate in the kernel), and closes when the last subscriber leaves or the node ends,
-//! releasing its dependencies, running its cleanup and dropping its private state.
-//! Requests made during a wave (host writes, subscribes, replaces, rewires, a
-//! batch's commit) wait and run in order after it. Activation, delivery and closing
-//! run with a constant stack depth, however long the graph.
+//! [`Core`] names one node of one graph; [`Node<T>`] is its typed facade, and
+//! [`State<T>`] a state node's handle, the only host input (graphrefly-rs:D3). Every
+//! node belongs to a [`Graph`](crate::Graph) and gets its graph id when it is made
+//! (graphrefly-rs:D15 (5)).
 
-use std::cell::{Cell, Ref, RefCell};
-use std::collections::{HashSet, VecDeque};
 use std::marker::PhantomData;
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 
-use crate::batch::{batch_frame_open, collecting_batch, defer_to_batch};
-use crate::checkpoint::unregister_backend_state_contributor_key;
-use crate::ctx::{Ctx, DepRecord, DepTerminal};
-#[cfg(test)]
-use crate::dispatcher::default_dispatcher;
-use crate::dispatcher::{Dispatcher, NodeFn};
+use crate::ctx::{Ctx, DepTerminal};
 use crate::environment::EnvironmentDrivers;
-use crate::protocol::{reject_kernel_only_output, AnyValue, GraphError, Handle, Message, Wave};
+pub use crate::kernel::NodeFn;
+use crate::kernel::{Kernel, Kind, Lifetime, Make, Msg, Seed, WriteFn};
+use crate::protocol::{AnyValue, Message, Wave};
 
 /// A node's cache status (R-node): no retained value, a pending mark it received or
 /// sent in the current wave is unsettled, or ready.
@@ -78,7 +44,7 @@ pub enum Lifecycle {
     Inactive,
     /// A lifetime is open.
     Active,
-    /// The lifetime's cleanup is running.
+    /// The lifetime is closing.
     Closing,
 }
 
@@ -127,49 +93,37 @@ pub enum Policy {
     Manual,
 }
 
-/// Node construction options (substrate-level). Sugar/operator opts are the graph layer
-/// (D6/D24); this is the minimal substrate surface: the node's policies (the
-/// dep-terminal propagation policy among them, R-deps-terminal), setup and recipe.
+/// Node construction options: the node's policies, setup and recipe.
 ///
 /// A node has no runtime version:
 ///
 /// ```compile_fail
 /// let _ = graphrefly::NodeOpts { versioning: None, ..Default::default() };
 /// ```
-///
-/// ```compile_fail
-/// let g = graphrefly::graph();
-/// let _ = g.state(1i32).version();
-/// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NodeOpts {
-    /// The factory name `describe` shows for a node with no graph entry of its own
-    /// (D43/D51), such as an operator's internal node.
-    /// Registered graph entries still carry their own graph-layer factory string.
+    /// The factory name `describe` shows for a node with no graph entry of its own,
+    /// such as an operator's internal node.
     pub factory: Option<String>,
-    /// A quiet node consumes its input waves without being marked pending or passing
-    /// a mark on, and publishes its function's output as a later wave of its own
-    /// (R-wave). Default false.
+    /// A quiet node consumes its input waves without passing a pending mark on, and
+    /// publishes its function's output as a later wave of its own (R-wave).
     pub quiet: bool,
     /// The COMPLETE policy (R-terminals). Auto: once every dependency has ended, the
-    /// node completes after the run that sees the last terminal; a node with no
-    /// dependencies never completes by itself. Manual: a dependency's COMPLETE is the
-    /// function's input, and the node ends only when its function sends a terminal.
+    /// node completes after the run that sees the last terminal. Manual: a
+    /// dependency's COMPLETE is the function's input.
     pub complete: Policy,
     /// The ERROR policy (R-terminals). Auto: a dependency's ERROR ends the node with
-    /// that ERROR without running its function. Manual: the ERROR is the function's
-    /// input.
+    /// that ERROR without running its function. Manual: it is the function's input.
     pub error: Policy,
     /// The INVALIDATE policy (R-invalidation). Auto: an input's INVALIDATE invalidates
     /// the node without running its function. Manual: it is the function's input
-    /// ([`DepView::invalidated`](crate::ctx::DepView::invalidated)), and the node keeps its values until the function clears
-    /// them or sends INVALIDATE itself.
+    /// ([`DepView::invalidated`](crate::ctx::DepView::invalidated)).
     pub invalidate: Policy,
     /// The instance's setup (R-lifetime@2): runs once per lifetime, before the
     /// function's first run in it, and may return the lifetime's cleanup.
     pub setup: Option<crate::lifetime::Setup>,
-    /// The instance's recipe (R-node): an opaque description of how it was built, such
-    /// as a checkpoint's `{ ref, config }`. The kernel stores it and never reads it.
+    /// The instance's recipe (R-node): an opaque description of how it was built. The
+    /// kernel stores it and never reads it.
     pub recipe: Option<serde_json::Value>,
 }
 
@@ -184,722 +138,480 @@ impl NodeOpts {
     }
 }
 
-/// Defaults: COMPLETE/ERROR auto-cascade ON (combineLatest-style), terminal-as-input OFF
-/// — the plain derived/effect behavior. (A manual impl, not `#[derive(Default)]`, so the
-/// two cascade flags default to `true`, not `false`.)
-impl Default for NodeOpts {
-    fn default() -> Self {
-        Self {
-            factory: None,
-            quiet: false,
-            complete: Policy::Auto,
-            error: Policy::Auto,
-            invalidate: Policy::Auto,
-            setup: None,
-            recipe: None,
-        }
-    }
-}
-
-type Msg = Message<AnyValue>;
-type Sink = Rc<dyn Fn(&[Msg])>;
 type Unsub = Box<dyn FnOnce()>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SubscriberKind {
-    External,
-    /// A dependent node's input edge. Only these receive the kernel's lone `[PENDING]`
-    /// mark (R-wave).
-    Dependent,
+/// A graph's kernel, as the graph layer holds it.
+#[derive(Clone)]
+pub(crate) struct GraphArena(pub(crate) Rc<Kernel>);
+
+/// The concurrency domain: one graph's kernel.
+pub(crate) type DomainRef = Rc<Kernel>;
+
+/// What a restore gives a node at construction (R-checkpoint): its values and terminal,
+/// and, for a computed node, private state, first-lifetime dependencies by id and a
+/// note.
+#[derive(Default)]
+pub(crate) struct NodeSeed {
+    pub values: Vec<AnyValue>,
+    pub ended: Option<DepTerminal>,
+    pub private_state: Option<AnyValue>,
+    pub lifetime_deps: Option<Vec<String>>,
+    pub note: Option<AnyValue>,
 }
 
-struct SubscriberEntry {
-    id: u64,
-    kind: SubscriberKind,
-    sink: Sink,
-}
-
-enum SubscriberSnapshot {
-    Empty,
-    One(Sink),
-    Many(Vec<Sink>),
-}
-
-fn snapshot_subscribers(a: &NodeAux) -> SubscriberSnapshot {
-    match a.subscribers.as_slice() {
-        [] => SubscriberSnapshot::Empty,
-        [entry] => SubscriberSnapshot::One(entry.sink.clone()),
-        many => SubscriberSnapshot::Many(many.iter().map(|entry| entry.sink.clone()).collect()),
-    }
-}
-
-fn snapshot_dependents(a: &NodeAux) -> SubscriberSnapshot {
-    let mut deps = a
-        .subscribers
-        .iter()
-        .filter(|entry| entry.kind == SubscriberKind::Dependent)
-        .map(|entry| entry.sink.clone());
-    match (deps.next(), deps.next()) {
-        (None, _) => SubscriberSnapshot::Empty,
-        (Some(one), None) => SubscriberSnapshot::One(one),
-        (Some(a), Some(b)) => {
-            let mut many = vec![a, b];
-            many.extend(deps);
-            SubscriberSnapshot::Many(many)
-        }
-    }
-}
-
-/// Delivers arrays to a subscriber snapshot: every array to one subscriber, then the
-/// next (R-wave).
-fn deliver_subscriber_snapshot(subs: SubscriberSnapshot, frames: &[Wave<AnyValue>]) {
-    match subs {
-        SubscriberSnapshot::Empty => {}
-        SubscriberSnapshot::One(s) => {
-            for f in frames {
-                s(f);
-            }
-        }
-        SubscriberSnapshot::Many(subs) => {
-            for s in subs {
-                for f in frames {
-                    s(f);
-                }
-            }
-        }
-    }
-}
-
-/// The first array a subscriber gets: START, the node's retained values, then its
-/// terminal if it has ended (R-subscription).
-fn snapshot_array(value: &NodeValueState) -> Wave<AnyValue> {
-    let mut out = Vec::with_capacity(value.values.len() + 2);
-    out.push(Message::Start);
-    out.extend(value.values.iter().cloned().map(Message::Data));
-    if let Some(ended) = &value.ended {
-        out.push(terminal_message(ended));
-    }
-    out
-}
-
-fn terminal_message(ended: &DepTerminal) -> Msg {
-    match ended {
+fn terminal_msg(t: &DepTerminal) -> Msg {
+    match t {
         DepTerminal::Complete => Message::Complete,
-        DepTerminal::Error(err) => Message::Error(err.to_string().into()),
+        DepTerminal::Error(e) => Message::Error(e.clone()),
     }
 }
 
-fn starts_with_invalidate(frame: &[InMsg]) -> bool {
-    matches!(frame.first(), Some(InMsg::Invalidate))
-}
-
-/// Checks one submitted array and splits it into the arrays that are published
-/// (R-wave). A terminal must be the last message; an INVALIDATE removes what came
-/// before it and goes out as its own array, so `[DATA 1, INVALIDATE, DATA 2]` is
-/// published as `[INVALIDATE]` then `[DATA 2]`. Rejections panic before anything is
-/// applied (R-failure).
-pub(crate) fn prepare_output(msgs: Wave<AnyValue>) -> Vec<Wave<AnyValue>> {
-    check_output_shape(&msgs);
-    let cut = msgs.iter().rposition(|m| matches!(m, Message::Invalidate));
-    let mut frames = Vec::with_capacity(2);
-    match cut {
-        Some(at) => {
-            let rest: Wave<AnyValue> = msgs.into_iter().skip(at + 1).collect();
-            frames.push(vec![Message::Invalidate]);
-            if !rest.is_empty() {
-                frames.push(rest);
-            }
-        }
-        None if !msgs.is_empty() => frames.push(msgs),
-        None => {}
+fn dep_terminal(m: &Msg) -> DepTerminal {
+    match m {
+        Message::Error(e) => DepTerminal::Error(e.clone()),
+        _ => DepTerminal::Complete,
     }
-    frames
 }
 
-/// A queued host input that finds its node ended is refused (R-terminals); the panic
-/// reaches the host reporter as the queued request's failure (R-failure@3).
-pub(crate) fn refuse_if_ended(core: &Core) {
-    assert!(
-        !core.with_inner_edges(|_, e| e.value.terminal),
-        "host input to an ended node is refused (R-terminals)"
-    );
-}
-
-/// Panics when an array breaks the written-order rules: a terminal must be last, and
-/// START is not output (R-wave, R-messages).
-fn check_output_shape(msgs: &[Msg]) {
-    if let Some(end) = msgs.iter().position(Message::is_terminal) {
-        assert!(
-            end + 1 == msgs.len(),
-            "a terminal must be the last message of its array (R-wave)"
-        );
-    }
-    assert!(
-        !msgs.iter().any(|m| matches!(m, Message::Start)),
-        "START is the subscription handshake, not node output (R-messages)"
-    );
-}
-
-/// What a node's settlement does (R-wave, R-terminals, R-invalidation).
-enum SettlePlan {
-    /// A dependency's ERROR ends the node under the auto policy.
-    End {
-        invalidated_first: bool,
-        error: Rc<str>,
-    },
-    Run {
-        invalidated: bool,
-        runs: bool,
-        auto_complete: bool,
-        quiet: bool,
-        passthrough: bool,
-    },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct NodeId(usize);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct NodeKey {
-    id: NodeId,
-    generation: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ArenaNodeKey {
-    graph: usize,
-    node: NodeKey,
-}
-
-/// A node's identity: which node of which graph, stable for the node's life
-/// Internal arena identity; public dependency ids are graph registration ids.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct NodeIdentity {
-    arena_key: ArenaNodeKey,
-}
-
-impl NodeIdentity {
-    pub(crate) fn from_core(core: &Core) -> Self {
-        Self {
-            arena_key: core.arena_node_key(),
+impl From<NodeSeed> for Seed {
+    fn from(s: NodeSeed) -> Seed {
+        Seed {
+            values: s.values,
+            ended: s.ended.as_ref().map(terminal_msg),
+            state: s.private_state,
+            deps: s.lifetime_deps,
+            note: s.note,
         }
     }
-
-    pub(crate) fn matches(&self, core: &Core) -> bool {
-        self.arena_key == core.arena_node_key()
-    }
 }
-
-/// A graph's node arena (B49 / D71): a [`Core`] is a node id and generation into it,
-/// and each entry holds one node's parts together ([`NodeSlot`]).
-pub(crate) struct GraphArena(Rc<RefCell<GraphCore>>);
 
 impl GraphArena {
-    pub(crate) fn new() -> Self {
-        Self(Rc::new(RefCell::new(GraphCore::new())))
+    pub(crate) fn new(
+        reporter: Option<crate::report::HostReporter>,
+        environment: EnvironmentDrivers,
+    ) -> Self {
+        Self(Kernel::new(reporter, environment))
     }
 
-    /// The arena's concurrency domain.
     pub(crate) fn domain(&self) -> DomainRef {
-        graph_domain(&self.0)
+        self.0.clone()
     }
 
-    /// A new arena whose failures go to `reporter` (a Graph's `report` option).
-    pub(crate) fn with_reporter(reporter: Option<crate::report::HostReporter>) -> Self {
-        let arena = Self::new();
-        arena.0.borrow_mut().reporter = reporter;
-        arena
-    }
-}
-
-struct GraphCore {
-    node_ids: std::collections::HashSet<String>,
-    entries: Vec<ArenaEntry>,
-    free: Vec<usize>,
-    /// The domain's host reporter (R-failure@3, R-graph-domain@3).
-    reporter: Option<crate::report::HostReporter>,
-    /// The graph's wave, request queue and batch (R-graph-domain@3).
-    domain: DomainRef,
-}
-
-/// One node's parts, kept together in its arena entry.
-struct NodeSlot {
-    topology: NodeTopologySlot,
-    call: NodeCallSlot,
-    config: NodeConfigSlot,
-    edges: DepEdges,
-    aux: NodeAux,
-}
-
-/// An arena entry: the node while it lives, and the counters that outlive it.
-struct ArenaEntry {
-    node: Option<NodeSlot>,
-    /// Bumped on reuse, so a stale key never names the new node.
-    generation: u64,
-    /// The wave that last pinned this entry.
-    touched_wave: u64,
-    pins: usize,
-}
-
-/// A graph's concurrency domain (R-graph-domain@3): its own wave scope, delivery
-/// scope, request queue and batch frame. Graphs on one thread share none of them: a
-/// request to one graph is never held by another graph's wave or batch. Every node
-/// belongs to a graph, so every node has a domain.
-pub(crate) struct Domain {
-    wave: RefCell<Option<WaveScope>>,
-    delivery_depth: Cell<usize>,
-    current_delivery_id: Cell<u64>,
-    deferred_delivery: RefCell<Vec<DeferredDeliveryAction>>,
-    requests: RefCell<VecDeque<QueuedRequest>>,
-    draining: Cell<bool>,
-    /// The deferred settles are being drained: a delivery that ends inside the drain
-    /// leaves its settles to the running loop instead of draining again, so a long
-    /// chain settles with a constant stack depth.
-    settling: Cell<bool>,
-    /// Lifetime closes in progress, as work items run by one loop.
-    closing: RefCell<VecDeque<CloseWork>>,
-    closing_loop: Cell<bool>,
-    /// Nodes whose dependents still have to receive the pending mark, passed on by one
-    /// loop; only dependent nodes receive a lone mark, so its order is not
-    /// observable.
-    marking: RefCell<VecDeque<Core>>,
-    marking_loop: Cell<bool>,
-    pub(crate) batch: crate::batch::BatchCell,
-}
-
-/// One step of closing a lifetime: release one dependency, or, after the releases,
-/// run the node's cleanup and drop its private state.
-enum CloseWork {
-    Release(Core, Unsub),
-    Finish(Core, Option<crate::lifetime::Lifetime>),
-}
-
-pub(crate) type DomainRef = Rc<Domain>;
-
-impl Domain {
-    fn new() -> DomainRef {
-        Rc::new(Self {
-            wave: RefCell::new(None),
-            delivery_depth: Cell::new(0),
-            current_delivery_id: Cell::new(0),
-            deferred_delivery: RefCell::new(Vec::new()),
-            requests: RefCell::new(VecDeque::new()),
-            draining: Cell::new(false),
-            settling: Cell::new(false),
-            closing: RefCell::new(VecDeque::new()),
-            closing_loop: Cell::new(false),
-            marking: RefCell::new(VecDeque::new()),
-            marking_loop: Cell::new(false),
-            batch: RefCell::new(None),
-        })
-    }
-}
-
-fn graph_domain(graph: &RefCell<GraphCore>) -> DomainRef {
-    graph.borrow().domain.clone()
-}
-
-fn with_wave<R>(d: &Domain, f: impl FnOnce(&RefCell<Option<WaveScope>>) -> R) -> R {
-    f(&d.wave)
-}
-
-impl GraphCore {
-    fn new() -> Self {
-        Self {
-            node_ids: std::collections::HashSet::new(),
-            entries: Vec::new(),
-            free: Vec::new(),
-            reporter: None,
-            domain: Domain::new(),
+    /// An id for a node made without one: `~factory#n`, free in this graph.
+    pub(crate) fn generated_id(&self, factory: &str) -> String {
+        let base = format!("~{factory}#{}", self.0.len());
+        let mut id = base.clone();
+        let mut suffix = 1;
+        while self.0.index_of(&id).is_some() {
+            id = format!("{base}~{suffix}");
+            suffix += 1;
         }
+        id
     }
 
-    fn alloc(
-        &mut self,
-        topology: NodeTopologySlot,
-        call: NodeCallSlot,
-        config: NodeConfigSlot,
-    ) -> NodeKey {
-        let edges = DepEdges::new(topology.deps.len());
-        let node = Some(NodeSlot {
-            topology,
-            call,
-            config,
-            edges,
-            aux: NodeAux::new(),
+    #[allow(clippy::too_many_arguments)] // one constructor behind state() and node()
+    fn make<T: 'static>(
+        &self,
+        id: Option<String>,
+        kind: Kind,
+        deps: Vec<Core>,
+        opts: NodeOpts,
+        fn_: Option<NodeFn>,
+        initial: Option<T>,
+        seed: Option<NodeSeed>,
+    ) -> Node<T> {
+        let factory = opts.factory.clone();
+        let id = id.unwrap_or_else(|| {
+            self.generated_id(factory.as_deref().unwrap_or(match kind {
+                Kind::State => "state",
+                Kind::Node => "node",
+            }))
         });
-        if let Some(id) = self.free.last().copied() {
-            let entry = &mut self.entries[id];
-            entry.generation = entry
-                .generation
-                .checked_add(1)
-                .expect("GraphCore generation overflow on slot reuse");
-            self.free.pop();
-            entry.node = node;
-            entry.touched_wave = 0;
-            entry.pins = 0;
-            NodeKey {
-                id: NodeId(id),
-                generation: entry.generation,
-            }
-        } else {
-            self.entries.push(ArenaEntry {
-                node,
-                generation: 0,
-                touched_wave: 0,
-                pins: 0,
-            });
-            NodeKey {
-                id: NodeId(self.entries.len() - 1),
-                generation: 0,
-            }
-        }
+        let deps = deps
+            .iter()
+            .map(|d| {
+                assert!(
+                    Rc::ptr_eq(&d.k, &self.0),
+                    "{id}: a dependency belongs to a different graph; cross-graph deps require a wire bridge"
+                );
+                d.idx
+            })
+            .collect();
+        let idx = self.0.make_node(
+            id,
+            kind,
+            deps,
+            Make {
+                fn_,
+                setup: opts.setup,
+                recipe: opts.recipe,
+                factory,
+                complete: opts.complete,
+                error: opts.error,
+                invalidate: opts.invalidate,
+                quiet: opts.quiet,
+                initial: initial.map(|v| Rc::new(v) as AnyValue),
+                seed: seed.map(Seed::from),
+            },
+        );
+        Node::from_core(Core::from_parts(self.0.clone(), idx))
     }
 
-    /// The entry `key` names, if its generation still matches.
-    fn entry(&self, key: NodeKey) -> Option<&ArenaEntry> {
-        self.entries
-            .get(key.id.0)
-            .filter(|entry| entry.generation == key.generation)
+    /// A state node.
+    pub(crate) fn state<T: 'static>(
+        &self,
+        id: Option<String>,
+        initial: Option<T>,
+        opts: NodeOpts,
+        seed: Option<NodeSeed>,
+    ) -> Node<T> {
+        self.make(id, Kind::State, Vec::new(), opts, None, initial, seed)
     }
 
-    fn entry_mut(&mut self, key: NodeKey) -> Option<&mut ArenaEntry> {
-        self.entries
-            .get_mut(key.id.0)
-            .filter(|entry| entry.generation == key.generation)
-    }
-
-    fn node(&self, key: NodeKey) -> &NodeSlot {
-        self.entry(key)
-            .and_then(|entry| entry.node.as_ref())
-            .expect("Core points at a stale or freed GraphCore slot")
-    }
-
-    fn node_mut(&mut self, key: NodeKey) -> &mut NodeSlot {
-        self.entry_mut(key)
-            .and_then(|entry| entry.node.as_mut())
-            .expect("Core points at a stale or freed GraphCore slot")
-    }
-
-    fn get(&self, key: NodeKey) -> &NodeTopologySlot {
-        &self.node(key).topology
-    }
-
-    fn get_node_and_edges_mut(&mut self, key: NodeKey) -> (&mut NodeTopologySlot, &mut DepEdges) {
-        let slot = self.node_mut(key);
-        (&mut slot.topology, &mut slot.edges)
-    }
-
-    fn is_live_key(&self, key: NodeKey) -> bool {
-        self.entry(key).is_some_and(|entry| entry.node.is_some())
-    }
-
-    fn pin_live_key(&mut self, key: NodeKey) -> bool {
-        let Some(entry) = self.entry_mut(key).filter(|entry| entry.node.is_some()) else {
-            return false;
-        };
-        entry.pins = entry
-            .pins
-            .checked_add(1)
-            .expect("GraphCore pin count overflow");
-        true
-    }
-
-    fn release_pin(&mut self, key: NodeKey) {
-        if let Some(entry) = self.entry_mut(key) {
-            entry.pins = entry.pins.saturating_sub(1);
-        }
-    }
-
-    fn pin_count(&self, key: NodeKey) -> usize {
-        self.entry(key).map_or(0, |entry| entry.pins)
-    }
-
-    fn take_live(&mut self, key: NodeKey) -> Option<NodeSlot> {
-        let slot = self.entry_mut(key)?.node.take()?;
-        if !slot.topology.id_reserved {
-            if let Some(id) = &slot.topology.registered_id {
-                self.node_ids.remove(id);
-            }
-        }
-        Some(slot)
+    /// A computed node.
+    pub(crate) fn node<T: 'static>(
+        &self,
+        id: Option<String>,
+        deps: Vec<Core>,
+        opts: NodeOpts,
+        f: NodeFn,
+        initial: Option<T>,
+        seed: Option<NodeSeed>,
+    ) -> Node<T> {
+        self.make(id, Kind::Node, deps, opts, Some(f), initial, seed)
     }
 }
 
-/// One message as a dependent records it: PENDING and START stripped, the error kept
-/// as its message (a dependency's error crosses a subscription as a borrow, D31).
+/// A handle on one node of one graph. Cloning it names the same node.
 #[derive(Clone)]
-enum InMsg {
-    Data(AnyValue),
-    Resolved,
-    Invalidate,
-    Complete,
-    Error(Rc<str>),
+pub struct Core {
+    pub(crate) k: Rc<Kernel>,
+    pub(crate) idx: usize,
 }
 
-impl InMsg {
-    fn from_message(msg: &Msg) -> Option<Self> {
-        match msg {
-            Message::Start | Message::Pending => None,
-            Message::Data(v) => Some(Self::Data(v.clone())),
-            Message::Resolved => Some(Self::Resolved),
-            Message::Invalidate => Some(Self::Invalidate),
-            Message::Complete => Some(Self::Complete),
-            Message::Error(e) => Some(Self::Error(format!("{e}").into())),
+/// A change a ctx.rewire asks for, applied to the list current when it runs.
+pub(crate) enum LifetimeRewire {
+    Set(Vec<Core>),
+    Add(Core),
+    Remove(Core),
+}
+
+/// True while a request of the domain runs.
+pub(crate) fn in_wave(d: &Kernel) -> bool {
+    d.busy()
+}
+
+impl Core {
+    pub(crate) fn from_parts(k: Rc<Kernel>, idx: usize) -> Self {
+        Self { k, idx }
+    }
+
+    fn knode(&self) -> Rc<crate::kernel::KNode> {
+        self.k.node(self.idx)
+    }
+
+    /// The node's graph id.
+    pub(crate) fn graph_id(&self) -> String {
+        self.knode().id.clone()
+    }
+
+    /// True when both handles name the same node.
+    #[must_use]
+    pub fn ptr_eq(&self, other: &Core) -> bool {
+        Rc::ptr_eq(&self.k, &other.k) && self.idx == other.idx
+    }
+
+    pub(crate) fn same_graph(&self, other: &Core) -> bool {
+        Rc::ptr_eq(&self.k, &other.k)
+    }
+
+    pub(crate) fn same_graph_arena(&self, arena: &GraphArena) -> bool {
+        Rc::ptr_eq(&self.k, &arena.0)
+    }
+
+    pub(crate) fn arena(&self) -> GraphArena {
+        GraphArena(self.k.clone())
+    }
+
+    /// The current dependencies (a ctx.rewire's included).
+    pub(crate) fn deps(&self) -> Vec<Core> {
+        let deps = self.knode().d.borrow().deps.clone();
+        deps.into_iter().map(|i| self.k.core(i)).collect()
+    }
+
+    pub(crate) fn set_topology_deps_changed_observer(&self, observer: crate::kernel::TopologyHook) {
+        self.k.set_hook(self.idx, observer);
+    }
+
+    pub(crate) fn cache_any(&self) -> Option<AnyValue> {
+        self.knode().d.borrow().cache.clone()
+    }
+
+    pub(crate) fn status(&self) -> Status {
+        let n = self.knode();
+        let d = n.d.borrow();
+        Status {
+            cache: if d.cache.is_none() {
+                CacheStatus::Empty
+            } else if self.k.pending(self.idx) {
+                CacheStatus::Stale
+            } else {
+                CacheStatus::Ready
+            },
+            output: match &d.ended {
+                None => OutputStatus::Open,
+                Some(Message::Complete) => OutputStatus::Completed,
+                Some(_) => OutputStatus::Errored,
+            },
+            lifecycle: match &d.lifetime {
+                Some(l) if !l.open.get() => Lifecycle::Closing,
+                _ if d.active => Lifecycle::Active,
+                _ => Lifecycle::Inactive,
+            },
         }
     }
 
-    fn is_value(&self) -> bool {
-        matches!(self, Self::Data(_) | Self::Resolved)
+    /// No request runs and the node is not pending.
+    pub(crate) fn runtime_is_quiescent_for_release(&self) -> bool {
+        !self.k.busy() && !self.k.collecting() && !self.k.pending(self.idx)
     }
 
-    fn terminal(&self) -> Option<DepTerminal> {
-        match self {
-            Self::Complete => Some(DepTerminal::Complete),
-            Self::Error(e) => Some(DepTerminal::Error(e.clone())),
+    pub(crate) fn is_quiescent_for_release(&self) -> bool {
+        self.runtime_is_quiescent_for_release() && self.subscriber_count() == 0
+    }
+
+    /// The graph layer releases a node: the kernel keeps its record and deletes no node
+    /// (graphrefly-rs:D15 (2)); it only has to be quiescent.
+    pub(crate) fn release_runtime_for_graph(&self) -> bool {
+        self.is_quiescent_for_release()
+    }
+
+    pub(crate) fn external_subscriber_count_for_release(&self) -> usize {
+        self.k.subscriber_count(self.idx)
+    }
+
+    pub(crate) fn checkpoint_policies(&self) -> (bool, Policy, Policy, Policy) {
+        let n = self.knode();
+        let d = n.d.borrow();
+        (d.quiet, d.complete, d.error, d.invalidate)
+    }
+
+    /// What a checkpoint reads from the node at a wave boundary (R-checkpoint).
+    pub(crate) fn checkpoint_runtime(&self) -> NodeCheckpointRuntime {
+        let is_state = self.is_state();
+        let n = self.knode();
+        let d = n.d.borrow();
+        let mut out = NodeCheckpointRuntime {
+            is_state,
+            values: d.values.clone(),
+            ended: d.ended.as_ref().map(dep_terminal),
+            private_state: None,
+            received: None,
+            seed_note: None,
+            declared: d.declared.iter().map(|&i| self.k.core(i)).collect(),
+            lifetime_deps: None,
+        };
+        if is_state {
+            return out;
+        }
+        let seed_deps = self.k.seed_deps(self.idx);
+        let unconsumed = d.lifetime.is_none()
+            && d.ended.is_none()
+            && (d.seed_note.is_some() || seed_deps.is_some() || d.private_state.is_some());
+        if unconsumed {
+            // Restored and not activated since: the seed is the saved state.
+            out.private_state = d.private_state.clone();
+            out.seed_note = d.seed_note.clone();
+            out.lifetime_deps = seed_deps.map(|ids| {
+                ids.iter()
+                    .filter_map(|id| self.k.index_of(id).map(|i| self.k.core(i)))
+                    .collect()
+            });
+        } else if d.lifetime.is_some() {
+            out.private_state = d.private_state.clone();
+            drop(d);
+            out.received = Some(
+                self.k
+                    .received(self.idx)
+                    .into_iter()
+                    .map(|(values, ended)| SeedInput {
+                        values,
+                        ended: ended.as_ref().map(dep_terminal),
+                    })
+                    .collect(),
+            );
+            let d = n.d.borrow();
+            if d.deps != d.declared {
+                out.lifetime_deps = Some(d.deps.iter().map(|&i| self.k.core(i)).collect());
+            }
+        } else if d.ended.is_none() {
+            // A computed node without a lifetime holds nothing.
+            out.values.clear();
+        }
+        out
+    }
+
+    pub(crate) fn local_async_driver(
+        &self,
+    ) -> Option<Rc<dyn crate::async_driver::LocalAsyncDriver>> {
+        self.k.environment().local_async_driver()
+    }
+
+    pub(crate) fn environment(&self) -> EnvironmentDrivers {
+        self.k.environment()
+    }
+
+    pub(crate) fn factory(&self) -> Option<String> {
+        self.knode().d.borrow().factory.clone()
+    }
+
+    /// A key naming this node among every graph's nodes.
+    pub(crate) fn identity_key(&self) -> (usize, usize, u64) {
+        (Rc::as_ptr(&self.k) as usize, self.idx, 0)
+    }
+
+    /// Panics for a node of another graph: dependencies must be in the node's graph.
+    pub(crate) fn check_new_deps(&self, op: &str, deps: &[Core]) {
+        for d in deps {
+            assert!(
+                d.same_graph(self),
+                "{op}: a dependency belongs to a different graph; cross-graph deps require a wire bridge"
+            );
+        }
+        let idxs: Vec<usize> = deps.iter().map(|d| d.idx).collect();
+        self.k.assert_acyclic(op, self.idx, &idxs);
+    }
+
+    pub(crate) fn rewire(&self, lifetime: &Rc<Lifetime>, change: LifetimeRewire) {
+        // As ctx.down after close: dropped before any check.
+        if !lifetime.open.get() {
+            return;
+        }
+        let (now, compute): (Option<Vec<usize>>, crate::kernel::RewireFn) = match change {
+            LifetimeRewire::Set(deps) => {
+                self.check_new_deps("rewire", &deps);
+                let deps: Vec<usize> = deps.iter().map(|d| d.idx).collect();
+                (Some(deps.clone()), Box::new(move |_| deps))
+            }
+            LifetimeRewire::Add(dep) => {
+                self.check_new_deps("rewire", std::slice::from_ref(&dep));
+                (
+                    None,
+                    Box::new(move |cur| {
+                        let mut v = cur.to_vec();
+                        v.push(dep.idx);
+                        v
+                    }),
+                )
+            }
+            LifetimeRewire::Remove(dep) => (
+                None,
+                Box::new(move |cur| {
+                    let mut v = cur.to_vec();
+                    if let Some(at) = v.iter().position(|&i| i == dep.idx) {
+                        v.remove(at);
+                    }
+                    v
+                }),
+            ),
+        };
+        self.k.rewire(self.idx, lifetime.clone(), compute, now);
+    }
+
+    pub(crate) fn later(&self, lifetime: &Rc<Lifetime>, frames: Vec<Wave<AnyValue>>) {
+        self.k.later(self.idx, lifetime.clone(), frames, false);
+    }
+
+    /// The lifetime's private state; `None` once it is not the node's lifetime.
+    pub(crate) fn state_for(&self, lifetime: &Rc<Lifetime>) -> Option<AnyValue> {
+        let n = self.knode();
+        let d = n.d.borrow();
+        match &d.lifetime {
+            Some(l) if Rc::ptr_eq(l, lifetime) => d.private_state.clone(),
             _ => None,
         }
     }
 
-    /// DATA, RESOLVED, INVALIDATE, COMPLETE and ERROR settle a pending mark (R-wave).
-    fn settles(&self) -> bool {
-        true
-    }
-}
-
-/// What a node holds about one dependency (R-invocation): the latest value received,
-/// its terminal, and the arrays it delivered in the current wave.
-#[derive(Clone, Default)]
-struct DepInput {
-    has: bool,
-    value: Option<AnyValue>,
-    /// The latest value as it was before this wave's arrays (the `Values::prev` sugar).
-    value_before_wave: Option<AnyValue>,
-    ended: Option<DepTerminal>,
-    /// The values of the last array that carried DATA, as the dependency's snapshot
-    /// holds them: what a checkpoint saves as received (R-checkpoint).
-    last_values: Vec<AnyValue>,
-    /// This wave's arrays from the dependency, each kept whole (R-wave).
-    frames: Vec<Vec<InMsg>>,
-    /// Marked pending in this wave and not settled yet.
-    pending: bool,
-    /// An INVALIDATE arrived on this input in this wave (shown to the function under
-    /// the manual INVALIDATE policy, R-invalidation).
-    invalidated: bool,
-}
-
-impl DepInput {
-    /// Records one received array. Returns whether it settles this input's mark.
-    fn record(&mut self, frame: Vec<InMsg>) -> bool {
-        if self.frames.is_empty() {
-            self.value_before_wave = self.value.clone();
-        }
-        let mut array_values = Vec::new();
-        for m in &frame {
-            match m {
-                InMsg::Data(v) => {
-                    self.has = true;
-                    self.value = Some(v.clone());
-                    array_values.push(v.clone());
-                }
-                InMsg::Invalidate => {
-                    self.has = false;
-                    self.value = None;
-                    self.last_values.clear();
-                    array_values.clear();
-                }
-                InMsg::Complete | InMsg::Error(_) => self.ended = m.terminal(),
-                InMsg::Resolved => {}
-            }
-        }
-        if !array_values.is_empty() {
-            self.last_values = array_values;
-        }
-        let settles = frame.iter().any(InMsg::settles);
-        if !frame.is_empty() {
-            self.frames.push(frame);
-        }
-        settles
-    }
-}
-
-/// Per-dependency wave bookkeeping for one node slot.
-struct DepState {
-    inputs: Vec<DepInput>,
-    /// How many inputs are marked pending and not settled in this wave.
-    pending: usize,
-}
-
-impl DepState {
-    fn new(dep_count: usize) -> Self {
-        Self {
-            inputs: vec![DepInput::default(); dep_count],
-            pending: 0,
+    pub(crate) fn set_state_for(&self, lifetime: &Rc<Lifetime>, v: AnyValue) {
+        if self.k.lifetime_is(self.idx, lifetime) {
+            let old = self.knode().d.borrow_mut().private_state.replace(v);
+            drop(old); // dropped with no borrow held
         }
     }
 
-    fn has_frames(&self) -> bool {
-        self.inputs.iter().any(|input| !input.frames.is_empty())
+    pub(crate) fn recipe(&self) -> Option<serde_json::Value> {
+        self.knode().d.borrow().recipe.clone()
     }
 
-    fn clear_frames(&mut self) {
-        for input in &mut self.inputs {
-            input.frames.clear();
-            input.pending = false;
-            input.invalidated = false;
+    /// Sends `msgs` from this node as a later wave: a request (R-request-order).
+    pub(crate) fn request_down_next(&self, msgs: Wave<AnyValue>) {
+        let frames = crate::kernel::prepare(msgs);
+        if frames.is_empty() {
+            return;
         }
-        self.pending = 0;
-    }
-}
-
-/// Per-node transient wave/mutation flags.
-struct NodeWaveState {
-    /// Marked pending in the current wave and not yet published (R-wave).
-    pending: bool,
-    inside_run_wave: bool,
-    /// Arrays the running function sent through `ctx.down`, published after it returns.
-    run_out: Vec<Wave<AnyValue>>,
-    /// Acquiring dependencies (activation or rewire): their snapshots are recorded as
-    /// input and the node settles once afterwards.
-    in_dep_mutation: bool,
-}
-
-impl NodeWaveState {
-    fn new() -> Self {
-        Self {
-            pending: false,
-            inside_run_wave: false,
-            run_out: Vec::new(),
-            in_dep_mutation: false,
+        if self.is_state() {
+            self.k
+                .host_input(self.idx, frames.into_iter().flatten().collect(), None);
+            return;
         }
+        let k = self.k.clone();
+        let idx = self.idx;
+        k.clone()
+            .request(Box::new(move || k.run_wave_now(idx, frames)));
     }
-}
 
-struct NodeValueState {
-    cache: Option<AnyValue>,
-    /// The DATA values of the last array that carried any (R-subscription).
-    values: Vec<AnyValue>,
-    has_data: bool,
-    terminal: bool,
-    /// The terminal this node ended with, carried by its snapshot (R-subscription).
-    ended: Option<DepTerminal>,
-}
-
-impl NodeValueState {
-    fn new() -> Self {
-        Self {
-            cache: None,
-            values: Vec::new(),
-            has_data: false,
-            terminal: false,
-            ended: None,
+    /// Replaces the node's function with `wrap` of it (a restore wraps a restored
+    /// node's function, R-checkpoint).
+    pub(crate) fn wrap_fn(&self, wrap: impl FnOnce(NodeFn) -> NodeFn) {
+        let n = self.knode();
+        let current = n.d.borrow().fn_.clone();
+        if let Some(current) = current {
+            let wrapped = wrap(current);
+            n.d.borrow_mut().fn_ = Some(wrapped);
         }
     }
 
-    fn clear_values(&mut self) {
-        self.cache = None;
-        self.values.clear();
-        self.has_data = false;
+    pub(crate) fn is_quiet(&self) -> bool {
+        self.knode().d.borrow().quiet
+    }
+
+    pub(crate) fn is_state(&self) -> bool {
+        self.knode().kind == Kind::State
+    }
+
+    pub(crate) fn subscriber_count(&self) -> usize {
+        self.k.subscriber_count(self.idx)
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.knode().d.borrow().active
+    }
+
+    /// Host input to a state node as one array (R-wave). Into a computed node, a
+    /// module's own output outside the node's function: a later wave from the node, as
+    /// a request. The reference has no such path (its host input takes only a state);
+    /// it stays for the modules that still use it until phase 2 and 3 of
+    /// CURRENT-RULES-OPERATORS-RS give them state inputs, and the phase report lists it
+    /// as a kernel extra.
+    pub(crate) fn host_down(&self, msgs: Wave<AnyValue>) {
+        if self.is_state() {
+            self.k.host_input(self.idx, msgs, None);
+        } else {
+            self.request_down_next(msgs);
+        }
+    }
+
+    pub(crate) fn subscribe_sink(&self, sink: impl Fn(&[Msg]) + 'static) -> Unsub {
+        let serial = self.k.subscribe(self.idx, Rc::new(sink));
+        let k = self.k.clone();
+        let idx = self.idx;
+        Box::new(move || k.unsubscribe(idx, serial))
     }
 }
 
-/// Per-dependency edge bookkeeping (subscription ownership + callback index indirection).
-/// Kept in GraphCore side-tables as part of the B49 arena transition.
-struct DepEdges {
-    value: NodeValueState,
-    wave: NodeWaveState,
-    state: DepState,
-    unsubs: Vec<Option<Unsub>>,
-    idx_boxes: Vec<Rc<Cell<i64>>>,
-}
-
-impl DepEdges {
-    fn new(dep_count: usize) -> Self {
-        Self {
-            value: NodeValueState::new(),
-            wave: NodeWaveState::new(),
-            state: DepState::new(dep_count),
-            unsubs: (0..dep_count).map(|_| None).collect(),
-            idx_boxes: (0..dep_count).map(|_| Rc::new(Cell::new(-1i64))).collect(),
-        }
-    }
-}
-
-/// Dispatcher-owned callable metadata for one node. Keeping this in GraphCore
-/// lets the hot wave path snapshot the call target by arena index, then invoke
-/// borrow-free through the dispatcher.
-struct NodeCallSlot {
-    factory: Option<String>,
-    handle: Option<Handle>,
-    dispatcher: Dispatcher,
-    environment: EnvironmentDrivers,
-}
-
-/// Construction/configuration state for one node. This is side-table owned so the
-/// public `Core` handle can keep thinning toward a graph/id/generation token.
-struct NodeConfigSlot {
-    quiet: bool,
-    complete: Policy,
-    error: Policy,
-    invalidate: Policy,
-    setup: Option<crate::lifetime::Setup>,
-    recipe: Option<serde_json::Value>,
-}
-
-impl NodeConfigSlot {
-    fn from_opts(opts: &NodeOpts) -> Self {
-        Self {
-            quiet: opts.quiet,
-            complete: opts.complete,
-            error: opts.error,
-            invalidate: opts.invalidate,
-            setup: opts.setup.clone(),
-            recipe: opts.recipe.clone(),
-        }
-    }
-}
-
-/// Node-local sidecars that are NOT part of dep-slot wave bookkeeping. Keeping these
-/// in a side-table continues the B49 thinning path without changing observable behavior.
-struct NodeAux {
-    subscribers: Vec<SubscriberEntry>,
-    next_sub_id: u64,
-    activated: bool,
-    /// The current lifetime's private state (R-lifetime@2).
-    state: Option<AnyValue>,
-    /// The open lifetime, if any.
-    lifetime: Option<crate::lifetime::Lifetime>,
-    /// The closing lifetime's cleanup is running.
-    closing: bool,
-    closing_state: Option<(u64, Option<AnyValue>)>,
-    /// A restored node's construction seed, consumed by its first activation
-    /// (R-checkpoint).
-    seed: Option<NodeSeedRuntime>,
-    /// The seed's note, handed to the seeded instance's first run only
-    /// (R-subscription@3, R-invocation@2).
-    seed_note: Option<AnyValue>,
-}
-
-/// What a restored computed node starts its first lifetime with (R-checkpoint).
-struct NodeSeedRuntime {
-    private_state: Option<AnyValue>,
-    lifetime_deps: Option<Vec<Core>>,
-    note: Option<AnyValue>,
-}
-
-impl NodeAux {
-    fn new() -> Self {
-        Self {
-            subscribers: Vec::new(),
-            next_sub_id: 0,
-            activated: false,
-            state: None,
-            lifetime: None,
-            closing: false,
-            closing_state: None,
-            seed: None,
-            seed_note: None,
-        }
+impl std::fmt::Debug for Core {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Core({})", self.graph_id())
     }
 }
 
@@ -924,2753 +636,6 @@ pub(crate) struct NodeCheckpointRuntime {
     pub declared: Vec<Core>,
     /// The current lifetime's dependencies when a ctx.rewire changed them.
     pub lifetime_deps: Option<Vec<Core>>,
-}
-
-/// What a restore gives a node (R-checkpoint): a state its values and terminal; a
-/// computed node a construction seed.
-pub(crate) struct NodeSeed {
-    pub values: Vec<AnyValue>,
-    pub ended: Option<DepTerminal>,
-    pub private_state: Option<AnyValue>,
-    pub lifetime_deps: Option<Vec<Core>>,
-    /// The seed's opaque note (R-subscription@3).
-    pub note: Option<AnyValue>,
-}
-
-/// The mutable state of a node. Pure fields + non-reentrant helpers only; the
-/// reentrant engine lives on [`Core`].
-type TopologyDepsChangedObserver = Rc<dyn Fn(&[Core], &[Core])>;
-
-struct NodeTopologySlot {
-    registered_id: Option<String>,
-    id_reserved: bool,
-    /// The current dependencies: the declared ones, or a ctx.rewire's for the open
-    /// lifetime (R-request-order@2).
-    deps: Vec<Core>,
-    /// The instance's declared dependencies; a closing lifetime puts them back.
-    declared: Vec<Core>,
-    topology_deps_changed: Option<TopologyDepsChangedObserver>,
-}
-
-/// Release a node's upstream subscriptions + external resources when its slot is
-/// freed (D1).
-///
-/// Rust has no GC, so a `Node<T>` dropped without an explicit unsubscribe (and
-/// with no subscriber-driven deactivation) would otherwise leave its sink in each
-/// dep's `subscribers` list forever — the dep would never deactivate and would do
-/// wasted work emitting to a dead `Weak`. Running the remaining `dep_unsubs` here
-/// removes those entries, and running the lifetime's cleanup releases external resources
-/// (mirroring what GC + finalizers do in TS). Safe: at drop the refcount is 0 (no
-/// live borrow on `self`); each unsub touches a *dep* node (a different `RefCell`),
-/// recursively deactivating up the DAG (terminates); idempotent with `deactivate`
-/// (which already drained both vecs, so this is then a no-op).
-impl NodeSlot {
-    fn cleanup_before_free(&mut self, reporter: Option<crate::report::HostReporter>) {
-        let NodeSlot {
-            call, edges, aux, ..
-        } = self;
-        // B32: free this node's fn slot so the dispatcher's function table no longer holds the fn —
-        // and thus the upstream `Core`s the fn captured (e.g. a `Node: Clone` handle, the
-        // idiomatic feedback pattern) — alive for the whole process. Safe: invoke clones
-        // the fn out before calling (the table is unborrowed during the fn run), so a node
-        // dropped from inside a fn can re-borrow the table here. A fn that captures its OWN
-        // node is a genuine Rc cycle this cannot break (the table keeps that node alive →
-        // Drop never runs) — that is a user-level self-cycle (use a Weak self-handle).
-        // Run this before user cleanup callbacks so a panicking cleanup cannot strand the
-        // dispatcher slot and its captures.
-        if let Some(handle) = call.handle {
-            call.dispatcher.unregister(handle);
-        }
-        // The lifetime closes in R-lifetime@2 order: abort, release, cleanup, state.
-        let lifetime = aux.lifetime.take();
-        if let Some(lt) = &lifetime {
-            lt.signal.abort();
-        }
-        for u in edges.unsubs.drain(..).flatten() {
-            run_reported(reporter.as_ref(), "release", u);
-        }
-        if let Some(cleanup) = lifetime.and_then(|lt| lt.cleanup) {
-            let cctx = crate::lifetime::CleanupCtx {
-                state: aux.state.clone(),
-            };
-            run_reported(reporter.as_ref(), "cleanup", move || cleanup(&cctx));
-        }
-        aux.state = None;
-    }
-}
-
-/// Runs `f`; a panic goes to the domain's host reporter as `source` (R-failure@3).
-fn run_reported(reporter: Option<&crate::report::HostReporter>, source: &str, f: impl FnOnce()) {
-    if let Err(payload) = catch_unwind(AssertUnwindSafe(f)) {
-        crate::report::report(reporter, source, payload.as_ref());
-    }
-}
-
-/// The host reporter of the domain `graph` is.
-fn graph_reporter(graph: &RefCell<GraphCore>) -> Option<crate::report::HostReporter> {
-    graph.try_borrow().ok().and_then(|g| g.reporter.clone())
-}
-
-/// A cloneable handle over a node slot in a shared graph arena. The reentrant
-/// wave-engine methods live here; each manages its own short borrow scopes so calls
-/// into other nodes (or back into this one via `ctx.down`) are never made while a
-/// borrow is held.
-pub struct Core {
-    graph: Rc<RefCell<GraphCore>>,
-    id: NodeId,
-    generation: u64,
-    /// Kept outside the arena so `Core::clone` can run while `GraphCore` is borrowed.
-    refs: Rc<Cell<usize>>,
-    /// Public/user handles are counted. Internal arena callbacks may construct an
-    /// uncounted view for one synchronous dispatch to avoid refcount churn.
-    counted: bool,
-}
-
-impl Core {
-    fn from_parts(
-        graph: Rc<RefCell<GraphCore>>,
-        id: NodeId,
-        generation: u64,
-        refs: Rc<Cell<usize>>,
-    ) -> Self {
-        assert!(
-            refs.get() != 0,
-            "Core counted promotion rejected: node is externally dead"
-        );
-        refs.set(refs.get().checked_add(1).expect("Core refcount overflow"));
-        Self {
-            graph,
-            id,
-            generation,
-            refs,
-            counted: true,
-        }
-    }
-
-    fn from_borrowed_parts(
-        graph: Rc<RefCell<GraphCore>>,
-        id: NodeId,
-        generation: u64,
-        refs: Rc<Cell<usize>>,
-    ) -> Self {
-        Self {
-            graph,
-            id,
-            generation,
-            refs,
-            counted: false,
-        }
-    }
-
-    fn borrowed_view(&self) -> Self {
-        Self::from_borrowed_parts(
-            self.graph.clone(),
-            self.id,
-            self.generation,
-            self.refs.clone(),
-        )
-    }
-
-    fn key(&self) -> NodeKey {
-        NodeKey {
-            id: self.id,
-            generation: self.generation,
-        }
-    }
-
-    fn arena_node_key(&self) -> ArenaNodeKey {
-        ArenaNodeKey {
-            graph: Rc::as_ptr(&self.graph) as usize,
-            node: self.key(),
-        }
-    }
-
-    fn borrow(&self) -> Ref<'_, NodeTopologySlot> {
-        Ref::map(self.graph.borrow(), |g| g.get(self.key()))
-    }
-
-    fn with_inner_edges_mut<R>(
-        &self,
-        f: impl FnOnce(&mut NodeTopologySlot, &mut DepEdges) -> R,
-    ) -> R {
-        let mut g = self.graph.borrow_mut();
-        let slot = g.node_mut(self.key());
-        f(&mut slot.topology, &mut slot.edges)
-    }
-
-    fn with_inner_edges_aux_mut<R>(
-        &self,
-        f: impl FnOnce(&mut NodeTopologySlot, &mut DepEdges, &mut NodeAux) -> R,
-    ) -> R {
-        let mut g = self.graph.borrow_mut();
-        let slot = g.node_mut(self.key());
-        f(&mut slot.topology, &mut slot.edges, &mut slot.aux)
-    }
-
-    fn with_inner_edges<R>(&self, f: impl FnOnce(&NodeTopologySlot, &DepEdges) -> R) -> R {
-        let g = self.graph.borrow();
-        let slot = g.node(self.key());
-        f(&slot.topology, &slot.edges)
-    }
-
-    fn with_node_state_mut<R>(
-        &self,
-        f: impl FnOnce(
-            &mut NodeTopologySlot,
-            &mut NodeCallSlot,
-            &mut NodeConfigSlot,
-            &mut DepEdges,
-        ) -> R,
-    ) -> R {
-        let mut g = self.graph.borrow_mut();
-        let slot = g.node_mut(self.key());
-        f(
-            &mut slot.topology,
-            &mut slot.call,
-            &mut slot.config,
-            &mut slot.edges,
-        )
-    }
-
-    fn with_node_state_aux_mut<R>(
-        &self,
-        f: impl FnOnce(
-            &mut NodeTopologySlot,
-            &mut NodeCallSlot,
-            &mut NodeConfigSlot,
-            &mut DepEdges,
-            &mut NodeAux,
-        ) -> R,
-    ) -> R {
-        let mut g = self.graph.borrow_mut();
-        let slot = g.node_mut(self.key());
-        f(
-            &mut slot.topology,
-            &mut slot.call,
-            &mut slot.config,
-            &mut slot.edges,
-            &mut slot.aux,
-        )
-    }
-
-    fn with_call<R>(&self, f: impl FnOnce(&NodeCallSlot) -> R) -> R {
-        f(&self.graph.borrow().node(self.key()).call)
-    }
-
-    fn with_call_mut<R>(&self, f: impl FnOnce(&mut NodeCallSlot) -> R) -> R {
-        f(&mut self.graph.borrow_mut().node_mut(self.key()).call)
-    }
-
-    fn with_config<R>(&self, f: impl FnOnce(&NodeConfigSlot) -> R) -> R {
-        f(&self.graph.borrow().node(self.key()).config)
-    }
-
-    fn with_aux<R>(&self, f: impl FnOnce(&NodeAux) -> R) -> R {
-        f(&self.graph.borrow().node(self.key()).aux)
-    }
-
-    fn with_aux_mut<R>(&self, f: impl FnOnce(&mut NodeAux) -> R) -> R {
-        f(&mut self.graph.borrow_mut().node_mut(self.key()).aux)
-    }
-
-    fn downgrade(&self) -> CoreWeak {
-        CoreWeak {
-            graph: Rc::downgrade(&self.graph),
-            key: self.key(),
-            refs: Rc::downgrade(&self.refs),
-        }
-    }
-}
-
-impl Clone for Core {
-    fn clone(&self) -> Self {
-        Self::from_parts(
-            self.graph.clone(),
-            self.id,
-            self.generation,
-            self.refs.clone(),
-        )
-    }
-}
-
-impl Drop for Core {
-    fn drop(&mut self) {
-        if !self.counted {
-            return;
-        }
-        let refs = self.refs.get();
-        if refs > 1 {
-            self.refs.set(refs - 1);
-            return;
-        }
-        if refs == 0 {
-            return;
-        }
-        self.refs.set(0);
-        free_slot_if_unreferenced(&self.graph, self.key(), &self.refs);
-    }
-}
-
-fn free_slot_if_unreferenced(graph_ref: &Rc<RefCell<GraphCore>>, key: NodeKey, refs: &Cell<usize>) {
-    if refs.get() != 0 {
-        return;
-    }
-    let slot = {
-        let mut graph = graph_ref.borrow_mut();
-        if graph.pin_count(key) != 0 {
-            return;
-        }
-        let Some(slot) = graph.take_live(key) else {
-            return;
-        };
-        slot
-    };
-    free_taken_slot(graph_ref, key, slot);
-}
-
-/// Closes a node taken out of the arena (R-lifetime@2) and returns its entry to the
-/// free list, also when the close panics.
-fn free_taken_slot(graph_ref: &Rc<RefCell<GraphCore>>, key: NodeKey, mut slot: NodeSlot) {
-    struct FreeSlotOnDrop<'a>(&'a Rc<RefCell<GraphCore>>, usize);
-    impl Drop for FreeSlotOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.borrow_mut().free.push(self.1);
-        }
-    }
-    let free_slot = FreeSlotOnDrop(graph_ref, key.id.0);
-    unregister_backend_state_contributor_key((
-        Rc::as_ptr(graph_ref) as usize,
-        key.id.0,
-        key.generation,
-    ));
-    slot.cleanup_before_free(graph_reporter(graph_ref));
-    drop(free_slot);
-    // The freed node's parts hold handles to its dependencies, whose own frees would
-    // nest one level per node: they are dropped by one loop instead, so a long chain
-    // frees with a constant stack depth.
-    drop_later(Box::new(slot));
-}
-
-thread_local! {
-    /// Freed nodes' parts waiting to be dropped, and whether the loop that drops them
-    /// is running.
-    static DROPS: RefCell<Vec<Box<dyn std::any::Any>>> = const { RefCell::new(Vec::new()) };
-    static DROPPING: Cell<bool> = const { Cell::new(false) };
-}
-
-fn drop_later(parts: Box<dyn std::any::Any>) {
-    DROPS.with(|drops| drops.borrow_mut().push(parts));
-    if DROPPING.with(Cell::get) {
-        return;
-    }
-    DROPPING.with(|dropping| dropping.set(true));
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            DROPPING.with(|dropping| dropping.set(false));
-        }
-    }
-    let _reset = Reset;
-    while let Some(parts) = DROPS.with(|drops| drops.borrow_mut().pop()) {
-        drop(parts);
-    }
-}
-
-struct ArenaNodePin {
-    arena_key: ArenaNodeKey,
-    graph: Rc<RefCell<GraphCore>>,
-    refs: Rc<Cell<usize>>,
-}
-
-impl ArenaNodePin {
-    pub(crate) fn from_core(core: &Core) -> Option<Self> {
-        {
-            let mut graph = core.graph.borrow_mut();
-            if !graph.pin_live_key(core.key()) {
-                return None;
-            }
-        }
-        Some(Self {
-            arena_key: core.arena_node_key(),
-            graph: core.graph.clone(),
-            refs: core.refs.clone(),
-        })
-    }
-
-    fn borrowed_core(&self) -> Option<Core> {
-        if !self.graph.borrow().is_live_key(self.arena_key.node) {
-            return None;
-        }
-        Some(Core::from_borrowed_parts(
-            self.graph.clone(),
-            self.arena_key.node.id,
-            self.arena_key.node.generation,
-            self.refs.clone(),
-        ))
-    }
-
-    fn reset_wave_flags(&self) {
-        let mut g = self.graph.borrow_mut();
-        if !g.is_live_key(self.arena_key.node) {
-            return;
-        }
-        let (n, e) = g.get_node_and_edges_mut(self.arena_key.node);
-        reset_wave_flags_inner(n, e);
-    }
-}
-
-impl Drop for ArenaNodePin {
-    fn drop(&mut self) {
-        self.graph.borrow_mut().release_pin(self.arena_key.node);
-        free_slot_if_unreferenced(&self.graph, self.arena_key.node, &self.refs);
-    }
-}
-
-pub(crate) struct BatchTarget {
-    pin: ArenaNodePin,
-}
-
-impl BatchTarget {
-    pub(crate) fn from_core(core: &Core) -> Option<Self> {
-        Some(Self {
-            pin: ArenaNodePin::from_core(core)?,
-        })
-    }
-
-    pub(crate) fn matches(&self, core: &Core) -> bool {
-        self.pin.arena_key == core.arena_node_key()
-    }
-
-    pub(crate) fn borrowed_core(&self) -> Option<Core> {
-        self.pin.borrowed_core()
-    }
-}
-
-/// Commits a batch as one wave (R-request-order): every staged node applies its one
-/// accumulated array, every source's cone is marked pending, and only then is anything
-/// delivered, so a fan-in over several staged sources runs once.
-pub(crate) fn commit_batched_waves(entries: Vec<(&BatchTarget, Wave<AnyValue>)>) {
-    let staged: Vec<(Core, Wave<AnyValue>)> = entries
-        .into_iter()
-        .filter_map(|(target, wave)| target.borrowed_core().map(|core| (core, wave)))
-        .collect();
-    // A borrowed view: the batch target pins keep the slots live even when every
-    // public handle has been dropped (DR-8/B54).
-    let Some(owner) = staged.first().map(|(core, _)| core.borrowed_view()) else {
-        return;
-    };
-    with_wave_owner(
-        &owner,
-        || {
-            let mut applied = Vec::with_capacity(staged.len());
-            for (core, wave) in staged {
-                if core.with_inner_edges(|_, e| e.value.terminal) {
-                    continue;
-                }
-                wave_register(&core);
-                let out = core.apply_out(prepare_output(wave));
-                applied.push((core, out));
-            }
-            for (core, out) in &applied {
-                if out.iter().flatten().any(Message::is_settling) {
-                    core.mark_as_source();
-                }
-            }
-            for (core, out) in applied {
-                core.deliver_out(out);
-            }
-        },
-        || {},
-    );
-}
-
-#[derive(Clone)]
-struct CoreWeak {
-    graph: Weak<RefCell<GraphCore>>,
-    key: NodeKey,
-    refs: Weak<Cell<usize>>,
-}
-
-impl CoreWeak {
-    #[cfg(test)]
-    #[allow(dead_code)] // kept for pin/refcount probes
-    fn counted_core(&self) -> Option<Core> {
-        let graph = self.graph.upgrade()?;
-        let refs = self.refs.upgrade()?;
-        if refs.get() == 0 {
-            return None;
-        }
-        if !graph.borrow().is_live_key(self.key) {
-            return None;
-        }
-        Some(Core::from_parts(
-            graph,
-            self.key.id,
-            self.key.generation,
-            refs,
-        ))
-    }
-
-    #[cfg(test)]
-    fn borrowed_core(&self) -> Option<Core> {
-        let graph = self.graph.upgrade()?;
-        let refs = self.refs.upgrade()?;
-        let can_borrow = {
-            let g = graph.borrow();
-            g.is_live_key(self.key) && (refs.get() != 0 || g.pin_count(self.key) != 0)
-        };
-        if !can_borrow {
-            return None;
-        }
-        Some(Core::from_borrowed_parts(
-            graph,
-            self.key.id,
-            self.key.generation,
-            refs,
-        ))
-    }
-
-    fn pinned_borrowed_core(&self) -> Option<(ArenaNodePin, Core)> {
-        let graph = self.graph.upgrade()?;
-        let refs = self.refs.upgrade()?;
-        let arena_key = ArenaNodeKey {
-            graph: Rc::as_ptr(&graph) as usize,
-            node: self.key,
-        };
-        {
-            let mut g = graph.borrow_mut();
-            if !g.pin_live_key(self.key) {
-                return None;
-            }
-        }
-        let pin = ArenaNodePin {
-            arena_key,
-            graph,
-            refs,
-        };
-        let core = pin.borrowed_core()?;
-        Some((pin, core))
-    }
-
-    fn receive_from_dep(&self, idx: usize, msgs: &[Msg]) {
-        // DR-8/B54 receive policy: during a wave, pin through the wave's touched set and
-        // run through a borrowed arena view; outside a wave, pin first.
-        let Some(graph) = self.graph.upgrade() else {
-            return;
-        };
-        let d = graph_domain(&graph);
-        if wave_in_flight(&d) {
-            let Some(refs) = self.refs.upgrade() else {
-                return;
-            };
-            let arena_key = ArenaNodeKey {
-                graph: Rc::as_ptr(&graph) as usize,
-                node: self.key,
-            };
-            let registered = with_wave(&d, |w| {
-                let mut wave = w.borrow_mut();
-                let Some(scope) = wave.as_mut() else {
-                    return false;
-                };
-                scope.pin_once(arena_key, &graph, &refs)
-            });
-            if !registered {
-                return;
-            }
-            let can_apply = {
-                let g = graph.borrow();
-                g.is_live_key(self.key) && (refs.get() != 0 || g.pin_count(self.key) != 0)
-            };
-            if !can_apply {
-                return;
-            }
-            let core = Core::from_borrowed_parts(graph, self.key.id, self.key.generation, refs);
-            core.receive_from_dep_registered(idx, msgs);
-            return;
-        }
-        if let Some((_pin, core)) = self.pinned_borrowed_core() {
-            core.receive_from_dep_registered(idx, msgs);
-        }
-    }
-}
-
-struct DeferredNodeAction {
-    arena_key: ArenaNodeKey,
-    weak: CoreWeak,
-}
-
-impl DeferredNodeAction {
-    fn from_core(core: &Core) -> Self {
-        Self {
-            arena_key: core.arena_node_key(),
-            weak: core.downgrade(),
-        }
-    }
-
-    fn matches(&self, core: &Core) -> bool {
-        self.arena_key == core.arena_node_key()
-    }
-
-    fn pinned_borrowed_core(&self) -> Option<(ArenaNodePin, Core)> {
-        self.weak.pinned_borrowed_core()
-    }
-
-    fn with_live_edges_mut<R>(&self, f: impl FnOnce(&mut DepEdges) -> R) -> Option<R> {
-        let graph = self.weak.graph.upgrade()?;
-        let refs = self.weak.refs.upgrade()?;
-        let mut g = graph.borrow_mut();
-        if !g.is_live_key(self.weak.key) || (refs.get() == 0 && g.pin_count(self.weak.key) == 0) {
-            return None;
-        }
-        let (_n, e) = g.get_node_and_edges_mut(self.weak.key);
-        Some(f(e))
-    }
-}
-
-/// A node whose settlement waits until the current delivery has reached every
-/// subscriber, so it settles once on everything its dependencies sent.
-struct DeferredDeliveryAction {
-    target: DeferredNodeAction,
-}
-
-impl DeferredDeliveryAction {
-    fn from_core(core: &Core) -> Self {
-        Self {
-            target: DeferredNodeAction::from_core(core),
-        }
-    }
-
-    fn matches(&self, core: &Core) -> bool {
-        self.target.matches(core)
-    }
-
-    fn core_for_drain(&self) -> Option<(ArenaNodePin, Core)> {
-        self.target.pinned_borrowed_core()
-    }
-
-    fn apply(&self) {
-        let Some((_pin, node)) = self.core_for_drain() else {
-            return;
-        };
-        if node.with_inner_edges(|_, e| e.value.terminal) {
-            return;
-        }
-        node.settle();
-    }
-}
-
-/// Reset `inside_run_wave` on scope exit — including unwind, so a panicking function
-/// leaves the flag clean per frame (mirrors TS's try/finally around
-/// `dispatcher.invoke`). The *other* stale wave-flags an unwinding panic leaves on
-/// the source / intermediate frames (`emitted_dirty` / `dep_batch` / `dep_dirty` /
-/// `pending`) are cleaned at the wave-owner catch via the [`WaveScope`] touched-set
-/// (closes B25) — this guard only owns `inside_run_wave`.
-struct WaveGuard(DeferredNodeAction);
-impl Drop for WaveGuard {
-    fn drop(&mut self) {
-        let _ = self.0.with_live_edges_mut(|e| {
-            e.wave.inside_run_wave = false;
-        });
-    }
-}
-
-/// Clear `in_dep_mutation` on scope exit — including a panic unwind during a rewire
-/// (QA-F1). A user fn can panic mid-rewire (an added dep's activation fn, or a removed
-/// dep's activation); the wave-owner catch's wave-flag reset does NOT
-/// cover `in_dep_mutation` (and may not include the rewiring node in its touched-set), so
-/// without this RAII a caught rewire panic would wedge the node forever (every future
-/// recompute deferred + every future rewire rejected as reentrant). Mirrors the TS arm's
-/// `try { … } finally { _inDepMutation = false }`. `rewire_run_pending` needs no unwind
-/// reset — it is reread/cleared at the start of the next `rewire` and has no other consumer.
-struct DepMutationGuard(DeferredNodeAction);
-impl Drop for DepMutationGuard {
-    fn drop(&mut self) {
-        let _ = self.0.with_live_edges_mut(|e| {
-            e.wave.in_dep_mutation = false;
-        });
-    }
-}
-
-/// The D30 catch boundary + B25 whole-cascade recovery (per-language impl, D24 —
-/// the Rust analogue of TS's graph-layer value-fn `try/catch`; Rust has no graph
-/// layer yet, so the catch lives at the substrate wave-owner).
-///
-/// A `panic!` is the Rust analogue of a value-level `throw` (the fn signature is
-/// `Fn(&Ctx) -> ()` — no `Result` channel; a throw is an *unwind*, not a graceful
-/// return). The **outermost** public mutating entry (`subscribe` / `down` /
-/// `up` / `set`) becomes the wave OWNER: it installs a scope, runs the cascade under
-/// `catch_unwind`, and on a caught panic resets every participating node's transient
-/// wave-flags before emitting `[[ERROR,e]]` from the
-/// `blamed` node. Nested re-entrant calls see the active scope and just run.
-///
-/// `blamed` is the innermost node whose fn actually ran (recorded right before
-/// `invoke`) — the catch nearest the throw. Falls back to the wave `owner` if no fn
-/// ran. When the outermost owner's wave ends, it drains the boundary tasks and then
-/// the queued requests (R-request-order@2).
-struct WaveScope {
-    /// Process-local wave id used to mark arena nodes once per wave without a
-    /// per-touch hash lookup (DR-8/B54 owner-execution hot path).
-    wave_id: u64,
-    /// Every node that mutated a transient wave-flag this wave. DR-8/B54: these are
-    /// arena pins keyed by (graph, node id, generation), not counted Core clones.
-    touched: Vec<ArenaNodePin>,
-    /// Innermost node whose fn ran before the panic (the ERROR-bearing node).
-    ///
-    /// DR-8/B54: blame is a generation-keyed arena reference on the hot path. The
-    /// node is already pinned by `touched` because `run_wave` registers before
-    /// invoking the fn; the cold panic path reconstructs the counted handle from
-    /// that pin when it needs to emit ERROR.
-    blamed: Option<ArenaNodeKey>,
-}
-
-impl WaveScope {
-    fn pin_once(
-        &mut self,
-        arena_key: ArenaNodeKey,
-        graph: &Rc<RefCell<GraphCore>>,
-        refs: &Rc<Cell<usize>>,
-    ) -> bool {
-        {
-            let mut g = graph.borrow_mut();
-            if !g.is_live_key(arena_key.node) {
-                return false;
-            }
-            let entry = g
-                .entry_mut(arena_key.node)
-                .expect("Core points at a live GraphCore entry");
-            if entry.touched_wave == self.wave_id {
-                return true;
-            }
-            entry.pins = entry
-                .pins
-                .checked_add(1)
-                .expect("GraphCore pin count overflow");
-            entry.touched_wave = self.wave_id;
-        }
-        self.touched.push(ArenaNodePin {
-            arena_key,
-            graph: graph.clone(),
-            refs: refs.clone(),
-        });
-        true
-    }
-}
-
-thread_local! {
-    // Id counters only: the wave and delivery state itself is the domain's.
-    static NEXT_WAVE_SCOPE_ID: Cell<u64> = const { Cell::new(1) };
-    static NEXT_DELIVERY_ID: Cell<u64> = const { Cell::new(1) };
-}
-
-/// `true` while a wave of domain `d` is in flight (a scope is installed).
-fn wave_in_flight(d: &Domain) -> bool {
-    d.wave.borrow().is_some()
-}
-
-fn next_wave_scope_id() -> u64 {
-    NEXT_WAVE_SCOPE_ID.with(|next| {
-        let id = next.get();
-        next.set(id.checked_add(1).expect("wave scope id overflow"));
-        id
-    })
-}
-
-/// Register a node as a wave participant (for the B25 touched-set reset). No-op if
-/// no wave is in flight (e.g. a `cache` read outside any wave).
-fn wave_register(core: &Core) {
-    with_wave(&core.domain(), |w| {
-        if let Some(scope) = w.borrow_mut().as_mut() {
-            let _ = scope.pin_once(core.arena_node_key(), &core.graph, &core.refs);
-        }
-    });
-}
-
-/// Downstream delivery depth of domain `d`. A dep may receive multiple DATA messages
-/// before its pending mark is cleared; the fn must see the full batch once, not run
-/// once per DATA occurrence.
-fn delivery_in_flight(d: &Domain) -> bool {
-    d.delivery_depth.get() > 0
-}
-
-fn defer_settle_until_delivery_boundary(core: &Core) {
-    let d = core.domain();
-    let mut actions = d.deferred_delivery.borrow_mut();
-    if !actions.iter().any(|action| action.matches(core)) {
-        actions.push(DeferredDeliveryAction::from_core(core));
-    }
-}
-
-struct DeliveryGuard {
-    active: bool,
-    prev_id: u64,
-    domain: DomainRef,
-}
-
-impl DeliveryGuard {
-    fn enter(domain: &DomainRef) -> Self {
-        let prev_id = domain.current_delivery_id.get();
-        let id = NEXT_DELIVERY_ID.with(|next| {
-            let id = next.get();
-            next.set(id.wrapping_add(1).max(1));
-            id
-        });
-        domain.current_delivery_id.set(id);
-        domain.delivery_depth.set(domain.delivery_depth.get() + 1);
-        Self {
-            active: true,
-            prev_id,
-            domain: domain.clone(),
-        }
-    }
-
-    fn finish(mut self) {
-        self.active = false;
-        let d = &self.domain;
-        d.current_delivery_id.set(self.prev_id);
-        let current = d.delivery_depth.get();
-        debug_assert!(current > 0);
-        d.delivery_depth.set(current - 1);
-        if current == 1 {
-            drain_deferred_runs(d);
-        }
-    }
-}
-
-impl Drop for DeliveryGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let d = &self.domain;
-            d.current_delivery_id.set(self.prev_id);
-            let current = d.delivery_depth.get();
-            if current > 0 {
-                d.delivery_depth.set(current - 1);
-            }
-            if !std::thread::panicking() && !delivery_in_flight(d) {
-                drain_deferred_runs(d);
-            }
-        }
-    }
-}
-
-fn with_delivery_scope(domain: &DomainRef, body: impl FnOnce()) {
-    let guard = DeliveryGuard::enter(domain);
-    body();
-    guard.finish();
-}
-
-/// Runs the settles deferred to the delivery boundary. One loop serves the domain: a
-/// delivery that ends while it runs leaves its settles to it, and the settles a step
-/// adds run before the rest of the batch, with a constant stack depth however long
-/// the chain.
-fn drain_deferred_runs(d: &Domain) {
-    if d.settling.get() {
-        return;
-    }
-    d.settling.set(true);
-    let _reset = ResetCell(&d.settling);
-    let mut pending: VecDeque<DeferredDeliveryAction> =
-        std::mem::take(&mut *d.deferred_delivery.borrow_mut()).into();
-    while let Some(action) = pending.pop_front() {
-        action.apply();
-        let added = std::mem::take(&mut *d.deferred_delivery.borrow_mut());
-        for action in added.into_iter().rev() {
-            pending.push_front(action);
-        }
-    }
-}
-
-/// Clears a domain flag when its loop ends, a panic included.
-struct ResetCell<'a>(&'a Cell<bool>);
-
-impl Drop for ResetCell<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
-}
-
-fn clear_deferred_delivery_actions(d: &Domain) {
-    d.deferred_delivery.borrow_mut().clear();
-}
-
-/// Record the node whose fn is about to run — the ERROR-bearing node on a panic.
-fn wave_set_blamed(core: &Core) {
-    with_wave(&core.domain(), |w| {
-        if let Some(scope) = w.borrow_mut().as_mut() {
-            scope.blamed = Some(core.arena_node_key());
-        }
-    });
-}
-
-/// Turn a caught panic payload into the untyped `GraphError` (D31).
-fn panic_to_error(payload: Box<dyn std::any::Any + Send>) -> GraphError {
-    let msg = payload
-        .downcast_ref::<&str>()
-        .map(|s| (*s).to_owned())
-        .or_else(|| payload.downcast_ref::<String>().cloned())
-        .unwrap_or_else(|| "node fn panicked".to_owned());
-    msg.into()
-}
-
-/// True while a wave of domain `d` is being delivered.
-pub(crate) fn in_wave(d: &Domain) -> bool {
-    wave_in_flight(d)
-}
-
-/// Subscribes `sink` to `core` now, under a wave owner.
-fn subscribe_now(core: &Core, sink: Sink, kind: SubscriberKind) -> Unsub {
-    // Record the subscriber id before activation so the error path hands back a real
-    // unsubscribe instead of leaking the just-registered sink (no orphaned sink).
-    let id_cell: Rc<Cell<Option<u64>>> = Rc::new(Cell::new(None));
-    let body_cell = id_cell.clone();
-    with_wave_owner(
-        core,
-        || core.subscribe_recording_id_with_kind(sink, kind, &body_cell),
-        move || match id_cell.get() {
-            Some(id) => {
-                let err_core = core.clone();
-                Box::new(move || err_core.unsubscribe(id)) as Unsub
-            }
-            None => Box::new(|| {}) as Unsub,
-        },
-    )
-}
-
-/// A host unsubscribe: during a wave it is a request that runs after the wave.
-fn requested_unsubscribe(domain: &Core, unsub: Unsub) -> Unsub {
-    // Only the domain's reporter is needed: a weak arena handle, so the handle holds
-    // no counted node reference.
-    let domain = Rc::downgrade(&domain.graph);
-    Box::new(move || match domain.upgrade() {
-        Some(graph) => request_reporting(&graph_domain(&graph), graph_reporter(&graph), unsub),
-        None => unsub(),
-    })
-}
-
-/// A subscription asked for during a wave, before its request has run.
-enum QueuedSubscription {
-    Waiting,
-    Cancelled,
-    Active(Unsub),
-}
-
-/// A queued request and the reporter of the domain it was made for.
-pub(crate) type QueuedRequest = (Option<crate::report::HostReporter>, Box<dyn FnOnce()>);
-
-/// Runs `request` for `domain` now between waves, or queues it until the current
-/// wave ends (R-request-order@2). Each queued request runs as its own wave, in order;
-/// its panic goes to its domain's reporter.
-pub(crate) fn request(domain: &Core, request: impl FnOnce() + 'static) {
-    request_reporting(&domain.domain(), domain.reporter(), request);
-}
-
-/// [`request`] with the reporter given directly (a batch commit's first target's).
-pub(crate) fn request_reporting(
-    d: &Domain,
-    reporter: Option<crate::report::HostReporter>,
-    request: impl FnOnce() + 'static,
-) {
-    // Inside the domain's batch body a request waits for the commit
-    // (R-request-order@2); another domain's wave or batch never holds it
-    // (R-graph-domain@3).
-    if wave_in_flight(d) || crate::batch::collecting_batch(d) {
-        d.requests
-            .borrow_mut()
-            .push_back((reporter, Box::new(request)));
-    } else {
-        request();
-    }
-}
-
-/// Runs the queued requests in order; a request queued while one runs joins the end.
-/// A request's panic has no caller left, so it goes to the host reporter.
-/// How many requests are queued now, for [`drop_requests_after`].
-pub(crate) fn request_mark(d: &Domain) -> usize {
-    d.requests.borrow().len()
-}
-
-/// Takes the requests queued after `mark`: a batch body's requests, which run after
-/// its commit, or are dropped when the body throws (R-request-order@2).
-pub(crate) fn take_requests_after(d: &Domain, mark: usize) -> Vec<QueuedRequest> {
-    let mut q = d.requests.borrow_mut();
-    let keep = mark.min(q.len());
-    q.drain(keep..).collect()
-}
-
-/// Drops the requests queued after `mark`: a batch body that throws drops its
-/// requests (R-request-order@2).
-pub(crate) fn drop_requests_after(d: &Domain, mark: usize) {
-    drop(take_requests_after(d, mark));
-}
-
-/// Runs one request taken from the queue; its panic goes to the host reporter.
-pub(crate) fn run_queued_request((reporter, request): QueuedRequest) {
-    run_reported(reporter.as_ref(), "queued request", request);
-}
-
-pub(crate) fn drain_requests(d: &DomainRef) {
-    if d.draining.get() {
-        return;
-    }
-    struct Draining(DomainRef);
-    impl Drop for Draining {
-        fn drop(&mut self) {
-            self.0.draining.set(false);
-        }
-    }
-    d.draining.set(true);
-    let _draining = Draining(d.clone());
-    loop {
-        let next = d.requests.borrow_mut().pop_front();
-        let Some(next) = next else { break };
-        run_queued_request(next);
-    }
-}
-
-/// Run `body` as a wave, with `owner` the wave-owner if no wave is yet in flight.
-/// The outermost caller installs a [`WaveScope`] + `catch_unwind`; on a caught
-/// panic it resets every touched node's wave-flags (B25) and emits `[[ERROR,e]]`
-/// from the blamed cycle node (D30), then returns `on_error()`. Nested calls (kernel-internal
-/// work inside the cascade) just run `body` — the outer owner owns the single catch;
-/// host requests made during the wave are queued instead (R-request-order@2).
-fn with_wave_owner<R>(owner: &Core, body: impl FnOnce() -> R, on_error: impl FnOnce() -> R) -> R {
-    let d = owner.domain();
-    if wave_in_flight(&d) {
-        return body();
-    }
-    with_wave(&d, |w| {
-        *w.borrow_mut() = Some(WaveScope {
-            wave_id: next_wave_scope_id(),
-            touched: Vec::new(),
-            blamed: None,
-        });
-    });
-    let result = catch_unwind(AssertUnwindSafe(body));
-    let mut scope = d
-        .wave
-        .borrow_mut()
-        .take()
-        .expect("wave owner installed a scope");
-    let ret = match result {
-        Ok(r) => r,
-        Err(payload) => {
-            // The scope is taken (we are outside the wave again). Recover every node
-            // the aborted wave corrupted (B25).
-            for n in &scope.touched {
-                n.reset_wave_flags();
-            }
-            // Delivery-boundary run/settle queues are wave-local. If the delivery
-            // aborted before its guard could drain them, carrying those actions into a
-            // later unrelated wave would resurrect stale dep projections after B25 has
-            // already reset the touched nodes.
-            clear_deferred_delivery_actions(&d);
-            // A failure surfaces as ERROR on a node ON the failure path (D30) — a
-            // fresh terminal wave.
-            let blamed = scope
-                .blamed
-                .and_then(|key| {
-                    scope
-                        .touched
-                        .iter()
-                        .find(|n| n.arena_key == key)
-                        .and_then(ArenaNodePin::borrowed_core)
-                })
-                .unwrap_or_else(|| owner.borrowed_view());
-            let err = panic_to_error(payload);
-            // The recovery ERROR emit runs OUTSIDE any catch (the scope is taken). A
-            // user subscriber sink that itself panics while handling this ERROR must not
-            // escape the public API / fault the recovery — the node is going terminal
-            // anyway. Swallow a sink-panic here (delivery may be partial; acceptable for
-            // a node being torn down).
-            let _ = catch_unwind(AssertUnwindSafe(move || {
-                blamed.down(vec![Message::Error(err)]);
-            }));
-            clear_deferred_delivery_actions(&d);
-            on_error()
-        }
-    };
-    drop(std::mem::take(&mut scope.touched));
-    // The wave has ended: the requests made during it run, each as a wave of its own
-    // (R-request-order@2). An open batch frame holds them until its commit.
-    if !batch_frame_open(&d) {
-        drain_requests(&d);
-    }
-    ret
-}
-
-impl Core {
-    pub(crate) fn graph_id(&self) -> String {
-        let mut graph = self.graph.borrow_mut();
-        if let Some(id) = &graph.node(self.key()).topology.registered_id {
-            return id.clone();
-        }
-        let factory = graph
-            .node(self.key())
-            .call
-            .factory
-            .as_deref()
-            .unwrap_or("node");
-        let base = format!("~{factory}#{}-{}", self.id.0, self.generation);
-        let mut id = base.clone();
-        let mut suffix = 1;
-        while !graph.node_ids.insert(id.clone()) {
-            id = format!("{base}~{suffix}");
-            suffix += 1;
-        }
-        graph.node_mut(self.key()).topology.registered_id = Some(id.clone());
-        id
-    }
-
-    pub(crate) fn set_graph_id(&self, id: String) {
-        let mut graph = self.graph.borrow_mut();
-        if graph.node(self.key()).topology.registered_id.as_ref() != Some(&id) {
-            assert!(
-                graph.node_ids.insert(id.clone()),
-                "duplicate graph node id '{id}'"
-            );
-            let old = graph
-                .node_mut(self.key())
-                .topology
-                .registered_id
-                .replace(id);
-            if let Some(old) = old {
-                graph.node_ids.remove(&old);
-            }
-        }
-        // Explicit graph registrations retain their D122 reservation after release;
-        // generated inner-node IDs are released with their arena slot.
-        graph.node_mut(self.key()).topology.id_reserved = true;
-    }
-
-    /// True when both handles name the same node (same graph arena, id and slot
-    /// generation).
-    #[must_use]
-    pub fn ptr_eq(&self, other: &Core) -> bool {
-        Rc::ptr_eq(&self.graph, &other.graph)
-            && self.id == other.id
-            && self.generation == other.generation
-    }
-
-    pub(crate) fn same_graph(&self, other: &Core) -> bool {
-        Rc::ptr_eq(&self.graph, &other.graph)
-    }
-
-    pub(crate) fn same_graph_arena(&self, arena: &GraphArena) -> bool {
-        Rc::ptr_eq(&self.graph, &arena.0)
-    }
-
-    pub(crate) fn arena(&self) -> GraphArena {
-        GraphArena(self.graph.clone())
-    }
-
-    pub(crate) fn dispatcher(&self) -> Dispatcher {
-        self.with_call(|c| c.dispatcher.clone())
-    }
-
-    pub(crate) fn deps(&self) -> Vec<Core> {
-        self.borrow().deps.clone()
-    }
-
-    pub(crate) fn set_topology_deps_changed_observer(&self, observer: TopologyDepsChangedObserver) {
-        self.with_node_state_mut(|n, _c, _cfg, _e| {
-            n.topology_deps_changed = Some(observer);
-        });
-    }
-
-    fn notify_topology_deps_changed(&self, old_deps: &[Core], new_deps: &[Core]) {
-        let observer = self.with_inner_edges(|n, _e| n.topology_deps_changed.clone());
-        if let Some(observer) = observer {
-            observer(old_deps, new_deps);
-        }
-    }
-
-    pub(crate) fn cache_any(&self) -> Option<AnyValue> {
-        self.with_inner_edges(|_n, e| e.value.cache.clone())
-    }
-
-    /// Derived from what the node holds (R-node); never stored.
-    pub(crate) fn status(&self) -> Status {
-        let (cache, output) = self.with_inner_edges(|_n, e| {
-            let cache = if !e.value.has_data {
-                CacheStatus::Empty
-            } else if e.wave.pending || e.state.pending > 0 {
-                CacheStatus::Stale
-            } else {
-                CacheStatus::Ready
-            };
-            let output = match &e.value.ended {
-                None => OutputStatus::Open,
-                Some(DepTerminal::Complete) => OutputStatus::Completed,
-                Some(DepTerminal::Error(_)) => OutputStatus::Errored,
-            };
-            (cache, output)
-        });
-        let lifecycle = self.with_aux(|a| {
-            if a.closing {
-                Lifecycle::Closing
-            } else if a.activated {
-                Lifecycle::Active
-            } else {
-                Lifecycle::Inactive
-            }
-        });
-        Status {
-            cache,
-            output,
-            lifecycle,
-        }
-    }
-
-    pub(crate) fn handle(&self) -> Option<Handle> {
-        self.with_call(|c| c.handle)
-    }
-
-    pub(crate) fn runtime_is_quiescent_for_release(&self) -> bool {
-        let d = self.domain();
-        if wave_in_flight(&d) || delivery_in_flight(&d) {
-            return false;
-        }
-        let g = self.graph.borrow();
-        let key = self.key();
-        if !g.is_live_key(key) {
-            return true;
-        }
-        if g.pin_count(key) != 0 {
-            return false;
-        }
-        let e = &g.node(key).edges;
-        e.state.pending == 0
-            && !e.wave.inside_run_wave
-            && !e.wave.in_dep_mutation
-            && !e.wave.pending
-    }
-
-    pub(crate) fn is_quiescent_for_release(&self) -> bool {
-        self.runtime_is_quiescent_for_release() && self.subscriber_count() == 0
-    }
-
-    pub(crate) fn release_runtime_for_graph(&self) -> bool {
-        if !self.is_quiescent_for_release() {
-            return false;
-        }
-        let key = self.key();
-        let slot = {
-            let mut graph = self.graph.borrow_mut();
-            if graph.pin_count(key) != 0 {
-                return false;
-            }
-            let Some(slot) = graph.take_live(key) else {
-                self.refs.set(0);
-                return true;
-            };
-            slot
-        };
-        self.refs.set(0);
-        free_taken_slot(&self.graph, key, slot);
-        true
-    }
-
-    pub(crate) fn checkpoint_policies(&self) -> (bool, Policy, Policy, Policy) {
-        self.with_config(|c| (c.quiet, c.complete, c.error, c.invalidate))
-    }
-
-    pub(crate) fn restore_policies(
-        &self,
-        quiet: bool,
-        complete: Policy,
-        error: Policy,
-        invalidate: Policy,
-    ) {
-        self.with_node_state_aux_mut(|_, _, cfg, _, _| {
-            cfg.quiet = quiet;
-            cfg.complete = complete;
-            cfg.error = error;
-            cfg.invalidate = invalidate;
-        });
-    }
-
-    pub(crate) fn checkpoint_runtime(&self) -> NodeCheckpointRuntime {
-        let is_state = self.is_state();
-        self.with_inner_edges_aux_mut(|n, e, a| {
-            let declared = n.declared.clone();
-            let changed =
-                |deps: &[Core]| (!same_ordered_deps(deps, &declared)).then(|| deps.to_vec());
-            let mut out = NodeCheckpointRuntime {
-                is_state,
-                values: e.value.values.clone(),
-                ended: e.value.ended.clone(),
-                private_state: None,
-                received: None,
-                seed_note: None,
-                declared: declared.clone(),
-                lifetime_deps: None,
-            };
-            if is_state {
-                return out;
-            }
-            if let Some(seed) = &a.seed {
-                // Restored and not activated since: the seed is the saved state.
-                out.private_state = seed.private_state.clone();
-                out.seed_note = seed.note.clone();
-                out.lifetime_deps = seed.lifetime_deps.clone();
-            } else if a.lifetime.is_some() {
-                out.private_state = a.state.clone();
-                out.received = Some(
-                    e.state
-                        .inputs
-                        .iter()
-                        .map(|input| SeedInput {
-                            values: input.last_values.clone(),
-                            ended: input.ended.clone(),
-                        })
-                        .collect(),
-                );
-                out.lifetime_deps = changed(&n.deps);
-            } else if e.value.ended.is_none() {
-                // A computed node without a lifetime holds nothing.
-                out.values.clear();
-            }
-            out
-        })
-    }
-
-    /// Gives a restored node its saved state (R-checkpoint): a state its values and
-    /// terminal; a computed node its values and terminal, and, unless it has ended,
-    /// a seed its first activation consumes.
-    pub(crate) fn restore_seed(&self, seed: NodeSeed) {
-        let is_state = self.is_state();
-        self.with_inner_edges_aux_mut(|_n, e, a| {
-            e.value.cache = seed.values.last().cloned();
-            e.value.has_data = !seed.values.is_empty();
-            e.value.values = seed.values;
-            e.value.terminal = seed.ended.is_some();
-            e.value.ended = seed.ended.clone();
-            let holds_any =
-                seed.private_state.is_some() || seed.lifetime_deps.is_some() || seed.note.is_some();
-            if !is_state && seed.ended.is_none() && holds_any {
-                a.seed = Some(NodeSeedRuntime {
-                    private_state: seed.private_state,
-                    lifetime_deps: seed.lifetime_deps,
-                    note: seed.note,
-                });
-            }
-        });
-    }
-
-    pub(crate) fn local_async_driver(
-        &self,
-    ) -> Option<Rc<dyn crate::async_driver::LocalAsyncDriver>> {
-        self.with_call(|c| c.environment.local_async_driver())
-    }
-
-    pub(crate) fn environment(&self) -> EnvironmentDrivers {
-        self.with_call(|c| c.environment.clone())
-    }
-
-    pub(crate) fn set_environment(&self, environment: EnvironmentDrivers) {
-        self.with_call_mut(|c| {
-            c.environment = environment;
-        });
-    }
-
-    pub(crate) fn factory(&self) -> Option<String> {
-        self.with_call(|c| c.factory.clone())
-    }
-
-    pub(crate) fn identity_key(&self) -> (usize, usize, u64) {
-        (Rc::as_ptr(&self.graph) as usize, self.id.0, self.generation)
-    }
-
-    fn new_in_arena(
-        arena: &GraphArena,
-        deps: Vec<Core>,
-        handle: Option<Handle>,
-        dispatcher: Dispatcher,
-        initial: Option<AnyValue>,
-        opts: NodeOpts,
-    ) -> Core {
-        for dep in &deps {
-            assert!(
-                dep.same_graph_arena(arena),
-                "node construction: dep belongs to a different graph; cross-graph deps require a wire bridge (D22/R-graph-domain)"
-            );
-        }
-        let topology = NodeTopologySlot {
-            registered_id: None,
-            id_reserved: false,
-            declared: deps.clone(),
-            deps,
-            topology_deps_changed: None,
-        };
-        let mut environment = EnvironmentDrivers::default();
-        environment.set_local_async_driver(dispatcher.local_async_driver());
-        let call = NodeCallSlot {
-            factory: None,
-            handle,
-            dispatcher,
-            environment,
-        };
-        let config = NodeConfigSlot::from_opts(&opts);
-        {
-            let mut g = arena.0.borrow_mut();
-            let key = g.alloc(topology, call, config);
-            let NodeKey { id, generation } = key;
-            // R-initial: a provided initial pre-populates the cache.
-            if let Some(v) = initial {
-                let e = &mut g.node_mut(key).edges;
-                e.value.values = vec![v.clone()];
-                e.value.cache = Some(v);
-                e.value.has_data = true;
-            }
-            Core {
-                graph: arena.0.clone(),
-                id,
-                generation,
-                refs: Rc::new(Cell::new(1)),
-                counted: true,
-            }
-        }
-    }
-
-    // ── subscription (R-subscription) ──
-
-    /// Register a sink and give it one first array: START, then the node's snapshot (the
-    /// DATA values of the last array that carried DATA, then its terminal if it has
-    /// ended). Subscribing activates an inactive node first (R-lifetime), so the snapshot
-    /// carries what its first run produced.
-    fn subscribe_recording_id_with_kind(
-        &self,
-        sink: Sink,
-        kind: SubscriberKind,
-        id_out: &Cell<Option<u64>>,
-    ) -> Unsub {
-        if !self.with_aux(|a| a.activated) {
-            self.activate();
-        }
-        let (id, snapshot) = self.with_inner_edges_aux_mut(|_n, e, a| {
-            let id = a.next_sub_id;
-            a.next_sub_id += 1;
-            a.subscribers.push(SubscriberEntry {
-                id,
-                kind,
-                sink: sink.clone(),
-            });
-            (id, snapshot_array(&e.value))
-        });
-        id_out.set(Some(id));
-        sink(&snapshot);
-        let core = self.clone();
-        Box::new(move || core.unsubscribe(id))
-    }
-
-    fn unsubscribe(&self, id: u64) {
-        if !self.graph.borrow().is_live_key(self.key()) {
-            return;
-        }
-        let became_empty = self.with_aux_mut(|a| {
-            let before = a.subscribers.len();
-            a.subscribers.retain(|entry| entry.id != id);
-            a.subscribers.len() < before && a.subscribers.is_empty()
-        });
-        if became_empty {
-            self.deactivate();
-        }
-    }
-
-    pub(crate) fn external_subscriber_count_for_release(&self) -> usize {
-        self.with_aux(|a| a.subscribers.len())
-    }
-
-    // ── activation / deactivation (lazy; R-lifetime) ──
-
-    /// Activating a computed node acquires its dependencies, activating them, then
-    /// runs its function once on their snapshots (R-lifetime). Nothing subscribes to
-    /// the node yet, so that first output only sets what the new subscriber's START
-    /// snapshot carries.
-    fn activate(&self) {
-        if self.with_inner_edges(|_, e| e.value.terminal) {
-            // An ended node is connected and gives its snapshot, but never runs again
-            // and holds nothing upstream (R-terminals).
-            self.with_aux_mut(|a| a.activated = true);
-            return;
-        }
-        // A seed starts the first lifetime on its dependencies, with its private state
-        // and its note for the first run (R-subscription@3); the run itself is an
-        // ordinary first run.
-        self.with_inner_edges_aux_mut(|n, _e, a| {
-            if let Some(seed) = a.seed.take() {
-                if let Some(deps) = seed.lifetime_deps {
-                    n.deps = deps;
-                }
-                a.state = seed.private_state;
-                a.seed_note = seed.note;
-            }
-        });
-        // The inactive nodes upstream are activated first, deepest first, each held by
-        // a temporary subscription, so no activation recurses into its dependencies
-        // and a long chain activates with a constant stack depth.
-        let holds = self.hold_inactive_upstream();
-        self.activate_on_held_deps();
-        for release in holds.into_iter().rev() {
-            release();
-        }
-    }
-
-    /// Holds every inactive node upstream of this one, deepest first; returns the
-    /// releases.
-    fn hold_inactive_upstream(&self) -> Vec<Unsub> {
-        let mut order: Vec<Core> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut stack: Vec<(Core, bool)> =
-            self.deps().into_iter().rev().map(|d| (d, false)).collect();
-        while let Some((node, expanded)) = stack.pop() {
-            if expanded {
-                order.push(node);
-                continue;
-            }
-            if node.with_aux(|a| a.activated) || !seen.insert(node.identity_key()) {
-                continue;
-            }
-            let deps = node.deps();
-            stack.push((node, true));
-            stack.extend(deps.into_iter().rev().map(|d| (d, false)));
-        }
-        order
-            .into_iter()
-            .map(|node| {
-                let id = Cell::new(None);
-                node.subscribe_recording_id_with_kind(
-                    Rc::new(|_: &[Msg]| {}),
-                    SubscriberKind::External,
-                    &id,
-                )
-            })
-            .collect()
-    }
-
-    fn activate_on_held_deps(&self) {
-        let deps = self.with_node_state_aux_mut(|n, _c, _cfg, e, a| {
-            a.activated = true;
-            a.lifetime = Some(crate::lifetime::Lifetime::open());
-            e.unsubs = (0..n.deps.len()).map(|_| None).collect();
-            // placeholder boxes (distinct Rcs); each dependency subscription overwrites its
-            // real box its callback captures.
-            e.idx_boxes = (0..n.deps.len())
-                .map(|_| Rc::new(Cell::new(-1i64)))
-                .collect();
-            e.state = DepState::new(n.deps.len());
-            e.wave.in_dep_mutation = true;
-            n.deps.clone()
-        });
-        {
-            let _mut_guard = DepMutationGuard(DeferredNodeAction::from_core(self));
-            for (idx, dep) in deps.iter().enumerate() {
-                self.subscribe_dep(idx, dep);
-            }
-        }
-        self.first_run();
-    }
-
-    fn subscribe_dep(&self, idx: usize, dep: &Core) {
-        let weak = self.downgrade();
-        // R-rewire Option-C: the callback reads the dep's CURRENT index from a shared box
-        // so a surgical reorder reroutes in O(1); -1 means the dep was removed (drain).
-        let idx_box: Rc<Cell<i64>> = Rc::new(Cell::new(idx as i64));
-        let cb_box = idx_box.clone();
-        let sink: Sink = Rc::new(move |msgs: &[Msg]| {
-            let i = cb_box.get();
-            if i < 0 {
-                return; // dep removed — stale in-flight callback drops (drain)
-            }
-            weak.receive_from_dep(i as usize, msgs);
-        });
-        // dep.subscribe synchronously pushes its START snapshot into the sink, which
-        // records it as this dependency's input — done before we re-borrow self below.
-        let dep_sub_id = Cell::new(None);
-        let subscribed = catch_unwind(AssertUnwindSafe(|| {
-            dep.subscribe_recording_id_with_kind(sink, SubscriberKind::Dependent, &dep_sub_id)
-        }));
-        let unsub = match subscribed {
-            Ok(unsub) => unsub,
-            Err(payload) => {
-                if let Some(id) = dep_sub_id.get() {
-                    if self.with_inner_edges(|_, e| e.wave.in_dep_mutation) {
-                        let dep = dep.clone();
-                        let _ = catch_unwind(AssertUnwindSafe(move || dep.unsubscribe(id)));
-                    }
-                }
-                std::panic::resume_unwind(payload);
-            }
-        };
-        self.with_inner_edges_mut(|_, e| {
-            e.unsubs[idx] = Some(unsub);
-            e.idx_boxes[idx] = idx_box;
-        });
-    }
-
-    fn deactivate(&self) {
-        let (unsubs, lifetime, restored) = self.with_node_state_aux_mut(|n, c, _cfg, e, a| {
-            a.activated = false;
-            let lifetime = a.lifetime.take();
-            if let Some(lt) = &lifetime {
-                lt.signal.abort();
-            }
-            let unsubs: Vec<Unsub> = e.unsubs.drain(..).flatten().collect();
-            e.idx_boxes.clear();
-            // A computed node clears its retained values on deactivation; a state node
-            // keeps them, and so does an ended node (R-lifetime).
-            let is_compute = c.handle.is_some() || !n.deps.is_empty();
-            if is_compute && !e.value.terminal {
-                e.value.clear_values();
-            }
-            let restored = restore_declared(n);
-            e.state = DepState::new(n.deps.len());
-            e.wave.pending = false;
-            e.wave.run_out.clear();
-            (unsubs, lifetime, restored)
-        });
-        self.finish_close(unsubs, lifetime);
-        if let Some((old, new)) = restored {
-            self.notify_topology_deps_changed(&old, &new);
-        }
-    }
-
-    /// The rest of closing a lifetime, after its signal was aborted (R-lifetime@2):
-    /// release the dependencies, run the cleanup, which may still read the private
-    /// state, then drop the private state. Each step's panic goes to the host
-    /// reporter and the close completes.
-    fn finish_close(&self, unsubs: Vec<Unsub>, lifetime: Option<crate::lifetime::Lifetime>) {
-        // The releases, then this node's cleanup, as work items in front of whatever
-        // close is in progress: a released dependency's own close runs before the rest
-        // of this one, with a constant stack depth.
-        let d = self.domain();
-        {
-            let mut work = d.closing.borrow_mut();
-            work.push_front(CloseWork::Finish(self.clone(), lifetime));
-            for u in unsubs.into_iter().rev() {
-                work.push_front(CloseWork::Release(self.clone(), u));
-            }
-        }
-        if d.closing_loop.get() {
-            return;
-        }
-        d.closing_loop.set(true);
-        let _reset = ResetCell(&d.closing_loop);
-        loop {
-            let Some(item) = d.closing.borrow_mut().pop_front() else {
-                break;
-            };
-            match item {
-                CloseWork::Release(core, u) => {
-                    run_reported(core.reporter().as_ref(), "release", u);
-                }
-                CloseWork::Finish(core, lifetime) => core.finish_cleanup(lifetime),
-            }
-        }
-    }
-
-    /// The end of a close, after the releases: the cleanup, which may still read the
-    /// private state, then the private state is dropped.
-    fn finish_cleanup(&self, lifetime: Option<crate::lifetime::Lifetime>) {
-        if let Some(mut lifetime) = lifetime {
-            if let Some(cleanup) = lifetime.cleanup.take() {
-                self.run_lifetime_cleanup(lifetime.id, self.get_state(), cleanup);
-            }
-        }
-        let state = self.with_aux_mut(|a| a.state.take());
-        // Dropping private state may drop captured handles: after the arena borrow.
-        drop(state);
-    }
-
-    /// Keep only the retiring lifetime's state readable while its cleanup runs.
-    fn run_lifetime_cleanup(
-        &self,
-        lifetime: u64,
-        state: Option<AnyValue>,
-        cleanup: crate::lifetime::Cleanup,
-    ) {
-        let cctx = crate::lifetime::CleanupCtx {
-            state: state.clone(),
-        };
-        self.with_aux_mut(|a| {
-            a.closing = true;
-            a.closing_state = Some((lifetime, state));
-        });
-        run_reported(self.reporter().as_ref(), "cleanup", move || cleanup(&cctx));
-        let retired = self.with_aux_mut(|a| {
-            a.closing = false;
-            a.closing_state.take()
-        });
-        drop(retired);
-    }
-
-    pub(crate) fn state_for_lifetime(&self, lifetime: u64) -> Option<AnyValue> {
-        self.with_aux(|a| {
-            if let Some((id, state)) = &a.closing_state {
-                if *id == lifetime {
-                    return state.clone();
-                }
-            }
-            if a.lifetime.as_ref().is_some_and(|lt| lt.id == lifetime) {
-                a.state.clone()
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Refuses a dependency list for a replace or a rewire (R-request-order@2): a
-    /// duplicate, another graph's node, the node itself, or a node that depends on it
-    /// through current or declared dependencies.
-    pub(crate) fn check_new_deps(&self, op: &str, deps: &[Core]) {
-        for (i, dep) in deps.iter().enumerate() {
-            assert!(
-                !deps[..i].iter().any(|d| d.ptr_eq(dep)),
-                "{op}: duplicate dependency (R-request-order)"
-            );
-            assert!(
-                dep.same_graph(self),
-                "{op}: dependency belongs to a different graph; cross-graph deps require a wire bridge (R-graph-domain)"
-            );
-            assert!(
-                !dep.ptr_eq(self) && !reachable_upstream(dep, self),
-                "{op}: the node would depend on itself (R-request-order)"
-            );
-        }
-    }
-
-    /// Queues a ctx.rewire of `lifetime` (R-request-order@2): dropped if the lifetime
-    /// has closed when it runs; the new list is computed from the current one then.
-    pub(crate) fn request_lifetime_rewire(&self, lifetime: u64, change: LifetimeRewire) {
-        let core = self.clone();
-        request(self, move || {
-            if !core.lifetime_open(lifetime) {
-                return;
-            }
-            let current = core.deps();
-            let next = match change {
-                LifetimeRewire::Set(deps) => deps,
-                LifetimeRewire::Add(dep) => {
-                    let mut next = current.clone();
-                    if !next.iter().any(|d| d.ptr_eq(&dep)) {
-                        next.push(dep);
-                    }
-                    next
-                }
-                LifetimeRewire::Remove(dep) => current
-                    .iter()
-                    .filter(|d| !d.ptr_eq(&dep))
-                    .cloned()
-                    .collect(),
-            };
-            if same_ordered_deps(&current, &next) {
-                return;
-            }
-            core.check_new_deps("rewire", &next);
-            with_wave_owner(&core, || core.rewire_apply(next, None), || {});
-        });
-    }
-
-    /// A new instance under the same node (R-request-order@2, R-node): the current
-    /// lifetime closes, the instance's deps, function, setup, recipe, values and terminal
-    /// are replaced, and an active node starts the new instance as on a first
-    /// activation; its subscribers receive START and the new snapshot.
-    pub(crate) fn replace_instance(
-        &self,
-        deps: Vec<Core>,
-        fn_: NodeFn,
-        setup: Option<crate::lifetime::Setup>,
-        recipe: Option<serde_json::Value>,
-    ) {
-        unregister_backend_state_contributor_key(self.identity_key());
-        let active = self.with_aux(|a| a.activated);
-        let (old_unsubs, old_lifetime, old_state, old_deps) =
-            self.with_node_state_aux_mut(|n, _c, cfg, e, a| {
-                let lifetime = a.lifetime.take();
-                if let Some(lt) = &lifetime {
-                    lt.signal.abort();
-                }
-                // Only the seeded instance's first run uses the seed.
-                a.seed = None;
-                a.seed_note = None;
-                for b in &e.idx_boxes {
-                    b.set(-1);
-                }
-                let unsubs: Vec<Unsub> = e.unsubs.drain(..).flatten().collect();
-                e.idx_boxes.clear();
-                let old_deps = std::mem::replace(&mut n.deps, deps.clone());
-                n.declared = deps.clone();
-                cfg.setup = setup;
-                cfg.recipe = recipe;
-                e.value = NodeValueState::new();
-                e.wave = NodeWaveState::new();
-                e.state = DepState::new(deps.len());
-                (unsubs, lifetime, a.state.take(), old_deps)
-            });
-        self.swap_fn(fn_);
-        with_wave_owner(
-            self,
-            || {
-                if active {
-                    // The new dependencies are acquired before the old ones are
-                    // released, so a shared upstream stays active.
-                    self.with_inner_edges_aux_mut(|n, e, a| {
-                        a.lifetime = Some(crate::lifetime::Lifetime::open());
-                        e.unsubs = (0..n.deps.len()).map(|_| None).collect();
-                        e.idx_boxes = (0..n.deps.len())
-                            .map(|_| Rc::new(Cell::new(-1i64)))
-                            .collect();
-                        e.wave.in_dep_mutation = true;
-                    });
-                    let _mut_guard = DepMutationGuard(DeferredNodeAction::from_core(self));
-                    for (idx, dep) in deps.iter().enumerate() {
-                        self.subscribe_dep(idx, dep);
-                    }
-                }
-                for u in old_unsubs {
-                    run_reported(self.reporter().as_ref(), "release", u);
-                }
-                if let Some(mut lifetime) = old_lifetime {
-                    if let Some(cleanup) = lifetime.cleanup.take() {
-                        self.run_lifetime_cleanup(lifetime.id, old_state, cleanup);
-                    }
-                }
-                if active {
-                    self.first_run_of_replace();
-                }
-            },
-            || {},
-        );
-        self.notify_topology_deps_changed(&old_deps, &deps);
-    }
-
-    /// The new instance's first run, applied without delivering; then its subscribers
-    /// receive START and its snapshot, dependents marked pending first.
-    fn first_run_of_replace(&self) {
-        let out = self.first_run_frames();
-        let out = self.apply_out(out);
-        drop(out);
-        let snapshot = self.with_inner_edges(|_, e| snapshot_array(&e.value));
-        let has_snapshot = snapshot.len() > 1;
-        if has_snapshot {
-            self.mark_as_source();
-        }
-        let subs = self.with_aux(snapshot_subscribers);
-        with_delivery_scope(&self.domain(), || {
-            deliver_subscriber_snapshot(subs, &[snapshot])
-        });
-        self.with_inner_edges_mut(|_, e| e.wave.pending = false);
-        if self.with_inner_edges(|_, e| e.value.terminal) {
-            self.close_ended_lifetime();
-        }
-    }
-
-    /// The concurrency domain this node runs in (R-graph-domain@3).
-    pub(crate) fn domain(&self) -> DomainRef {
-        graph_domain(&self.graph)
-    }
-
-    /// The host reporter of the domain this node runs in.
-    pub(crate) fn reporter(&self) -> Option<crate::report::HostReporter> {
-        graph_reporter(&self.graph)
-    }
-
-    /// Sets the instance's recipe unless it already has one.
-    pub(crate) fn set_recipe_if_absent(&self, recipe: serde_json::Value) {
-        self.with_node_state_mut(|_n, _c, cfg, _e| {
-            cfg.recipe.get_or_insert(recipe);
-        });
-    }
-
-    /// The current instance's recipe.
-    pub(crate) fn recipe(&self) -> Option<serde_json::Value> {
-        self.with_config(|cfg| cfg.recipe.clone())
-    }
-
-    /// Whether `id` is this node's open lifetime: output and requests through a ctx
-    /// of a closed lifetime are dropped (R-lifetime@2).
-    pub(crate) fn lifetime_open(&self, id: u64) -> bool {
-        self.with_aux(|a| a.lifetime.as_ref().is_some_and(|lt| lt.id == id))
-    }
-
-    // ── upstream receive (R-wave) ──
-
-    /// One array from dependency `idx`. A lone `[PENDING]` is the kernel's pending
-    /// mark (it never reaches an external sink); any other array is that dependency's
-    /// published output, recorded whole as this wave's input.
-    fn receive_from_dep_registered(&self, idx: usize, msgs: &[Msg]) {
-        if let [Message::Pending] = msgs {
-            self.receive_mark(idx);
-            return;
-        }
-        let frame: Vec<InMsg> = msgs.iter().filter_map(InMsg::from_message).collect();
-        // A START array is a snapshot: the record starts afresh (a replaced
-        // dependency's new instance, R-request-order@2).
-        let snapshot = matches!(msgs.first(), Some(Message::Start));
-        let ready = self.with_inner_edges_mut(|_, e| {
-            if e.value.terminal {
-                return false;
-            }
-            let Some(input) = e.state.inputs.get_mut(idx) else {
-                return false;
-            };
-            if snapshot {
-                input.has = false;
-                input.value = None;
-                input.ended = None;
-                input.last_values.clear();
-            }
-            let settles = input.record(frame);
-            if settles && input.pending {
-                input.pending = false;
-                e.state.pending -= 1;
-            }
-            !e.wave.in_dep_mutation && e.state.pending == 0 && e.state.has_frames()
-        });
-        if ready {
-            self.schedule_settle();
-        }
-    }
-
-    /// The kernel marks a sender's dependents pending before it delivers (R-wave). A
-    /// quiet node records its pending inputs but passes no mark on (R-wave).
-    fn receive_mark(&self, idx: usize) {
-        let quiet = self.with_config(|cfg| cfg.quiet);
-        let propagate = self.with_inner_edges_mut(|_, e| {
-            if e.value.terminal {
-                return false;
-            }
-            let Some(input) = e.state.inputs.get_mut(idx) else {
-                return false;
-            };
-            if !input.pending {
-                input.pending = true;
-                e.state.pending += 1;
-            }
-            if quiet || e.wave.pending {
-                return false;
-            }
-            e.wave.pending = true;
-            true
-        });
-        if propagate {
-            self.mark_dependents();
-        }
-    }
-
-    /// Sends the pending mark to this node's dependents.
-    fn mark_dependents(&self) {
-        let d = self.domain();
-        d.marking.borrow_mut().push_back(self.clone());
-        if d.marking_loop.get() {
-            return;
-        }
-        d.marking_loop.set(true);
-        let _reset = ResetCell(&d.marking_loop);
-        loop {
-            let Some(node) = d.marking.borrow_mut().pop_front() else {
-                break;
-            };
-            let deps = node.with_aux(snapshot_dependents);
-            deliver_subscriber_snapshot(deps, &[vec![Message::Pending]]);
-        }
-    }
-
-    /// Marks this node pending as the source of a wave, and its cone with it.
-    fn mark_as_source(&self) {
-        let fresh = self.with_inner_edges_mut(|_, e| {
-            if e.wave.pending {
-                false
-            } else {
-                e.wave.pending = true;
-                true
-            }
-        });
-        if fresh {
-            self.mark_dependents();
-        }
-    }
-
-    fn schedule_settle(&self) {
-        if delivery_in_flight(&self.domain()) {
-            defer_settle_until_delivery_boundary(self);
-        } else {
-            self.settle();
-        }
-    }
-
-    /// Settles a node once every dependency marked pending in this wave has settled
-    /// (R-wave): a dependency's auto ERROR ends it, an INVALIDATE is applied under the
-    /// auto policy, and the function runs at most once on everything the wave brought.
-    fn settle(&self) {
-        let plan = self.with_node_state_aux_mut(|n, c, cfg, e, _a| {
-            if e.value.terminal
-                || e.state.pending != 0
-                || e.wave.in_dep_mutation
-                || !e.state.has_frames()
-            {
-                return None;
-            }
-            let dep_error = e.state.inputs.iter().find_map(|input| {
-                input.frames.iter().flatten().find_map(|m| match m {
-                    InMsg::Error(err) => Some(err.clone()),
-                    _ => None,
-                })
-            });
-            if let (Some(err), Policy::Auto) = (dep_error, cfg.error) {
-                // An INVALIDATE that reached the node before the ERROR takes effect
-                // first, whatever the INVALIDATE policy (R-terminals).
-                let invalidated_first = e
-                    .state
-                    .inputs
-                    .iter()
-                    .any(|input| input.frames.iter().any(|f| starts_with_invalidate(f)));
-                e.state.clear_frames();
-                return Some(SettlePlan::End {
-                    invalidated_first,
-                    error: err,
-                });
-            }
-            // What came before an INVALIDATE on an input is gone; what came after it is
-            // ordinary input (R-invalidation).
-            let mut invalidated = false;
-            for input in &mut e.state.inputs {
-                if let Some(at) = input.frames.iter().rposition(|f| starts_with_invalidate(f)) {
-                    input.frames.drain(..=at);
-                    input.invalidated = true;
-                    invalidated = true;
-                }
-            }
-            let values = e
-                .state
-                .inputs
-                .iter()
-                .any(|input| input.frames.iter().flatten().any(InMsg::is_value));
-            // A terminal is the function's input under its manual policy.
-            let terminal_input = e.state.inputs.iter().any(|input| {
-                input.frames.iter().flatten().any(|m| match m {
-                    InMsg::Complete => cfg.complete == Policy::Manual,
-                    InMsg::Error(_) => cfg.error == Policy::Manual,
-                    _ => false,
-                })
-            });
-            let invalidate_input = invalidated && cfg.invalidate == Policy::Manual;
-            let all_ended =
-                !n.deps.is_empty() && e.state.inputs.iter().all(|input| input.ended.is_some());
-            // Under auto COMPLETE the node completes after the run that sees the last
-            // terminal, so that run happens even when the terminal is its only input
-            // (R-terminals@1, C-17; graphrefly:D806).
-            let last_terminal = cfg.complete == Policy::Auto
-                && all_ended
-                && e.state.inputs.iter().any(|input| {
-                    input
-                        .frames
-                        .iter()
-                        .flatten()
-                        .any(|m| m.terminal().is_some())
-                });
-            let runs = values || terminal_input || invalidate_input || last_terminal;
-            Some(SettlePlan::Run {
-                invalidated: invalidated && cfg.invalidate == Policy::Auto,
-                runs,
-                auto_complete: cfg.complete == Policy::Auto && all_ended,
-                quiet: cfg.quiet,
-                passthrough: c.handle.is_none(),
-            })
-        });
-        let Some(plan) = plan else {
-            return;
-        };
-        match plan {
-            SettlePlan::End {
-                invalidated_first,
-                error,
-            } => {
-                let lead = if invalidated_first {
-                    self.apply_out(vec![vec![Message::Invalidate]])
-                } else {
-                    Vec::new()
-                };
-                self.finish_settle(
-                    lead,
-                    vec![vec![Message::Error(error.to_string().into())]],
-                    self.with_config(|cfg| cfg.quiet),
-                );
-            }
-            SettlePlan::Run {
-                invalidated,
-                runs,
-                auto_complete,
-                quiet,
-                passthrough,
-            } => {
-                let lead = if invalidated {
-                    self.apply_out(vec![vec![Message::Invalidate]])
-                } else {
-                    Vec::new()
-                };
-                let out = if !runs {
-                    Vec::new()
-                } else if passthrough {
-                    self.passthrough_frames()
-                } else {
-                    self.invoke()
-                };
-                self.with_inner_edges_mut(|_, e| e.state.clear_frames());
-                let postlude = if auto_complete && !out.iter().flatten().any(Message::is_terminal) {
-                    vec![vec![Message::Complete]]
-                } else {
-                    Vec::new()
-                };
-                let mut tail = out;
-                tail.extend(postlude);
-                self.finish_settle(lead, tail, quiet);
-            }
-        }
-    }
-
-    fn finish_settle(
-        &self,
-        lead: Vec<Vec<Message<AnyValue>>>,
-        tail: Vec<Vec<Message<AnyValue>>>,
-        quiet: bool,
-    ) {
-        if quiet {
-            // Both ordinary settlement and auto ERROR forward effective INVALIDATE
-            // now. Only the function/terminal output belongs to a later lifetime wave.
-            self.with_inner_edges_mut(|_, e| e.wave.pending = false);
-            if !lead.is_empty() {
-                self.deliver_out(lead);
-            }
-            let lifetime = self.open_lifetime();
-            if lifetime.is_some() {
-                self.publish_later(lifetime, tail);
-            }
-            return;
-        }
-        let mut all = lead;
-        all.extend(self.apply_out(tail));
-        self.deliver_out(all);
-    }
-
-    /// A lifetime's first run, on the dependencies' snapshots (R-lifetime@2). The kernel
-    /// has no first-run gate: waiting for every dependency to have a value is
-    /// derived and effect sugar (graphrefly:D797 (9)).
-    fn first_run(&self) {
-        let all = self.first_run_frames();
-        if !all.is_empty() {
-            self.publish(all);
-        }
-    }
-
-    /// What the first run of a lifetime outputs, before it is published.
-    fn first_run_frames(&self) -> Vec<Wave<AnyValue>> {
-        let plan = self.with_node_state_aux_mut(|n, c, cfg, e, _a| {
-            if e.value.terminal {
-                return None;
-            }
-            let dep_error = e.state.inputs.iter().find_map(|input| match &input.ended {
-                Some(DepTerminal::Error(err)) => Some(err.clone()),
-                _ => None,
-            });
-            let all_ended =
-                !n.deps.is_empty() && e.state.inputs.iter().all(|input| input.ended.is_some());
-            Some((
-                dep_error.filter(|_| cfg.error == Policy::Auto),
-                c.handle.is_some(),
-                c.handle.is_none() && !n.deps.is_empty(),
-                cfg.complete == Policy::Auto && all_ended,
-            ))
-        });
-        let Some((dep_error, runs, passthrough, auto_complete)) = plan else {
-            return Vec::new();
-        };
-        let out = if let Some(err) = dep_error {
-            vec![vec![Message::Error(err.to_string().into())]]
-        } else if runs {
-            self.invoke()
-        } else if passthrough {
-            self.passthrough_frames()
-        } else {
-            Vec::new()
-        };
-        self.with_inner_edges_mut(|_, e| e.state.clear_frames());
-        let mut all = out;
-        if auto_complete && !all.iter().flatten().any(Message::is_terminal) {
-            all.push(vec![Message::Complete]);
-        }
-        all
-    }
-
-    /// A node with dependencies and no function relays dependency 0's DATA, one array
-    /// per array it received.
-    fn passthrough_frames(&self) -> Vec<Wave<AnyValue>> {
-        self.with_inner_edges(|_n, e| {
-            e.state.inputs.first().map_or_else(Vec::new, |input| {
-                input
-                    .frames
-                    .iter()
-                    .map(|f| {
-                        f.iter()
-                            .filter_map(|m| match m {
-                                InMsg::Data(v) => Some(Message::Data(v.clone())),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .filter(|f| !f.is_empty())
-                    .collect()
-            })
-        })
-    }
-
-    // ── boundary tasks ──
-
-    /// Sends `msgs` from this node as a later wave: a request, run after the current
-    /// wave in the order requests were made (R-request-order@2).
-    pub(crate) fn request_down_next(&self, msgs: Wave<AnyValue>) {
-        let frames = prepare_output(msgs);
-        self.publish_later(None, frames);
-    }
-
-    /// Queues `frames` as a later wave from this node. Made through `lifetime`, it is
-    /// dropped if that lifetime has closed by the time it runs (R-lifetime@2). The
-    /// request holds the node weakly: a node dropped meanwhile is skipped.
-    fn publish_later(&self, lifetime: Option<u64>, frames: Vec<Wave<AnyValue>>) {
-        if frames.is_empty() {
-            return;
-        }
-        let weak = self.downgrade();
-        request(self, move || {
-            let Some((_pin, core)) = weak.pinned_borrowed_core() else {
-                return;
-            };
-            if lifetime.is_some_and(|id| !core.lifetime_open(id)) {
-                return;
-            }
-            core.owned_publish(frames);
-        });
-    }
-
-    /// The id of the node's open lifetime, if it has one.
-    fn open_lifetime(&self) -> Option<u64> {
-        self.with_aux(|a| a.lifetime.as_ref().map(|lt| lt.id))
-    }
-
-    /// The surgical Option-C mutation + settle (D42), run under a wave-owner. Kept deps
-    /// keep their subscription, input record and idx-box (rerouted O(1)); removed deps
-    /// drain (box→-1, unsub) and drop their pending mark; added deps are acquired, their
-    /// snapshots recorded as one input wave, and the node settles on them once.
-    fn rewire_apply(&self, new_deps: Vec<Core>, fn_: Option<NodeFn>) {
-        let old_deps = self.borrow().deps.clone();
-        self.with_inner_edges_mut(|_, e| e.wave.in_dep_mutation = true);
-        // QA-F1: clear `in_dep_mutation` on EVERY exit, including a panic unwind during
-        // the mutation (an added dep's activation or a removed dep's cleanup).
-        let mut_guard = DepMutationGuard(DeferredNodeAction::from_core(self));
-        // fn swap (SD-1 + B32 GC): register the new fn in the function table, then unregister
-        // the old handle so the rewired-away closure (and its captures) is freed. A
-        // ctx.rewire keeps the function (R-request-order@2).
-        if let Some(fn_) = fn_ {
-            self.swap_fn(fn_);
-        }
-        if same_ordered_deps(&old_deps, &new_deps) {
-            return;
-        }
-        let n = new_deps.len();
-        let mut new_to_old: Vec<Option<usize>> = vec![None; n];
-        let mut old_kept = vec![false; old_deps.len()];
-        for (new_idx, new_dep) in new_deps.iter().enumerate() {
-            if let Some(old_idx) = old_deps
-                .iter()
-                .enumerate()
-                .position(|(old_idx, old_dep)| !old_kept[old_idx] && old_dep.ptr_eq(new_dep))
-            {
-                old_kept[old_idx] = true;
-                new_to_old[new_idx] = Some(old_idx);
-            }
-        }
-        let activated = self.with_aux(|a| a.activated);
-        // removed deps: drop their pending mark and drain (box→-1); their release runs
-        // after the added deps are acquired, so a shared upstream stays active.
-        let mut released: Vec<Unsub> = Vec::new();
-        for (old_idx, _) in old_kept.iter().enumerate().filter(|(_, kept)| !**kept) {
-            let unsub = {
-                let mut graph = self.graph.borrow_mut();
-                let (_nn, edges) = graph.get_node_and_edges_mut(self.key());
-                if edges
-                    .state
-                    .inputs
-                    .get(old_idx)
-                    .is_some_and(|input| input.pending)
-                {
-                    edges.state.pending -= 1;
-                }
-                if let Some(b) = edges.idx_boxes.get(old_idx) {
-                    b.set(-1);
-                }
-                edges.unsubs.get_mut(old_idx).and_then(Option::take)
-            };
-            if let Some(u) = unsub {
-                released.push(u);
-            }
-        }
-        // rebuild the per-dep records in new order; kept deps carry theirs.
-        {
-            let mut graph = self.graph.borrow_mut();
-            let (nn, edges) = graph.get_node_and_edges_mut(self.key());
-            let mut inputs = Vec::with_capacity(n);
-            let mut unsubs: Vec<Option<Unsub>> = Vec::with_capacity(n);
-            let mut boxes: Vec<Rc<Cell<i64>>> = Vec::with_capacity(n);
-            for (j, old_idx) in new_to_old.iter().enumerate() {
-                match *old_idx {
-                    Some(old_idx) => {
-                        inputs.push(std::mem::take(&mut edges.state.inputs[old_idx]));
-                        unsubs.push(edges.unsubs.get_mut(old_idx).and_then(Option::take));
-                        let b = edges.idx_boxes[old_idx].clone();
-                        b.set(j as i64); // O(1) reroute of the kept dep's callback index
-                        boxes.push(b);
-                    }
-                    None => {
-                        inputs.push(DepInput::default());
-                        unsubs.push(None);
-                        boxes.push(Rc::new(Cell::new(-1i64)));
-                    }
-                }
-            }
-            nn.deps = new_deps.clone();
-            edges.state.inputs = inputs;
-            edges.unsubs = unsubs;
-            edges.idx_boxes = boxes;
-        }
-        if activated {
-            for (idx, dep) in new_deps.iter().enumerate() {
-                if new_to_old[idx].is_none() {
-                    self.subscribe_dep(idx, dep);
-                }
-            }
-        }
-        for u in released {
-            run_reported(self.reporter().as_ref(), "release", u);
-        }
-        self.notify_topology_deps_changed(&old_deps, &new_deps);
-        drop(mut_guard);
-        // D62: a terminal owner still applies queued topology intent, but emits nothing.
-        if self.with_inner_edges(|_, e| e.value.terminal) {
-            return;
-        }
-        self.settle_rewire();
-    }
-
-    /// After a rewire: the added dependencies' snapshots are one input wave, so the
-    /// node settles on them; a removed pending input that was the last to settle leaves
-    /// a pending node that sent nothing, which gets the kernel's RESOLVED.
-    fn settle_rewire(&self) {
-        let (ready, owes_resolved) = self.with_inner_edges(|_, e| {
-            (
-                e.state.pending == 0 && e.state.has_frames(),
-                e.state.pending == 0 && e.wave.pending,
-            )
-        });
-        if ready {
-            self.settle();
-        } else if owes_resolved {
-            self.deliver_out(Vec::new());
-        }
-    }
-
-    /// Replaces the node's function with `wrap` of it, keeping the node and its lifetime
-    /// (a restore wraps a restored node's function, R-checkpoint@1).
-    pub(crate) fn wrap_fn(&self, wrap: impl FnOnce(NodeFn) -> NodeFn) {
-        let current = self.with_call(|c| c.handle.and_then(|h| c.dispatcher.function(h)));
-        if let Some(current) = current {
-            self.swap_fn(wrap(current));
-        }
-    }
-
-    fn swap_fn(&self, fn_: NodeFn) {
-        let (old_handle, disp) = { self.with_call(|call| (call.handle, call.dispatcher.clone())) };
-        let new_handle = disp.register(fn_);
-        self.with_node_state_mut(|_n, call, _cfg, _e| {
-            call.handle = Some(new_handle);
-        });
-        if let Some(oh) = old_handle {
-            disp.unregister(oh);
-        }
-    }
-
-    /// Runs the node's function once on this wave's input (R-invocation) and returns
-    /// what it sent through `ctx.down`, each call one array, in order. A panic in the
-    /// function is the node's ERROR, and what it sent before the panic is dropped
-    /// (R-failure).
-    fn invoke(&self) -> Vec<Wave<AnyValue>> {
-        // B25: enroll in the wave touched-set before any mutation so a panic-abort
-        // can reset our flags.
-        wave_register(self);
-        // A running function is never reentered: every request it makes waits until
-        // the wave ends (R-invocation@2, R-request-order@2).
-        debug_assert!(
-            !self.with_inner_edges(|_, e| e.wave.inside_run_wave),
-            "kernel invariant: a running function is never reentered"
-        );
-        // Build ctx + call snapshot under one short arena borrow, then invoke
-        // borrow-free through the dispatcher (R-invocation@2).
-        let dep_ids: Vec<String> = self.deps().iter().map(Core::graph_id).collect();
-        let (handle, dispatcher, ctx, setup) = self.with_node_state_aux_mut(|n, c, cfg, e, a| {
-            let invalidate_manual = cfg.invalidate == Policy::Manual;
-            let dep_records: Vec<DepRecord> = e
-                .state
-                .inputs
-                .iter()
-                .zip(&n.deps)
-                .zip(&dep_ids)
-                .map(|((input, dep), id)| DepRecord {
-                    dep: NodeIdentity::from_core(dep),
-                    id: id.clone(),
-                    wave_data: input
-                        .frames
-                        .iter()
-                        .filter(|f| f.iter().any(InMsg::is_value))
-                        .map(|f| {
-                            f.iter()
-                                .filter_map(|m| match m {
-                                    InMsg::Data(v) => Some(v.clone()),
-                                    _ => None,
-                                })
-                                .collect()
-                        })
-                        .collect(),
-                    prev_data: if input.frames.is_empty() {
-                        input.value.clone()
-                    } else {
-                        input.value_before_wave.clone()
-                    },
-                    latest: input.value.clone(),
-                    terminal: input.frames.iter().flatten().find_map(InMsg::terminal),
-                    invalidated: input.invalidated && invalidate_manual,
-                })
-                .collect();
-            e.wave.inside_run_wave = true;
-            e.wave.run_out.clear();
-            // A run belongs to the open lifetime; the setup runs before the
-            // lifetime's first run (R-lifetime@2).
-            let lifetime = a
-                .lifetime
-                .get_or_insert_with(crate::lifetime::Lifetime::open);
-            let setup = if lifetime.setup_done {
-                None
-            } else {
-                lifetime.setup_done = true;
-                cfg.setup.clone()
-            };
-            let mut ctx = Ctx::new(
-                self.borrowed_view(),
-                dep_records,
-                lifetime.id,
-                lifetime.signal.clone(),
-            );
-            // Only the seeded instance's first run receives the note.
-            ctx.seed = a.seed_note.take();
-            (
-                c.handle.expect("invoke ⇒ handle present"),
-                c.dispatcher.clone(),
-                ctx,
-                setup,
-            )
-        });
-        // D30: this is the innermost node whose fn runs.
-        wave_set_blamed(self);
-        let guard = WaveGuard(DeferredNodeAction::from_core(self));
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(setup) = setup {
-                // What the setup sends is part of this run's output; its panic ends the
-                // node as the function's does.
-                let cleanup = (setup.0)(&ctx);
-                let lifetime = ctx.lifetime_id();
-                let unplaced = self.with_aux_mut(|a| match &mut a.lifetime {
-                    Some(lt) if lt.id == lifetime => {
-                        lt.cleanup = cleanup;
-                        None
-                    }
-                    _ => cleanup,
-                });
-                // The lifetime closed while its setup ran: release what it opened.
-                if let Some(cleanup) = unplaced {
-                    let cctx = crate::lifetime::CleanupCtx { state: None };
-                    run_reported(self.reporter().as_ref(), "cleanup", move || cleanup(&cctx));
-                }
-            }
-            dispatcher.invoke(handle, &ctx);
-        }));
-        drop(guard); // clears inside_run_wave
-        let out = self.with_inner_edges_mut(|_, e| std::mem::take(&mut e.wave.run_out));
-        match result {
-            Ok(()) => out,
-            Err(payload) => vec![vec![Message::Error(panic_to_error(payload))]],
-        }
-    }
-
-    // ── downstream output (R-wave) ──
-
-    /// One submitted array from this node: from its running function (`ctx.down`),
-    /// from the host, or as later output. The array keeps its written order, a
-    /// terminal must be last, and it is split at its last INVALIDATE (R-wave). Called
-    /// while the function runs, it joins that run's output, published after the
-    /// function returns; otherwise it is a wave of its own (or staged in a batch).
-    pub(crate) fn down(&self, msgs: Vec<Msg>) {
-        let (terminal, inside) =
-            self.with_inner_edges(|_n, e| (e.value.terminal, e.wave.inside_run_wave));
-        if terminal {
-            return;
-        }
-        let frames = prepare_output(msgs);
-        if inside {
-            self.with_inner_edges_mut(|_, e| e.wave.run_out.extend(frames));
-            return;
-        }
-        if frames.is_empty() {
-            return;
-        }
-        let frames = if collecting_batch(&self.domain()) {
-            let flat: Wave<AnyValue> = frames.into_iter().flatten().collect();
-            if defer_to_batch(self, flat) {
-                return;
-            }
-            unreachable!("defer_to_batch accepts output while a batch is collecting")
-        } else {
-            frames
-        };
-        wave_register(self);
-        self.publish(frames);
-    }
-
-    /// Applies arrays to this node, then delivers what remains (R-wave).
-    fn publish(&self, frames: Vec<Wave<AnyValue>>) {
-        let out = self.apply_out(frames);
-        self.deliver_out(out);
-    }
-
-    /// Writes the node's own output into what it holds (values, invalidation,
-    /// terminal) and returns the arrays that remain to be sent. An INVALIDATE at a node
-    /// that retains no value is dropped (R-invalidation); nothing follows a terminal
-    /// (R-terminals).
-    fn apply_out(&self, frames: Vec<Wave<AnyValue>>) -> Vec<Wave<AnyValue>> {
-        let mut out = Vec::new();
-        for frame in frames {
-            if self.with_inner_edges(|_, e| e.value.terminal) {
-                break;
-            }
-            let mut kept = Vec::with_capacity(frame.len());
-            let mut values = Vec::new();
-            for m in frame {
-                match &m {
-                    Message::Data(value) => {
-                        let mut g = self.graph.borrow_mut();
-                        let (_n, e) = g.get_node_and_edges_mut(self.key());
-                        e.value.cache = Some(value.clone());
-                        e.value.has_data = true;
-                        values.push(value.clone());
-                    }
-                    Message::Resolved => {}
-                    Message::Invalidate => {
-                        // A node with no value drops an INVALIDATE (R-invalidation).
-                        let had_value = self.with_inner_edges_mut(|_, e| {
-                            let had = e.value.has_data;
-                            e.value.clear_values();
-                            had
-                        });
-                        if !had_value {
-                            continue;
-                        }
-                        values.clear();
-                    }
-                    Message::Complete | Message::Error(_) => {
-                        let ended = match &m {
-                            Message::Error(err) => DepTerminal::Error(format!("{err}").into()),
-                            _ => DepTerminal::Complete,
-                        };
-                        self.with_inner_edges_mut(|_, e| {
-                            e.value.terminal = true;
-                            e.value.ended = Some(ended);
-                        });
-                    }
-                    Message::Start | Message::Pending => continue,
-                }
-                kept.push(m);
-            }
-            if !values.is_empty() {
-                self.with_inner_edges_mut(|_, e| e.value.values = values);
-            }
-            if !kept.is_empty() {
-                out.push(kept);
-            }
-        }
-        out
-    }
-
-    /// Delivers arrays already applied to this node (R-wave). A pending node that ends
-    /// up with nothing settling gets exactly one RESOLVED from the kernel. A node that
-    /// sends without being pending marks its own cone first. Every array that carries
-    /// DATA, RESOLVED, INVALIDATE, COMPLETE or ERROR gets the PENDING prefix. All arrays
-    /// go to one subscriber before the next.
-    fn deliver_out(&self, mut out: Vec<Wave<AnyValue>>) {
-        let pending = self.with_inner_edges(|_, e| e.wave.pending);
-        if pending && !out.iter().flatten().any(Message::is_settling) {
-            out.extend(self.apply_out(vec![vec![Message::Resolved]]));
-        }
-        if out.is_empty() {
-            return;
-        }
-        if !pending && out.iter().flatten().any(Message::is_settling) {
-            self.mark_as_source();
-        }
-        self.with_inner_edges_mut(|_, e| e.wave.pending = false);
-        let out: Vec<Wave<AnyValue>> = out
-            .into_iter()
-            .map(|f| {
-                if f.iter().any(Message::is_settling) {
-                    let mut prefixed = Vec::with_capacity(f.len() + 1);
-                    prefixed.push(Message::Pending);
-                    prefixed.extend(f);
-                    prefixed
-                } else {
-                    f
-                }
-            })
-            .collect();
-        let subs = self.with_aux(snapshot_subscribers);
-        with_delivery_scope(&self.domain(), || deliver_subscriber_snapshot(subs, &out));
-        if self.with_inner_edges(|_, e| e.value.terminal) {
-            self.close_ended_lifetime();
-        }
-    }
-
-    /// A node that ends closes its lifetime at once (R-lifetime, R-terminals): it
-    /// releases its dependencies, runs its cleanup and drops its private state, and
-    /// keeps its values, terminal and subscribers.
-    fn close_ended_lifetime(&self) {
-        let (unsubs, lifetime, restored) = self.with_inner_edges_aux_mut(|n, e, a| {
-            let lifetime = a.lifetime.take();
-            if let Some(lt) = &lifetime {
-                lt.signal.abort();
-            }
-            for b in &e.idx_boxes {
-                b.set(-1);
-            }
-            let unsubs: Vec<Unsub> = e.unsubs.iter_mut().filter_map(Option::take).collect();
-            let restored = restore_declared(n);
-            if restored.is_some() {
-                e.unsubs = (0..n.deps.len()).map(|_| None).collect();
-                e.idx_boxes = (0..n.deps.len())
-                    .map(|_| Rc::new(Cell::new(-1i64)))
-                    .collect();
-            }
-            e.state = DepState::new(n.deps.len());
-            (unsubs, lifetime, restored)
-        });
-        self.finish_close(unsubs, lifetime);
-        if let Some((old, new)) = restored {
-            self.notify_topology_deps_changed(&old, &new);
-        }
-    }
-
-    /// External deferred emit — the async late-emit path used by
-    /// [`crate::ctx::DeferredCtx`]: a FRESH wave from this node, under its own
-    /// wave-owner boundary (D30).
-    /// A kept ctx's output is an ordinary request, even inside a batch body. It runs
-    /// after the commit in request order, including when an updater failed; a body
-    /// that fails drops it with the body's other requests (R-request-order@3).
-    pub(crate) fn owned_down_from(&self, lifetime: u64, msgs: Wave<AnyValue>) {
-        if self.with_inner_edges(|_, e| e.value.terminal) {
-            return;
-        }
-        let frames = prepare_output(msgs);
-        self.publish_later(Some(lifetime), frames);
-    }
-
-    /// Publishes arrays as one wave of their own, under a fresh wave owner.
-    fn owned_publish(&self, frames: Vec<Wave<AnyValue>>) {
-        with_wave_owner(
-            self,
-            || {
-                if !self.with_inner_edges(|_, e| e.value.terminal) {
-                    wave_register(self);
-                    self.publish(frames);
-                }
-            },
-            || {},
-        );
-    }
-
-    // ── ctx.state + hooks (called from Ctx) ──
-
-    pub(crate) fn get_state(&self) -> Option<AnyValue> {
-        self.with_aux(|a| a.state.clone())
-    }
-    pub(crate) fn set_state(&self, v: AnyValue) {
-        // The old value may hold the last handle to another node: drop it after the
-        // arena borrow.
-        let old = self.with_aux_mut(|a| a.state.replace(v));
-        drop(old);
-    }
-
-    /// Whether the node is quiet (R-wave@2).
-    pub(crate) fn is_quiet(&self) -> bool {
-        self.with_config(|cfg| cfg.quiet)
-    }
-
-    /// A state node: no function and no dependencies.
-    pub(crate) fn is_state(&self) -> bool {
-        self.with_call(|c| c.handle.is_none()) && self.borrow().deps.is_empty()
-    }
-
-    pub(crate) fn subscriber_count(&self) -> usize {
-        self.with_aux(|a| a.subscribers.len())
-    }
-
-    pub(crate) fn is_active(&self) -> bool {
-        self.with_aux(|a| a.activated)
-    }
-}
-
-fn reset_wave_flags_inner(_n: &mut NodeTopologySlot, e: &mut DepEdges) {
-    e.wave.inside_run_wave = false;
-    e.wave.pending = false;
-    e.wave.run_out.clear();
-    e.state.clear_frames();
-    // A dependency's recorded value and terminal are cross-wave facts (the dep really
-    // did deliver or end), not wave transients; a panic-aborted wave keeps them.
-}
-
-/// Is `target` reachable upstream from `from` (following deps)? The rewire cycle-
-/// prevention DFS (R-rewire / D42). Node identity = (graph arena, node id).
-fn reachable_upstream(from: &Core, target: &Core) -> bool {
-    if !from.same_graph(target) {
-        return false;
-    }
-    let target_key = target.key();
-    let mut seen: HashSet<NodeKey> = HashSet::new();
-    let mut stack: Vec<NodeKey> = vec![from.key()];
-    let graph = from.graph.borrow();
-    if !graph.is_live_key(target_key) {
-        return false;
-    }
-    while let Some(key) = stack.pop() {
-        if !seen.insert(key) {
-            continue;
-        }
-        if !graph.is_live_key(key) {
-            continue;
-        }
-        if key == target_key {
-            return true;
-        }
-        // Through current and declared dependencies: a closing lifetime puts the
-        // declared ones back (R-request-order@2).
-        let topology = graph.get(key);
-        for dep in topology.deps.iter().chain(&topology.declared) {
-            stack.push(dep.key());
-        }
-    }
-    false
 }
 
 /// The options of [`Node::replace`]: the new instance's setup and recipe.
@@ -3703,40 +668,11 @@ pub struct NodeDefinition {
     pub quiet: bool,
 }
 
-/// A ctx.rewire change, applied to the dependency list current when it runs.
-pub(crate) enum LifetimeRewire {
-    Set(Vec<Core>),
-    Add(Core),
-    Remove(Core),
-}
-
-/// Puts a closing lifetime's declared dependencies back (R-request-order@2); returns
-/// the old and new lists when a rewire had changed them.
-fn restore_declared(n: &mut NodeTopologySlot) -> Option<(Vec<Core>, Vec<Core>)> {
-    if same_ordered_deps(&n.deps, &n.declared) {
-        return None;
-    }
-    let old = std::mem::replace(&mut n.deps, n.declared.clone());
-    Some((old, n.deps.clone()))
-}
-
-fn same_ordered_deps(old_deps: &[Core], new_deps: &[Core]) -> bool {
-    old_deps.len() == new_deps.len()
-        && old_deps
-            .iter()
-            .zip(new_deps)
-            .all(|(old_dep, new_dep)| old_dep.ptr_eq(new_dep))
-}
-
-/// The typed facade over the erased substrate node (D5). Re-types the boundary:
-/// `cache()`/`set()` downcast to `T`; deps are erased via [`Node::erased`].
+/// The typed facade over a node (D5): `cache` downcasts to `T`; a dependency is given
+/// as [`Node::erased`].
 ///
-/// No `PartialEq` bound (D49: the substrate does no value-equality — dedup is
-/// opt-in at the operator layer, e.g. `distinctUntilChanged`).
-///
-/// Every node belongs to a [`Graph`](crate::Graph): it is built by the
-/// graph (`graph.state`, `graph.node`, ...), and a batch is the graph's. There is no
-/// constructor outside a graph and no free `batch`:
+/// Every node belongs to a [`Graph`](crate::Graph): it is built by the graph
+/// (`graph.state`, `graph.node`, ...), and a batch is the graph's:
 ///
 /// ```compile_fail
 /// let s = graphrefly::Node::<i32>::state(1);
@@ -3758,288 +694,86 @@ pub struct Node<T> {
 }
 
 impl<T: 'static> Node<T> {
-    // Arena-level constructors for the kernel's own unit tests; shipped code builds
-    // every node through a Graph.
-    #[cfg(test)]
-    pub(crate) fn state_in_arena(arena: &GraphArena, initial: T) -> Node<T> {
-        Self::state_in_arena_with_dispatcher(arena, default_dispatcher(), initial)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn state_in_arena_with_dispatcher(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-        initial: T,
-    ) -> Node<T> {
-        Self::state_opts_in_arena_with_dispatcher(arena, dispatcher, initial, NodeOpts::default())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn state_empty_in_arena(arena: &GraphArena) -> Node<T> {
-        Self::state_empty_in_arena_with_dispatcher(arena, default_dispatcher())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn state_empty_in_arena_with_dispatcher(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-    ) -> Node<T> {
-        Self::state_empty_opts_in_arena_with_dispatcher(arena, dispatcher, NodeOpts::default())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn producer_opts_in_arena<F: Fn(&Ctx) + 'static>(
-        arena: &GraphArena,
-        opts: NodeOpts,
-        f: F,
-    ) -> Node<T> {
-        Self::producer_opts_in_arena_with_dispatcher(arena, default_dispatcher(), opts, f)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn derived_opts_in_arena<F: Fn(&Ctx) + 'static>(
-        arena: &GraphArena,
-        deps: Vec<Core>,
-        opts: NodeOpts,
-        f: F,
-    ) -> Node<T> {
-        Self::derived_opts_in_arena_with_dispatcher(arena, default_dispatcher(), deps, opts, f)
-    }
-
-    pub(crate) fn state_opts_in_arena_with_dispatcher(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-        initial: T,
-        opts: NodeOpts,
-    ) -> Node<T> {
-        Node {
-            core: Core::new_in_arena(
-                arena,
-                vec![],
-                None,
-                dispatcher,
-                Some(Rc::new(initial)),
-                opts,
-            ),
-            _t: PhantomData,
-        }
-    }
-
-    pub(crate) fn state_empty_opts_in_arena_with_dispatcher(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-        opts: NodeOpts,
-    ) -> Node<T> {
-        Node {
-            core: Core::new_in_arena(arena, vec![], None, dispatcher, None, opts),
-            _t: PhantomData,
-        }
-    }
-
-    pub(crate) fn producer_opts_in_arena_with_dispatcher<F: Fn(&Ctx) + 'static>(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-        opts: NodeOpts,
-        f: F,
-    ) -> Node<T> {
-        let factory = opts.factory.clone();
-        let handle = dispatcher.register(Rc::new(f));
-        let node = Node {
-            core: Core::new_in_arena(arena, vec![], Some(handle), dispatcher, None, opts.clone()),
-            _t: PhantomData,
-        };
-        node.core.with_node_state_mut(|_n, call, _cfg, _e| {
-            call.factory = factory;
-        });
-        node
-    }
-
-    pub(crate) fn derived_opts_in_arena_with_dispatcher<F: Fn(&Ctx) + 'static>(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-        deps: Vec<Core>,
-        opts: NodeOpts,
-        f: F,
-    ) -> Node<T> {
-        Self::derived_opts_initial_in_arena_with_dispatcher(arena, dispatcher, deps, opts, None, f)
-    }
-
-    pub(crate) fn derived_opts_initial_in_arena_with_dispatcher<F: Fn(&Ctx) + 'static>(
-        arena: &GraphArena,
-        dispatcher: Dispatcher,
-        deps: Vec<Core>,
-        opts: NodeOpts,
-        initial: Option<T>,
-        f: F,
-    ) -> Node<T> {
-        let factory = opts.factory.clone();
-        let handle = dispatcher.register(Rc::new(f));
-        let initial = initial.map(|value| Rc::new(value) as AnyValue);
-        let node = Node {
-            core: Core::new_in_arena(arena, deps, Some(handle), dispatcher, initial, opts.clone()),
-            _t: PhantomData,
-        };
-        {
-            // Thread the dep-terminal propagation policy (R-deps-terminal) into the inner —
-            // `Core::new` defaults to the plain derived behavior (auto-cascade, not an input).
-            node.core.with_node_state_mut(|_n, call, cfg, _e| {
-                cfg.complete = opts.complete;
-                cfg.error = opts.error;
-                cfg.invalidate = opts.invalidate;
-                call.factory = factory;
-            });
-        }
-        node
-    }
-
-    /// Writes a value as one DATA array: the crate-internal host write behind
-    /// [`State::set`]. Every occurrence stays DATA; the kernel never absorbs an equal
-    /// value (D49).
-    pub(crate) fn set(&self, v: T) {
-        self.down(vec![Message::Data(Rc::new(v))]);
-    }
-
-    /// Publishes one array from outside any function run, under its own wave owner: the
-    /// crate-internal host input behind [`State`].
-    ///
-    /// # Panics
-    ///
-    /// Panics when `msgs` contains PENDING or RESOLVED, which only the kernel sends
-    /// (R-wave); nothing of the array is applied.
-    pub(crate) fn down(&self, msgs: Wave<AnyValue>) {
-        // Rejections reach the caller, before the wave owner would turn them into the
-        // node's ERROR (R-failure).
-        reject_kernel_only_output(&msgs);
-        check_output_shape(&msgs);
-        crate::batch::assert_stageable(&self.core, &msgs);
-        // Inside a batch body the input is staged at once; during a wave it is a
-        // request that runs after the wave (R-request-order@2).
-        let d = self.core.domain();
-        if crate::batch::collecting_batch(&d) || !wave_in_flight(&d) {
-            with_wave_owner(&self.core, || self.core.down(msgs), || {});
-            return;
-        }
-        let core = self.core.clone();
-        request(&core.clone(), move || {
-            refuse_if_ended(&core);
-            with_wave_owner(&core, || core.down(msgs), || {});
-        });
-    }
-
-    /// The current cached value (downcast), or `None` for SENTINEL.
+    /// The retained value, downcast, or `None` when the node holds none.
     pub fn cache(&self) -> Option<T>
     where
         T: Clone,
     {
         self.core
-            .with_inner_edges(|_n, e| e.value.cache.clone())
+            .cache_any()
             .as_ref()
             .and_then(|a| a.downcast_ref::<T>().cloned())
     }
 
-    /// The node's lifecycle status (R-status-enum).
+    /// The node's status (R-node).
     pub fn status(&self) -> Status {
         self.core.status()
     }
 
-    /// Subscribes `sink`; returns the unsubscribe, which detaches it when called (the
-    /// node closes its lifetime when its last subscriber leaves, R-lifetime@2).
+    /// Subscribes `sink`; returns the unsubscribe. Both are requests (R-request-order):
+    /// during a wave or a batch body they run after it.
     ///
     /// The sink receives every array the node delivers, the first one being START
     /// with the node's retained values and, if it has ended, its terminal
-    /// (R-subscription). An ended node can be subscribed: it gives that snapshot and
-    /// sends nothing more. During a wave, or in a batch body, the subscription and the
-    /// unsubscribe are requests that run after the wave or the commit
-    /// (R-request-order@2), so a sink that unsubscribes itself still receives the rest
-    /// of that wave. A panicking sink goes to the graph's host reporter (R-failure@3).
+    /// (R-subscription). A panicking sink goes to the graph's host reporter
+    /// (R-failure).
     pub fn subscribe(&self, sink: impl Fn(&[Msg]) + 'static) -> Unsub {
-        self.subscribe_with_kind(sink, SubscriberKind::External)
-    }
-
-    fn subscribe_with_kind(&self, sink: impl Fn(&[Msg]) + 'static, kind: SubscriberKind) -> Unsub {
-        // R-failure@3: a user sink's panic goes to the host reporter, not into a node.
-        let domain = Rc::downgrade(&self.core.graph);
-        let sink: Sink = Rc::new(crate::report::guard_sink(sink, move || {
-            domain.upgrade().and_then(|graph| graph_reporter(&graph))
-        }));
-        let d = self.core.domain();
-        if !wave_in_flight(&d) && !crate::batch::collecting_batch(&d) {
-            return requested_unsubscribe(&self.core, subscribe_now(&self.core, sink, kind));
-        }
-        // During a wave, or in a batch body, the subscription is a request that runs
-        // after the wave or the commit (R-request-order@2); an unsubscribe before then
-        // cancels it.
-        let slot = Rc::new(RefCell::new(QueuedSubscription::Waiting));
-        let core = self.core.clone();
-        let pending = slot.clone();
-        request(&self.core, move || {
-            if matches!(*pending.borrow(), QueuedSubscription::Waiting) {
-                let unsub = subscribe_now(&core, sink, kind);
-                *pending.borrow_mut() = QueuedSubscription::Active(unsub);
-            }
-        });
-        let domain_core = Rc::downgrade(&self.core.graph);
-        Box::new(move || {
-            let state = std::mem::replace(&mut *slot.borrow_mut(), QueuedSubscription::Cancelled);
-            if let QueuedSubscription::Active(unsub) = state {
-                match domain_core.upgrade() {
-                    Some(graph) => {
-                        request_reporting(&graph_domain(&graph), graph_reporter(&graph), unsub);
-                    }
-                    None => unsub(),
-                }
-            }
-        })
+        self.core.subscribe_sink(sink)
     }
 
     /// Gives the node a new instance under the same id and subscribers
-    /// (R-request-order@2): the current lifetime closes, and the new instance has
-    /// `deps`, `f`, and the setup and recipe of `opts` (or none); the node's policies
-    /// stay. An active node starts the new instance as on a first activation, and its
-    /// subscribers receive START and the new snapshot. A request: during a wave it runs
-    /// after the wave.
+    /// (R-request-order): the current lifetime closes, and the new instance has `deps`,
+    /// `f`, and the setup and recipe of `opts` (or none); the node's policies stay. A
+    /// request: during a wave it runs after the wave.
     ///
     /// # Panics
     ///
-    /// Panics for a state node, a duplicate dependency, another graph's node, the node
-    /// itself, or a node that depends on it through current or declared dependencies.
+    /// Panics for a state node, another graph's node, the node itself, or a node that
+    /// depends on it through current or declared dependencies.
     pub fn replace<F: Fn(&Ctx) + 'static>(&self, deps: Vec<Core>, f: F, opts: ReplaceOpts) {
         assert!(
             !self.core.is_state(),
-            "replace: a state node has no function to replace (R-request-order)"
+            "replace: {} is not a computed node",
+            self.core.graph_id()
         );
-        self.core.check_new_deps("replace", &deps);
-        let core = self.core.clone();
-        let f: NodeFn = Rc::new(f);
-        request(&self.core, move || {
-            // Checked again when it runs, on the topology the requests before it
-            // committed (R-request-order@2), and before the old lifetime closes.
-            core.check_new_deps("replace", &deps);
-            core.replace_instance(deps, f, opts.setup, opts.recipe);
-        });
+        for d in &deps {
+            assert!(
+                d.same_graph(&self.core),
+                "replace: a dependency belongs to a different graph; cross-graph deps require a wire bridge"
+            );
+        }
+        let deps = deps.iter().map(|d| d.idx).collect();
+        // A new instance revokes the old one's checkpoint contributions (graphrefly-rs:D12),
+        // when the replace runs and is not refused.
+        let key = self.core.identity_key();
+        self.core.k.replace(
+            self.core.idx,
+            deps,
+            Rc::new(f),
+            opts.setup,
+            opts.recipe,
+            Box::new(move || crate::checkpoint::unregister_backend_state_contributor_key(key)),
+        );
     }
 
-    /// The node's current definition (R-node@2): its declared dependencies, its current
+    /// The node's current definition (R-node): its declared dependencies, its current
     /// instance's function, setup and recipe, and its policies. Reading changes nothing.
     pub fn definition(&self) -> NodeDefinition {
-        let deps = self.core.with_inner_edges(|n, _| n.declared.clone());
-        let function = self
-            .core
-            .with_call(|c| c.handle.map(|h| (c.dispatcher.clone(), h)))
-            .and_then(|(dispatcher, handle)| dispatcher.function(handle));
-        self.core.with_config(|cfg| NodeDefinition {
-            deps,
-            function,
-            setup: cfg.setup.clone(),
-            recipe: cfg.recipe.clone(),
-            complete: cfg.complete,
-            error: cfg.error,
-            invalidate: cfg.invalidate,
-            quiet: cfg.quiet,
-        })
+        let n = self.core.knode();
+        let d = n.d.borrow();
+        NodeDefinition {
+            deps: d.declared.iter().map(|&i| self.core.k.core(i)).collect(),
+            function: d.fn_.clone(),
+            setup: d.setup.clone(),
+            recipe: d.recipe.clone(),
+            complete: d.complete,
+            error: d.error,
+            invalidate: d.invalidate,
+            quiet: d.quiet,
+        }
     }
 
-    /// The erased core, for wiring this node as a dep of a `derived` node.
+    /// The erased handle, for wiring this node as a dependency.
     pub fn erased(&self) -> Core {
         self.core.clone()
     }
@@ -4050,11 +784,26 @@ impl<T: 'static> Node<T> {
             _t: PhantomData,
         }
     }
+
+    /// Host input to a state node as one array (crate-internal).
+    pub(crate) fn down(&self, msgs: Wave<AnyValue>) {
+        self.core.host_down(msgs);
+    }
+
+    pub(crate) fn set(&self, v: T) {
+        self.down(vec![Message::Data(Rc::new(v))]);
+    }
 }
 
-/// A cheap handle clone — both `Node`s address the SAME underlying node (the shared
-/// `Rc<RefCell<…>>`), like cloning a [`Core`]. Manual (not `#[derive]`) so it does
-/// NOT require `T: Clone` — the value type need not be cloneable for the handle to be.
+impl<T> Clone for Node<T> {
+    fn clone(&self) -> Self {
+        Node {
+            core: self.core.clone(),
+            _t: PhantomData,
+        }
+    }
+}
+
 /// A state node's handle, the only host input (R-wave; graphrefly-rs:D3): a wave starts
 /// from `set`, `invalidate`, `complete` or `error` on a state node. Dereferences to its
 /// [`Node`] for subscribing, reading and use as a dependency.
@@ -4068,22 +817,18 @@ impl<T: 'static> State<T> {
     }
 
     /// The state's node.
-    #[must_use]
     pub fn node(&self) -> &Node<T> {
         &self.node
     }
 
     /// The state's node, by value.
-    #[must_use]
     pub fn into_node(self) -> Node<T> {
         self.node
     }
 
-    /// Writes a value, or a value computed by [`StateWrite::from_fn`], as one DATA
-    /// wave (R-request-order@2). A value is written as it is: every occurrence stays
-    /// DATA, an equal value included. A function runs when the write runs, in request
-    /// order, on the state's value then (in a batch body, on the writes staged before
-    /// it, at the commit); returning `None` writes nothing.
+    /// Writes a value, or a function of the state's value when the write takes its
+    /// place in request order (in a batch, at the commit); returning `None` writes
+    /// nothing (graphrefly-rs:D3).
     ///
     /// # Panics
     ///
@@ -4092,60 +837,34 @@ impl<T: 'static> State<T> {
     /// function fails that write (in a batch, every write of the commit) and reaches
     /// the write's caller, or the host reporter when the write was queued.
     pub fn set(&self, write: impl Into<StateWrite<T>>) {
-        self.assert_open();
         match write.into().0 {
             StateWriteKind::Value(v) => self.node.set(v),
-            StateWriteKind::Fn(f) => self.set_with(f),
-        }
-    }
-
-    fn set_with(&self, f: Box<WriteFn<T>>) {
-        let erased: crate::batch::StagedWrite = Box::new(move |current: Option<AnyValue>| {
-            let current = current.as_ref().and_then(|v| v.downcast_ref::<T>());
-            f(current).map(|v| Rc::new(v) as AnyValue)
-        });
-        if crate::batch::collecting_batch(&self.node.core.domain()) {
-            // A write after a terminal staged for this state is refused, as a value
-            // write is (R-wave: a terminal is last).
-            crate::batch::assert_stageable(&self.node.core, &[Message::Complete]);
-            let staged = crate::batch::stage_write(&self.node.core, erased);
-            debug_assert!(staged, "a collecting batch stages the write");
-            return;
-        }
-        let core = self.node.core.clone();
-        request(&self.node.core, move || {
-            // Checked before the write function runs: it does not run for an ended
-            // state.
-            refuse_if_ended(&core);
-            if let Some(v) = erased(core.cache_any()) {
-                with_wave_owner(&core, || core.down(vec![Message::Data(v)]), || {});
+            StateWriteKind::Fn(f) => {
+                let erased: WriteFn = Box::new(move |current: Option<&AnyValue>| {
+                    let current = current.and_then(|v| v.downcast_ref::<T>());
+                    f(current).map(|v| Rc::new(v) as AnyValue)
+                });
+                self.node
+                    .core
+                    .k
+                    .host_input(self.node.core.idx, Vec::new(), Some(erased));
             }
-        });
+        }
     }
 
     /// Removes the retained value, if any, as one INVALIDATE wave (R-invalidation).
     pub fn invalidate(&self) {
-        self.assert_open();
         self.node.down(vec![Message::Invalidate]);
     }
 
     /// Ends the state with COMPLETE (R-terminals).
     pub fn complete(&self) {
-        self.assert_open();
         self.node.down(vec![Message::Complete]);
     }
 
-    /// Ends the state with ERROR carrying `error` (R-terminals).
-    pub fn error(&self, error: impl Into<GraphError>) {
-        self.assert_open();
-        self.node.down(vec![Message::Error(error.into())]);
-    }
-
-    fn assert_open(&self) {
-        assert!(
-            !self.node.core.with_inner_edges(|_, e| e.value.terminal),
-            "host input to an ended state is refused (R-terminals)"
-        );
+    /// Ends the state with ERROR carrying `error`'s message (R-terminals).
+    pub fn error(&self, error: impl std::fmt::Display) {
+        self.node.down(vec![Message::error(error)]);
     }
 }
 
@@ -4154,11 +873,11 @@ impl<T: 'static> State<T> {
 pub struct StateWrite<T>(StateWriteKind<T>);
 
 /// The function of a [`StateWrite::from_fn`] write.
-type WriteFn<T> = dyn FnOnce(Option<&T>) -> Option<T>;
+type StateWriteFn<T> = dyn FnOnce(Option<&T>) -> Option<T>;
 
 enum StateWriteKind<T> {
     Value(T),
-    Fn(Box<WriteFn<T>>),
+    Fn(Box<StateWriteFn<T>>),
 }
 
 impl<T> StateWrite<T> {
@@ -4194,1634 +913,4 @@ impl<T> std::ops::Deref for State<T> {
     fn deref(&self) -> &Node<T> {
         &self.node
     }
-}
-
-impl<T> Clone for Node<T> {
-    fn clone(&self) -> Self {
-        Node {
-            core: self.core.clone(),
-            _t: PhantomData,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    /// A bare arena with the Graph constructor names, for the kernel unit tests that
-    /// count a node's handles or arena slots: a Graph's registry holds a handle of its
-    /// own to every node it owns.
-    struct TestArena(GraphArena);
-
-    impl TestArena {
-        fn new() -> Self {
-            Self(GraphArena::new())
-        }
-
-        fn state<T: 'static>(&self, initial: T) -> State<T> {
-            State::from_node(Node::state_in_arena(&self.0, initial))
-        }
-
-        fn state_empty<T: 'static>(&self) -> State<T> {
-            State::from_node(Node::state_empty_in_arena(&self.0))
-        }
-
-        fn node_opts<T: 'static, F: Fn(&Ctx) + 'static>(
-            &self,
-            deps: Vec<Core>,
-            f: F,
-            opts: crate::graph::GraphNodeOpts,
-        ) -> Node<T> {
-            Node::derived_opts_in_arena(&self.0, deps, opts.node, f)
-        }
-
-        fn producer<T: 'static, F: Fn(&Ctx) + 'static>(&self, f: F) -> Node<T> {
-            Node::producer_opts_in_arena(&self.0, NodeOpts::default(), f)
-        }
-
-        fn producer_opts<T: 'static, F: Fn(&Ctx) + 'static>(
-            &self,
-            f: F,
-            opts: crate::graph::GraphNodeOpts,
-        ) -> Node<T> {
-            Node::producer_opts_in_arena(&self.0, opts.node, f)
-        }
-
-        fn batch<R, E>(&self, f: impl FnOnce() -> Result<R, E>) -> Result<R, E> {
-            crate::batch::batch_in(&self.0.domain(), f)
-        }
-    }
-
-    #[test]
-    fn generated_id_claims_are_bounded_by_live_arena_nodes() {
-        let arena = TestArena::new();
-        for _ in 0..1000 {
-            let inner = arena.producer::<i32, _>(|_| {});
-            let id = inner.erased().graph_id();
-            assert!(arena.0 .0.borrow().node_ids.contains(&id));
-            assert_eq!(arena.0 .0.borrow().node_ids.len(), 1);
-            drop(inner);
-            assert!(arena.0 .0.borrow().node_ids.is_empty());
-        }
-        let named = arena.producer::<i32, _>(|_| {});
-        named.erased().set_graph_id("reserved".into());
-        drop(named);
-        assert!(arena.0 .0.borrow().node_ids.contains("reserved"));
-    }
-
-    /// Collect a subscriber's message-kind tags into a shared Vec for shape asserts.
-    type KindLog = Rc<RefCell<Vec<String>>>;
-
-    /// Node options whose setup returns a cleanup that runs `f`.
-    fn with_cleanup(f: impl Fn() + 'static) -> NodeOpts {
-        let f = Rc::new(f);
-        NodeOpts::default().with_setup(move |_| {
-            let f = f.clone();
-            crate::lifetime::cleanup(move |_| f())
-        })
-    }
-
-    fn recorder() -> (KindLog, impl Fn(&[Msg]) + 'static) {
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let l2 = log.clone();
-        (log, move |msgs: &[Msg]| {
-            l2.borrow_mut()
-                .extend(msgs.iter().map(|m| format!("{m:?}")));
-        })
-    }
-
-    #[test]
-    fn status_freshness_and_terminality() {
-        let status = |cache, output| Status {
-            cache,
-            output,
-            lifecycle: Lifecycle::Active,
-        };
-        assert!(status(CacheStatus::Ready, OutputStatus::Open).is_fresh());
-        assert!(!status(CacheStatus::Stale, OutputStatus::Open).is_fresh());
-        assert!(!status(CacheStatus::Empty, OutputStatus::Open).is_fresh());
-        assert!(status(CacheStatus::Ready, OutputStatus::Completed).is_terminal());
-        assert!(!status(CacheStatus::Ready, OutputStatus::Open).is_terminal());
-        assert_eq!(
-            status(CacheStatus::Ready, OutputStatus::Errored).label(),
-            "errored"
-        );
-    }
-
-    #[test]
-    fn state_node_push_on_subscribe_and_set() {
-        let g = crate::graph::graph();
-        let s = g.state::<i32>(1);
-        let (log, sink) = recorder();
-        let _u = s.subscribe(sink);
-        // push-on-subscribe: START then cached DATA (R-push-subscribe).
-        assert_eq!(*log.borrow(), vec!["START", "DATA"]);
-        assert_eq!(s.cache(), Some(1));
-
-        s.set(2);
-        // the kernel's PENDING prefix leads the host write's DATA (R-wave).
-        assert_eq!(*log.borrow(), vec!["START", "DATA", "PENDING", "DATA"]);
-        assert_eq!(s.cache(), Some(2));
-        assert_eq!(s.status().cache, crate::CacheStatus::Ready);
-    }
-
-    #[test]
-    fn batch_commits_one_array_and_rollback_delivers_nothing() {
-        let g = crate::graph::graph();
-        // R-request-order: a batch delivers nothing before its commit, and its writes
-        // to one node commit as one array; a rollback drops them with nothing to undo.
-        let s = g.state::<i32>(0);
-        let (log, sink) = recorder();
-        let _u = s.subscribe(sink);
-        log.borrow_mut().clear();
-
-        g.batch(|| -> Result<_, ()> {
-            s.set(1);
-            s.set(2);
-            assert!(log.borrow().is_empty());
-            assert_eq!(s.cache(), Some(0));
-
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(*log.borrow(), vec!["PENDING", "DATA", "DATA"]);
-        assert_eq!(s.cache(), Some(2));
-
-        log.borrow_mut().clear();
-        let failed = g.batch(|| {
-            s.set(3);
-            assert!(log.borrow().is_empty());
-            Err::<(), _>("cancelled")
-        });
-        assert_eq!(failed, Err("cancelled"));
-        assert!(log.borrow().is_empty());
-        assert_eq!(s.cache(), Some(2));
-    }
-
-    #[test]
-    fn d49_repeated_equal_value_stays_data() {
-        let g = crate::graph::graph();
-        // D49 (supersedes D15): every occurrence is DATA — NO equals-substitution.
-        // Probe: fromIter([1,1,1]) must be [DATA,DATA,DATA] so take/scan/count work.
-        let s = g.state::<i32>(5);
-        let (log, sink) = recorder();
-        let _u = s.subscribe(sink);
-        s.set(5); // unchanged value → still DATA (never absorbed to RESOLVED)
-        assert_eq!(*log.borrow(), vec!["START", "DATA", "PENDING", "DATA"]);
-        assert_eq!(s.status().cache, crate::CacheStatus::Ready);
-        s.set(5); // again → still DATA
-        assert_eq!(
-            *log.borrow(),
-            vec!["START", "DATA", "PENDING", "DATA", "PENDING", "DATA"]
-        );
-        assert_eq!(s.status().cache, crate::CacheStatus::Ready);
-    }
-
-    #[test]
-    fn sink_panic_goes_to_host_reporter_and_is_not_the_node_error() {
-        // R-failure@3: a sink failure has no node to end. It goes to the host reporter,
-        // the node keeps running, and the wave guard is clear afterwards.
-        let reports = Rc::new(RefCell::new(Vec::<crate::HostFailure>::new()));
-        let arena = GraphArena::with_reporter(Some({
-            let reports = reports.clone();
-            Rc::new(move |f: &crate::HostFailure| reports.borrow_mut().push(f.clone()))
-        }));
-        let source = Node::<i32>::state_empty_in_arena(&arena);
-        let derived: Node<i32> = Node::derived_opts_in_arena(
-            &arena,
-            vec![source.erased()],
-            NodeOpts::default(),
-            |_ctx| {},
-        );
-        let _u = derived.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                if msgs.iter().any(|m| matches!(m, Message::Resolved)) {
-                    panic!("resolved callback panic");
-                }
-            },
-        );
-
-        source.set(1);
-        source.set(2);
-
-        assert_eq!(
-            *reports.borrow(),
-            vec![
-                crate::HostFailure {
-                    source: "sink".into(),
-                    error: "resolved callback panic".into()
-                };
-                2
-            ]
-        );
-        assert_ne!(derived.status().output, crate::OutputStatus::Errored);
-        assert!(
-            !derived.core.with_inner_edges(|_, e| e.wave.inside_run_wave),
-            "the wave guard is clear after the wave"
-        );
-    }
-
-    #[test]
-    fn d1_drop_releases_upstream_subscription_and_runs_cleanup() {
-        let g = TestArena::new();
-        // D1: dropping an active node (no explicit unsubscribe) must detach from its
-        // deps and fire its cleanup hooks — Rust has no GC to reap the dead sink.
-        let deactivated = Rc::new(Cell::new(false));
-        let a = g.state::<i32>(1);
-        {
-            let flag = deactivated.clone();
-            let mid: Node<i32> = g.node_opts(
-                vec![a.erased()],
-                |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap() + 1),
-                crate::graph::GraphNodeOpts::default()
-                    .with_node(with_cleanup(move || flag.set(true))),
-            );
-            let _sub = mid.subscribe(|_| {}); // activates mid: setup + fn, subscribes to a
-            assert!(!deactivated.get());
-            // `mid` + `_sub` drop here → mid's Core refcount hits 0 → Drop runs cleanup.
-        }
-        assert!(
-            deactivated.get(),
-            "dropping an active node runs its lifetime cleanup + detaches from deps (D1)"
-        );
-        // `a` survived (still held), its sink was removed; a fresh subscribe still works.
-        let (log, sink) = recorder();
-        let _u = a.subscribe(sink);
-        assert_eq!(*log.borrow(), vec!["START", "DATA"]);
-    }
-
-    #[test]
-    fn producer_runs_once_on_activation() {
-        let g = crate::graph::graph();
-        let p = g.producer::<i32, _>(|ctx| ctx.emit(42i32));
-        let (log, sink) = recorder();
-        let _u = p.subscribe(sink);
-        // the first run's output is the START snapshot: no PENDING precedes it.
-        assert_eq!(*log.borrow(), vec!["START", "DATA"]);
-        assert_eq!(p.cache(), Some(42));
-    }
-
-    #[test]
-    fn a_kernel_node_has_no_first_run_gate() {
-        let g = crate::graph::graph();
-        // The kernel runs a function on whatever its dependencies delivered; waiting
-        // for every dependency to have a value is derived and effect sugar
-        // (graphrefly:D797 (9)).
-        let a = g.state_empty::<i32>();
-        let b = g.state_empty::<i32>();
-        let runs = Rc::new(Cell::new(0usize));
-        let r2 = runs.clone();
-        let sum: Node<i32> = g.node(vec![a.erased(), b.erased()], move |ctx| {
-            r2.set(r2.get() + 1);
-            if let (Some(x), Some(y)) = (ctx.dep(0).value::<i32>(), ctx.dep(1).value::<i32>()) {
-                ctx.emit(*x + *y);
-            }
-        });
-        let (log, sink) = recorder();
-        let _u = sum.subscribe(sink);
-        // The first run happens on activation, though neither dependency has a value.
-        assert_eq!(runs.get(), 1);
-        assert_eq!(*log.borrow(), vec!["START"]);
-
-        a.set(3);
-        assert_eq!(runs.get(), 2);
-        assert_eq!(sum.cache(), None);
-
-        b.set(4);
-        assert_eq!(runs.get(), 3);
-        assert_eq!(sum.cache(), Some(7));
-        assert_eq!(
-            *log.borrow(),
-            vec!["START", "PENDING", "RESOLVED", "PENDING", "DATA"]
-        );
-    }
-
-    #[test]
-    fn diamond_recomputes_exactly_once_two_phase() {
-        let g = crate::graph::graph();
-        // A → B, A → C, B → D, C → D. D must join once per A update, glitch-free.
-        let a = g.state_empty::<i32>();
-        let b: Node<i32> = g.node(vec![a.erased()], |ctx| {
-            if let Some(v) = ctx.dep(0).value::<i32>() {
-                ctx.emit(*v + 1)
-            }
-        });
-        let c: Node<i32> = g.node(vec![a.erased()], |ctx| {
-            if let Some(v) = ctx.dep(0).value::<i32>() {
-                ctx.emit(*v * 10)
-            }
-        });
-        let d_runs = Rc::new(Cell::new(0usize));
-        let dr = d_runs.clone();
-        let d: Node<i32> = g.node(vec![b.erased(), c.erased()], move |ctx| {
-            let (Some(x), Some(y)) = (ctx.dep(0).value::<i32>(), ctx.dep(1).value::<i32>()) else {
-                return;
-            };
-            dr.set(dr.get() + 1);
-            ctx.emit(*x + *y);
-        });
-        let (log, sink) = recorder();
-        let _u = d.subscribe(sink);
-
-        a.set(2); // B=3, C=20, D=23 — D fires EXACTLY once (R-diamond)
-        assert_eq!(d_runs.get(), 1);
-        assert_eq!(d.cache(), Some(23));
-        // the PENDING mark precedes the DATA: D settles once on both of its inputs.
-        assert_eq!(*log.borrow(), vec!["START", "PENDING", "DATA"]);
-
-        a.set(5); // B=6, C=50, D=56 — once more
-        assert_eq!(d_runs.get(), 2);
-        assert_eq!(d.cache(), Some(56));
-    }
-
-    #[test]
-    fn rom_ram_deactivation_clears_compute_cache() {
-        let g = crate::graph::graph();
-        let a = g.state::<i32>(7); // ROM: state node retains across disconnect
-        let dbl: Node<i32> = g.node(vec![a.erased()], |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap() * 2)
-        });
-        let (_log, sink) = recorder();
-        let u = dbl.subscribe(sink);
-        assert_eq!(dbl.cache(), Some(14));
-        assert_eq!(dbl.status().cache, crate::CacheStatus::Ready);
-
-        u(); // last subscriber leaves → dbl deactivates
-             // RAM: compute node cleared its cache; ROM: state node kept its value.
-        assert_eq!(dbl.cache(), None);
-        assert_eq!(dbl.status().cache, crate::CacheStatus::Empty);
-        assert_eq!(a.cache(), Some(7));
-    }
-
-    #[test]
-    fn subscribe_to_ended_node_gets_start_last_data_and_terminal() {
-        let g = crate::graph::graph();
-        // R-terminals / R-subscription@3: an ended node stays subscribable; a late
-        // subscriber gets START, the last DATA array and the terminal.
-        let s = g.state::<i32>(1);
-        let _u = s.subscribe(|_| {});
-        s.down(vec![Message::Complete]);
-        assert_eq!(s.status().output, crate::OutputStatus::Completed);
-        let (log, sink) = recorder();
-        let _u2 = s.subscribe(sink);
-        assert_eq!(*log.borrow(), vec!["START", "DATA", "COMPLETE"]);
-    }
-
-    #[test]
-    #[should_panic(expected = "host input to an ended state is refused")]
-    fn set_on_ended_state_is_refused() {
-        let g = crate::graph::graph();
-        // R-terminals: host input to an ended node is refused.
-        let s = g.state::<i32>(1);
-        let (log, sink) = recorder();
-        let _u = s.subscribe(sink);
-        s.down(vec![Message::Complete]);
-        assert_eq!(*log.borrow(), vec!["START", "DATA", "PENDING", "COMPLETE"]);
-        s.set(5);
-    }
-
-    #[test]
-    fn b32_dropped_node_unregisters_its_fn_releasing_captures() {
-        let g = TestArena::new();
-        // A guard captured by the fn verifies that dropping the node frees its fn
-        // slot, releasing the fn and its captured handles.
-        struct DropFlag(Rc<Cell<bool>>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.set(true);
-            }
-        }
-        let fn_dropped = Rc::new(Cell::new(false));
-        {
-            let guard = DropFlag(fn_dropped.clone());
-            let p = g.producer::<i32, _>(move |ctx| {
-                let _hold = &guard; // the fn captures the guard (stands in for a captured Core)
-                ctx.emit(1i32);
-            });
-            let _u = p.subscribe(|_| {});
-            assert!(
-                !fn_dropped.get(),
-                "the fn (and its capture) is live while the node is"
-            );
-            // `p` + `_u` drop here → p's Core refcount → 0 → the slot is freed → dispatcher
-            // .unregister → the table drops the fn → the captured guard drops.
-        }
-        assert!(
-            fn_dropped.get(),
-            "a dropped node unregisters its fn from the table, releasing the fn's captures (B32)"
-        );
-    }
-
-    #[test]
-    fn private_state_replace_drops_captured_core_borrow_free() {
-        let g = crate::graph::graph();
-        // B49/D71 regression: replacing private state must drop the old value AFTER
-        // releasing the GraphCore borrow. The old value may hold the last handle to
-        // another node; dropping that handle re-enters Core::drop on the same arena.
-        let a = g.state::<i32>(1);
-        let held = g.clone();
-        let d: Node<i32> = g.node(vec![a.erased()], move |ctx| {
-            ctx.state_set(held.state::<i32>(99));
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap());
-        });
-        let _u = d.subscribe(|_| {});
-
-        a.set(2);
-        assert_eq!(d.cache(), Some(2));
-    }
-
-    #[test]
-    fn subscriber_callback_drops_handle_borrow_free() {
-        let g = crate::graph::graph();
-        // DR-8/B54 owner-execution invariant: callbacks run only after the owner arena
-        // mutation borrow has been released. A subscriber may drop the last handle to
-        // another same-arena node, which re-enters Core::drop; holding the owner borrow
-        // across the callback would panic.
-        let held: Rc<RefCell<Option<Node<i32>>>> =
-            Rc::new(RefCell::new(Some(g.producer::<i32, _>(|_| {}))));
-        let source = g.state_empty::<i32>();
-        let h = held.clone();
-        let _u = source.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |m: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    if matches!(m, Message::Data(_)) {
-                        let _ = h.borrow_mut().take();
-                    }
-                };
-                for m in msgs {
-                    handle(m);
-                }
-            },
-        );
-
-        source.set(1);
-
-        assert!(held.borrow().is_none());
-        assert_eq!(source.cache(), Some(1));
-    }
-
-    #[test]
-    fn drop_returns_arena_slot_when_cleanup_hook_panics() {
-        let g = TestArena::new();
-        // B49/D71 regression: Core::drop takes the node's slot out of the arena before
-        // running cleanup. Even if a user cleanup hook panics, the slot id must be
-        // returned to the free list.
-        let probe = g.state::<i32>(0);
-        let free_len = || probe.core.graph.borrow().free.len();
-        let free_before = free_len();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let p = g.producer_opts::<i32, _>(
-                |ctx| {
-                    ctx.emit(1i32);
-                },
-                crate::graph::GraphNodeOpts::default()
-                    .with_node(with_cleanup(|| panic!("cleanup boom"))),
-            );
-            let _u = p.subscribe(|_| {});
-        }));
-        // R-failure@3: the cleanup's panic goes to the host reporter.
-        assert!(result.is_ok());
-        let free_after = free_len();
-        assert!(
-            free_after > free_before,
-            "panicking cleanup still returns the arena slot to the free list"
-        );
-    }
-
-    #[test]
-    fn drop_unregisters_fn_even_when_cleanup_hook_panics() {
-        let g = crate::graph::graph();
-        // DR-8/B54 side-table cleanup regression: the call slot must unregister before
-        // the lifetime cleanup runs, or a panicking cleanup strands the dispatcher
-        // fn slot and every Core/resource captured by the fn.
-        struct DropFlag(Rc<Cell<bool>>);
-        impl Drop for DropFlag {
-            fn drop(&mut self) {
-                self.0.set(true);
-            }
-        }
-
-        let fn_dropped = Rc::new(Cell::new(false));
-        let result = catch_unwind(AssertUnwindSafe({
-            let fn_dropped = fn_dropped.clone();
-            move || {
-                let guard = DropFlag(fn_dropped);
-                let p = g.producer_opts::<i32, _>(
-                    move |ctx| {
-                        let _keep = &guard;
-                        ctx.emit(1i32);
-                    },
-                    crate::graph::GraphNodeOpts::default()
-                        .with_node(with_cleanup(|| panic!("cleanup boom"))),
-                );
-                let _u = p.subscribe(|_| {});
-            }
-        }));
-
-        assert!(
-            result.is_ok(),
-            "the cleanup's panic goes to the host reporter"
-        );
-        assert!(
-            fn_dropped.get(),
-            "dispatcher unregister must drop fn captures even if user cleanup panics"
-        );
-    }
-
-    #[test]
-    fn identity_key_changes_when_arena_slot_is_reused() {
-        let g = crate::graph::graph();
-        let first = g.producer_opts::<i32, _>(
-            |_| {},
-            crate::graph::GraphNodeOpts::default().with_node(NodeOpts {
-                factory: Some("first".to_owned()),
-                ..NodeOpts::default()
-            }),
-        );
-        let first_key = first.erased().identity_key();
-        drop(first);
-
-        let second = g.producer_opts::<i32, _>(
-            |_| {},
-            crate::graph::GraphNodeOpts::default().with_node(NodeOpts {
-                factory: Some("second".to_owned()),
-                ..NodeOpts::default()
-            }),
-        );
-        let second_key = second.erased().identity_key();
-
-        assert_ne!(
-            first_key, second_key,
-            "D51 synthetic describe ids must not inherit across reused arena slots"
-        );
-    }
-
-    #[test]
-    fn arena_generation_key_rejects_reused_slot() {
-        // DR-8/B54 owner-execution prep: arena entries are addressed by slot +
-        // generation, so a stale key cannot hit a later node that reused the slot.
-        let arena = GraphArena::new();
-        let first = Node::<i32>::state_in_arena(&arena, 1);
-        let old_key = first.core.key();
-        let old_weak = first.core.downgrade();
-        assert!(old_weak.borrowed_core().is_some());
-        drop(first);
-
-        let second = Node::<i32>::state_in_arena(&arena, 2);
-        let new_key = second.core.key();
-        assert_eq!(
-            old_key.id, new_key.id,
-            "isolated arena should reuse the just-freed slot"
-        );
-        assert_ne!(old_key.generation, new_key.generation);
-        assert!(
-            !arena.0.borrow().is_live_key(old_key),
-            "the old generation key is stale after slot reuse"
-        );
-
-        // A stale weak dep-callback entry is a no-op and must not disturb the new node.
-        old_weak.receive_from_dep(0, &[Message::Start]);
-        assert_eq!(second.cache(), Some(2));
-        assert_eq!(second.status().cache, crate::CacheStatus::Ready);
-    }
-
-    #[test]
-    fn active_wave_deferred_delivery_drain_uses_borrowed_core() {
-        let g = crate::graph::graph();
-        // DR-8/B54: when a DATA delivery queues a fn run until the delivery boundary,
-        // the owner wave's arena pin is still live while the drain executes. Rehydrate
-        // that target as a borrowed Core, not a transient counted Core.
-        let source = g.state_empty::<i32>();
-        let observed_refs = Rc::new(Cell::new(usize::MAX));
-        let refs_slot: Rc<RefCell<Option<Rc<Cell<usize>>>>> = Rc::new(RefCell::new(None));
-        let derived: Node<i32> = g.node(vec![source.erased()], {
-            let observed_refs = observed_refs.clone();
-            let refs_slot = refs_slot.clone();
-            move |ctx| {
-                let Some(v) = ctx.dep(0).value::<i32>() else {
-                    return;
-                };
-                if let Some(refs) = refs_slot.borrow().as_ref() {
-                    observed_refs.set(refs.get());
-                }
-                ctx.emit(*v);
-            }
-        });
-        *refs_slot.borrow_mut() = Some(derived.core.refs.clone());
-        let _u = derived.subscribe(|_| {});
-        let refs_before = derived.core.refs.get();
-
-        source.set(1);
-
-        assert_eq!(
-            observed_refs.get(),
-            refs_before,
-            "active-wave delivery-boundary drain should run through a borrowed arena view"
-        );
-        assert_eq!(derived.core.refs.get(), refs_before);
-    }
-
-    #[test]
-    fn weak_borrowed_core_uses_arena_pin_after_external_death() {
-        // DR-8/B54: a wave pin, not the counted Core refcount, owns liveness for
-        // in-wave borrowed execution. This must fail closed once the pin releases.
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-        let victim = Node::<i32>::state_in_arena(&arena, 1);
-        let key = victim.core.key();
-        let weak = victim.core.downgrade();
-        let refs = victim.core.refs.clone();
-        let pin = ArenaNodePin::from_core(&victim.core).expect("live slot pins");
-        drop(victim);
-
-        assert_eq!(refs.get(), 0);
-        assert!(graph.borrow().is_live_key(key));
-        assert!(
-            weak.borrowed_core().is_some(),
-            "active arena pin should allow borrowed weak rehydration without reviving refs"
-        );
-        drop(pin);
-        assert!(!graph.borrow().is_live_key(key));
-        assert!(
-            weak.borrowed_core().is_none(),
-            "borrowed weak rehydration must fail once the pin releases"
-        );
-    }
-
-    #[test]
-    fn same_array_data_then_complete_runs_once_then_completes() {
-        let g = crate::graph::graph();
-        // R-terminals (auto COMPLETE): the node runs once on the DATA its dependency sent
-        // with COMPLETE in one array, then completes after that run (C-36).
-        let source = g.state_empty::<i32>();
-        let runs = Rc::new(Cell::new(0usize));
-        let derived: Node<i32> = g.node(vec![source.erased()], {
-            let runs = runs.clone();
-            move |ctx| {
-                let Some(v) = ctx.dep(0).value::<i32>() else {
-                    return;
-                };
-                runs.set(runs.get() + 1);
-                ctx.emit(*v);
-            }
-        });
-        let _u = derived.subscribe(|_| {});
-
-        source.down(vec![Message::Data(Rc::new(1i32)), Message::Complete]);
-
-        assert_eq!(runs.get(), 1, "the run sees the DATA before the COMPLETE");
-        assert_eq!(derived.status().output, crate::OutputStatus::Completed);
-    }
-
-    #[test]
-    fn seed_note_reaches_only_the_seeded_first_run() {
-        let g = crate::graph::graph();
-        // R-invocation@2 / R-subscription@3: only the seeded instance's first run
-        // receives the seed's note; every other run sees none.
-        let s = g.state::<i32>(1);
-        let notes = Rc::new(RefCell::new(Vec::<Option<i32>>::new()));
-        let d: Node<i32> = {
-            let notes = notes.clone();
-            g.node(vec![s.erased()], move |ctx| {
-                notes.borrow_mut().push(ctx.seed::<i32>().map(|n| *n));
-                ctx.emit(*ctx.dep(0).value::<i32>().unwrap());
-            })
-        };
-        d.core.restore_seed(NodeSeed {
-            values: vec![Rc::new(0i32)],
-            ended: None,
-            private_state: None,
-            lifetime_deps: None,
-            note: Some(Rc::new(7i32)),
-        });
-        let u = d.subscribe(|_| {});
-        s.set(2);
-        assert_eq!(*notes.borrow(), vec![Some(7), None]);
-        // A later lifetime is not the seeded first run.
-        u();
-        let _u = d.subscribe(|_| {});
-        assert_eq!(notes.borrow().last(), Some(&None));
-    }
-
-    #[test]
-    fn sink_panic_does_not_abort_the_wave() {
-        let g = crate::graph::graph();
-        // R-failure@3: a panicking sink on the source neither aborts the fanout nor
-        // leaves queued delivery work behind; the dependent still runs once.
-        let source = g.state_empty::<i32>();
-        source.core.domain().deferred_delivery.borrow_mut().clear();
-        let runs = Rc::new(Cell::new(0usize));
-        let d: Node<i32> = g.node(vec![source.erased()], {
-            let runs = runs.clone();
-            move |ctx| {
-                if ctx.dep(0).has() {
-                    runs.set(runs.get() + 1);
-                }
-            }
-        });
-        let _d_sub = d.subscribe(|_| {});
-        let _panic_sub = source.subscribe(
-            |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                if msgs.iter().any(|m| matches!(m, Message::Data(_))) {
-                    panic!("subscriber panics during the fanout");
-                }
-            },
-        );
-
-        source.set(1);
-
-        assert_eq!(runs.get(), 1, "the dependent still runs once");
-        assert!(
-            source.core.domain().deferred_delivery.borrow().is_empty(),
-            "no delivery work is left queued"
-        );
-        source.set(2);
-        assert_eq!(runs.get(), 2);
-    }
-
-    #[test]
-    fn internal_dep_callback_entry_does_not_increment_core_refcount() {
-        // The B54 first slice keeps closure transport but avoids constructing a counted
-        // Core for every internal dep message. START is enough to exercise the entry
-        // without mutating dep-slot arrays. This path is only uncounted while a real
-        // wave owner is active; outside a wave, the callback entry must pin the slot.
-        let arena = GraphArena::new();
-        let source = Node::<i32>::state_in_arena(&arena, 1);
-        let derived: Node<i32> = Node::derived_opts_in_arena(
-            &arena,
-            vec![source.erased()],
-            NodeOpts::default(),
-            |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap()),
-        );
-        let weak = derived.core.downgrade();
-        let refs_before = derived.core.refs.get();
-
-        let borrowed = with_wave_owner(&source.core, || weak.borrowed_core(), || None)
-            .expect("borrowed core should exist while the node is live");
-        assert_eq!(
-            derived.core.refs.get(),
-            refs_before,
-            "borrowed weak dep entry should not increment Core refs while held"
-        );
-        drop(borrowed);
-
-        assert_eq!(
-            derived.core.refs.get(),
-            refs_before,
-            "internal weak dep entry should borrow by arena key, not create a counted Core"
-        );
-    }
-
-    #[test]
-    fn passthrough_relays_every_data_of_an_array_in_order() {
-        // R-wave: the kernel delivers every DATA unchanged and in order and never
-        // merges or drops it, so a no-fn passthrough relays the whole array.
-        let arena = GraphArena::new();
-        let source = Node::<i32>::state_empty_in_arena(&arena);
-        let wire = Node::<i32>::from_core(Core::new_in_arena(
-            &arena,
-            vec![source.erased()],
-            None,
-            default_dispatcher(),
-            None,
-            NodeOpts::default(),
-        ));
-        let seen = Rc::new(RefCell::new(Vec::<i32>::new()));
-        let seen_sink = seen.clone();
-        let _u = wire.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |msg: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    if let Message::Data(v) = msg {
-                        seen_sink
-                            .borrow_mut()
-                            .push(*v.downcast_ref::<i32>().expect("wire emits i32"));
-                    }
-                };
-                for msg in msgs {
-                    handle(msg);
-                }
-            },
-        );
-
-        source.down(vec![
-            Message::Data(Rc::new(1i32)),
-            Message::Data(Rc::new(2i32)),
-        ]);
-
-        assert_eq!(
-            seen.borrow().as_slice(),
-            &[1, 2],
-            "passthrough relays both occurrences"
-        );
-        assert_eq!(wire.cache(), Some(2));
-    }
-
-    #[test]
-    fn public_wave_owner_entry_does_not_preclone_core() {
-        let g = TestArena::new();
-        // DR-8/B54 owner-execution prep: public down/up entry should enter the
-        // wave-owner boundary with the existing owner handle instead of creating an
-        // extra counted Core clone before the hot wave path runs. The scope itself
-        // also stores only the owner's graph id; the touched-set remains the only
-        // in-wave arena safety pin.
-        let source = g.state_empty::<i32>();
-        let refs = source.core.refs.clone();
-        let seen_refs = Rc::new(Cell::new(0usize));
-        let seen = seen_refs.clone();
-        let _u = source.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |m: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    if matches!(m, Message::Data(_)) {
-                        seen.set(refs.get());
-                    }
-                };
-                for m in msgs {
-                    handle(m);
-                }
-            },
-        );
-
-        source.set(1);
-
-        assert_eq!(
-            seen_refs.get(),
-            2,
-            "expected source handle + unsubscribe handle; wave-owner/touched arena pins must not increment Core refs"
-        );
-    }
-
-    #[test]
-    fn touched_arena_pin_defers_slot_free_without_core_refcount_pin() {
-        // DR-8/B54 owner-execution: a touched node is pinned by graph arena slot,
-        // not by a counted Core clone. If the last public handle drops mid-wave,
-        // cleanup/free waits until the arena pin releases at the wave boundary.
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-        let owner = Node::<i32>::state_in_arena(&arena, 0);
-        let victim = Node::<i32>::state_in_arena(&arena, 1);
-        let victim_key = victim.core.key();
-        let victim_refs = victim.core.refs.clone();
-        let graph_in_wave = graph.clone();
-
-        with_wave_owner(
-            &owner.core,
-            move || {
-                assert_eq!(victim_refs.get(), 1);
-                wave_register(&victim.core);
-                assert_eq!(
-                    victim_refs.get(),
-                    1,
-                    "arena touched pin must not increment counted Core refs"
-                );
-                drop(victim);
-                assert_eq!(
-                    victim_refs.get(),
-                    0,
-                    "dropping the final public handle marks the slot externally dead"
-                );
-                assert!(
-                    graph_in_wave.borrow().is_live_key(victim_key),
-                    "arena pin keeps the touched slot live until wave exit"
-                );
-            },
-            || {},
-        );
-
-        assert!(
-            !graph.borrow().is_live_key(victim_key),
-            "wave exit releases the arena pin and frees the externally-dead slot"
-        );
-        let reused = Node::<i32>::state_in_arena(&arena, 2);
-        assert_eq!(victim_key.id, reused.core.key().id);
-        assert_ne!(victim_key.generation, reused.core.key().generation);
-    }
-
-    #[test]
-    fn touched_arena_pin_dedupes_same_node_within_wave() {
-        // DR-8/B54 owner-execution: repeated callbacks to one node in a single wave
-        // need one arena lifetime pin + one unwind-reset entry. PENDING, DATA, and
-        // run_wave may all touch the same node; duplicate pins only add hot-path tax.
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-        let owner = Node::<i32>::state_in_arena(&arena, 0);
-        let victim = Node::<i32>::state_in_arena(&arena, 1);
-        let victim_key = victim.core.key();
-        let victim_refs = victim.core.refs.clone();
-        let graph_in_wave = graph.clone();
-
-        with_wave_owner(
-            &owner.core,
-            move || {
-                wave_register(&victim.core);
-                wave_register(&victim.core);
-                wave_register(&victim.core);
-                with_wave(&victim.core.domain(), |w| {
-                    let wave = w.borrow();
-                    let scope = wave.as_ref().expect("wave installed");
-                    assert_eq!(scope.touched.len(), 1);
-                });
-                assert_eq!(
-                    graph_in_wave.borrow().pin_count(victim_key),
-                    1,
-                    "duplicate touches should share one arena pin"
-                );
-                drop(victim);
-                assert_eq!(
-                    victim_refs.get(),
-                    0,
-                    "the deduped arena pin still allows external refs to reach zero"
-                );
-                assert!(
-                    graph_in_wave.borrow().is_live_key(victim_key),
-                    "one deduped pin must still keep the slot live through wave exit"
-                );
-            },
-            || {},
-        );
-
-        assert!(
-            !graph.borrow().is_live_key(victim_key),
-            "deduped pin releases at wave exit and frees externally-dead slot"
-        );
-    }
-
-    #[test]
-    fn touched_arena_pins_release_before_queued_requests_run() {
-        // Queued requests are fresh waves. A touched node whose final public handle
-        // dropped during the prior wave must be cleaned up before queued requests run,
-        // not kept alive until after the drain.
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-        let owner = Node::<i32>::state_in_arena(&arena, 1);
-        let victim = Node::<i32>::state_in_arena(&arena, 2);
-        let victim_key = victim.core.key();
-        let saw_boundary = Rc::new(Cell::new(false));
-        let saw = saw_boundary.clone();
-        let graph_for_sink = graph.clone();
-        let _u = owner.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |m: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    if matches!(m, Message::Invalidate) {
-                        saw.set(true);
-                        assert!(
-                            !graph_for_sink.borrow().is_live_key(victim_key),
-                            "touched pins must release before queued requests run"
-                        );
-                    }
-                };
-                for m in msgs {
-                    handle(m);
-                }
-            },
-        );
-        let owner_core = owner.core.clone();
-
-        with_wave_owner(
-            &owner.core,
-            move || {
-                wave_register(&victim.core);
-                drop(victim);
-                owner_core.request_down_next(vec![Message::Invalidate]);
-            },
-            || {},
-        );
-
-        assert!(saw_boundary.get(), "the queued INVALIDATE should run");
-        let reused = Node::<i32>::state_in_arena(&arena, 3);
-        assert_eq!(victim_key.id, reused.core.key().id);
-        assert_ne!(victim_key.generation, reused.core.key().generation);
-    }
-
-    #[test]
-    fn run_wave_ctx_borrows_core_until_defer_promotes() {
-        let g = TestArena::new();
-        // DR-8/B54 delivery-waist follow-up: a synchronous fn-body Ctx is used only
-        // while the wave touched-set already pins the owner in the arena, so it can be
-        // an uncounted arena view. The async escape hatch ctx.defer() must promote to a
-        // counted Core because DeferredCtx can outlive the wave.
-        let refs_slot: Rc<RefCell<Option<Rc<Cell<usize>>>>> = Rc::new(RefCell::new(None));
-        let sync_refs = Rc::new(Cell::new(0usize));
-        let deferred_refs = Rc::new(Cell::new(0usize));
-        let deferred_ctx: Rc<RefCell<Option<crate::ctx::DeferredCtx>>> =
-            Rc::new(RefCell::new(None));
-
-        let p = g.producer::<i32, _>({
-            let refs_slot = refs_slot.clone();
-            let sync_refs = sync_refs.clone();
-            let deferred_refs = deferred_refs.clone();
-            let deferred_ctx = deferred_ctx.clone();
-            move |ctx| {
-                let refs = refs_slot
-                    .borrow()
-                    .as_ref()
-                    .expect("test installed ref counter before activation")
-                    .clone();
-                sync_refs.set(refs.get());
-                *deferred_ctx.borrow_mut() = Some(ctx.defer());
-                deferred_refs.set(refs.get());
-                ctx.emit(1i32);
-            }
-        });
-        *refs_slot.borrow_mut() = Some(p.core.refs.clone());
-
-        let _u = p.subscribe(|_| {});
-
-        assert_eq!(
-            sync_refs.get(),
-            1,
-            "expected only the public handle; subscribe owner execution, touched arena pin, and Ctx itself must not count"
-        );
-        assert_eq!(
-            deferred_refs.get(),
-            2,
-            "ctx.defer() promotes the borrowed fn-body Ctx to a counted async handle"
-        );
-        assert_eq!(
-            p.core.refs.get(),
-            3,
-            "after activation, public handle + unsubscribe handle + stashed DeferredCtx remain"
-        );
-        drop(deferred_ctx.borrow_mut().take());
-        assert_eq!(
-            p.core.refs.get(),
-            2,
-            "dropping the deferred async handle releases its counted Core pin"
-        );
-    }
-
-    #[test]
-    fn a_producer_reruns_on_reactivation_while_its_call_slot_persists() {
-        let g = crate::graph::graph();
-        // Deactivation closes the lifetime and the next activation is a new first run,
-        // without unregistering and re-registering the producer's callable.
-        let runs = Rc::new(Cell::new(0usize));
-        let p = g.producer::<i32, _>({
-            let runs = runs.clone();
-            move |ctx| {
-                runs.set(runs.get() + 1);
-                ctx.emit(runs.get() as i32);
-            }
-        });
-        let handle_before = p.core.handle().expect("producer registered a call slot");
-
-        let u = p.subscribe(|_| {});
-        assert_eq!(runs.get(), 1);
-        u();
-        assert_eq!(
-            p.core.handle(),
-            Some(handle_before),
-            "deactivation keeps the call slot registered for the next lifecycle"
-        );
-
-        let _u2 = p.subscribe(|_| {});
-        assert_eq!(runs.get(), 2, "the next activation is a new first run");
-        assert_eq!(p.cache(), Some(2));
-    }
-
-    #[test]
-    fn reachable_upstream_uses_arena_keys_without_refcount_churn() {
-        let g = crate::graph::graph();
-        // DR-8/B54 retained-topology safe subset: the cycle-prevention DFS should walk
-        // graph-owned generation keys from the topology side-table without allocating
-        // extra counted Core clones for traversal.
-        let a = g.state::<i32>(1);
-        let b: Node<i32> = g.node(vec![a.erased()], |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap())
-        });
-        let c: Node<i32> = g.node(vec![b.erased()], |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap())
-        });
-        let before = (a.core.refs.get(), b.core.refs.get(), c.core.refs.get());
-
-        assert!(reachable_upstream(&c.core, &a.core));
-        assert!(!reachable_upstream(&a.core, &c.core));
-
-        assert_eq!(
-            (a.core.refs.get(), b.core.refs.get(), c.core.refs.get()),
-            before,
-            "reachable_upstream must not allocate extra counted Core clones for traversal"
-        );
-    }
-
-    #[test]
-    fn reachable_upstream_stale_key_fails_closed() {
-        // DR-8/B54 fail-closed safety: stale/liveness-checked keys in cycle-prevention DFS
-        // should be inert and never follow dead arena slots.
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-
-        let victim = Node::<i32>::state_in_arena(&arena, 1);
-        let victim_key = victim.core.key();
-        drop(victim);
-
-        let reused = Node::<i32>::state_in_arena(&arena, 2);
-        assert_eq!(
-            victim_key.id,
-            reused.core.key().id,
-            "slot should be reused so stale generation is visible"
-        );
-        assert_ne!(
-            victim_key.generation,
-            reused.core.key().generation,
-            "reused slot must advance generation"
-        );
-        assert!(
-            !graph.borrow().is_live_key(victim_key),
-            "old generation key is dead after slot reuse"
-        );
-
-        let stale_source = Core::from_borrowed_parts(
-            graph.clone(),
-            victim_key.id,
-            victim_key.generation,
-            Rc::new(Cell::new(0)),
-        );
-        assert!(
-            !reachable_upstream(&stale_source, &reused.core),
-            "stale source key should never reach a live target"
-        );
-        assert!(
-            !reachable_upstream(&reused.core, &stale_source),
-            "stale target key should never be considered reachable"
-        );
-        assert!(
-            !reachable_upstream(&stale_source, &stale_source),
-            "stale source and target keys should still fail closed"
-        );
-    }
-
-    #[test]
-    fn topology_slot_retains_inactive_declared_deps() {
-        // DR-8/B54 final topology contract: declared deps are graph-owned topology
-        // until explicit rewire/remove/drop. An inactive derived node must not lose
-        // an edge merely because the caller drops the original dep handle.
-        let arena = GraphArena::new();
-        let source = Node::<i32>::state_in_arena(&arena, 1);
-        let source_key = source.core.key();
-        let refs = source.core.refs.clone();
-        let derived: Node<i32> = Node::derived_opts_in_arena(
-            &arena,
-            vec![source.erased()],
-            NodeOpts::default(),
-            |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap()),
-        );
-
-        // Current and declared dependencies each hold the dep (R-request-order@2).
-        assert_eq!(
-            refs.get(),
-            3,
-            "inactive topology retains the declared dep in addition to the caller handle"
-        );
-        assert_eq!(derived.core.borrow().deps.len(), 1);
-        drop(source);
-
-        assert!(
-            arena.0.borrow().is_live_key(source_key),
-            "declared topology keeps the dep live after the original handle is dropped"
-        );
-        assert_eq!(refs.get(), 2);
-        assert_eq!(derived.core.deps().len(), 1);
-
-        let u = derived.subscribe(|_| {});
-        assert_eq!(
-            derived.cache(),
-            Some(1),
-            "activation must still subscribe the retained declared dep"
-        );
-        u();
-        drop(derived);
-        assert!(
-            !arena.0.borrow().is_live_key(source_key),
-            "dropping the owner topology releases the last retained dep handle"
-        );
-        assert_eq!(refs.get(), 0);
-    }
-
-    #[test]
-    fn activation_subscribes_retained_topology_deps() {
-        // Once activated, the subscription edge owns an unsubscribe closure that keeps
-        // the dep alive until deactivation. Topology itself also retains the declared edge.
-        let arena = GraphArena::new();
-        let source = Node::<i32>::state_in_arena(&arena, 1);
-        let refs = source.core.refs.clone();
-        let derived: Node<i32> = Node::derived_opts_in_arena(
-            &arena,
-            vec![source.erased()],
-            NodeOpts::default(),
-            |ctx| ctx.emit(*ctx.dep(0).value::<i32>().unwrap() + 1),
-        );
-        // The caller's handle, plus current and declared dependencies.
-        assert_eq!(refs.get(), 3);
-
-        let u = derived.subscribe(|_| {});
-        assert!(
-            refs.get() > 3,
-            "activation should add a subscription-owned counted dep handle"
-        );
-        assert_eq!(derived.cache(), Some(2));
-        u();
-        assert_eq!(
-            refs.get(),
-            3,
-            "deactivation releases only the subscription-owned dep handle"
-        );
-    }
-
-    #[test]
-    fn borrowed_core_cannot_promote_after_external_death() {
-        // DR-8/B54 fail-closed lifetime rule: an arena pin may keep a slot live for
-        // the current synchronous wave after the last public handle drops, but a
-        // borrowed Core must not promote that externally-dead slot into a new counted
-        // handle.
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-        let victim = Node::<i32>::state_in_arena(&arena, 1);
-        let victim_key = victim.core.key();
-        let victim_refs = victim.core.refs.clone();
-        let pin = ArenaNodePin::from_core(&victim.core).expect("live slot pins");
-        let borrowed = pin.borrowed_core().expect("pin can create borrowed view");
-        drop(victim);
-
-        assert_eq!(victim_refs.get(), 0);
-        assert!(
-            graph.borrow().is_live_key(victim_key),
-            "arena pin keeps the externally-dead slot live only for the current wave"
-        );
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let _revived = borrowed.clone();
-        }));
-        assert!(
-            result.is_err(),
-            "borrowed Core clone must fail closed instead of reviving refs from zero"
-        );
-        drop(borrowed);
-        drop(pin);
-        assert!(!graph.borrow().is_live_key(victim_key));
-        let reused = Node::<i32>::state_in_arena(&arena, 2);
-        assert_eq!(victim_key.id, reused.core.key().id);
-        assert_ne!(victim_key.generation, reused.core.key().generation);
-    }
-
-    #[test]
-    fn core_identity_does_not_match_reused_slot_generation() {
-        // NodeIdentity is used by queued remove requests: it must be graph+generation
-        // identity, not just a slot id, or a stale remove could target a later occupant.
-        let arena = GraphArena::new();
-        let old = Node::<i32>::state_in_arena(&arena, 1);
-        let old_identity = NodeIdentity::from_core(&old.core);
-        let old_key = old.core.key();
-        drop(old);
-
-        let reused = Node::<i32>::state_in_arena(&arena, 2);
-        assert_eq!(old_key.id, reused.core.key().id);
-        assert_ne!(old_key.generation, reused.core.key().generation);
-        assert!(
-            !old_identity.matches(&reused.core),
-            "stale identity must not match a reused arena slot"
-        );
-    }
-
-    #[test]
-    fn queued_later_output_does_not_pin_its_node() {
-        let g = TestArena::new();
-        // DR-8/B54: a later wave queued as a request holds its node weakly, so the
-        // queue never keeps a node alive.
-        let source = g.state::<i32>(1);
-        let refs = source.core.refs.clone();
-
-        g.batch(|| -> Result<_, ()> {
-            let before = refs.get();
-            source.core.request_down_next(vec![Message::Invalidate]);
-            assert_eq!(
-                refs.get(),
-                before,
-                "the queued request holds a weak handle, not a counted Core"
-            );
-
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(refs.get(), 1);
-    }
-
-    #[test]
-    fn defer_to_batch_does_not_increment_refs() {
-        let g = crate::graph::graph();
-        let source = g.state::<i32>(1);
-        let refs = source.core.refs.clone();
-        let before = refs.get();
-
-        g.batch(|| -> Result<_, ()> {
-            source.set(2);
-            source.set(3);
-            source.set(4);
-            assert_eq!(
-                refs.get(),
-                before,
-                "defer_to_batch should use generation-checked batch pins, not counted Core handles"
-            );
-
-            Ok(())
-        })
-        .unwrap();
-
-        assert_eq!(
-            refs.get(),
-            before,
-            "collecting batch should not permanently retain extra refs"
-        );
-        assert_eq!(source.cache(), Some(4));
-    }
-
-    #[test]
-    fn dropping_last_public_handle_inside_batch_keeps_slot_live_for_commit_and_rollback() {
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-
-        {
-            let source = Node::<i32>::state_in_arena(&arena, 0);
-            let refs = source.core.refs.clone();
-            let key = source.core.key();
-            let initial_refs = refs.get();
-            assert_eq!(initial_refs, 1);
-
-            crate::batch::batch_in(&arena.domain(), {
-                let graph = graph.clone();
-                let refs = refs.clone();
-                move || {
-                    let owned = source;
-                    owned.set(1);
-                    drop(owned);
-
-                    assert_eq!(
-                        refs.get(),
-                        0,
-                        "explicitly dropping the public handle should leave no counted owners"
-                    );
-                    assert!(
-                        graph.borrow().is_live_key(key),
-                        "arena pin keeps the node slot live for open batch finish"
-                    );
-                    Ok::<_, ()>(())
-                }
-            })
-            .unwrap();
-
-            assert_eq!(refs.get(), 0);
-            assert!(
-                !graph.borrow().is_live_key(key),
-                "batch pin should release when commit finishes"
-            );
-        };
-
-        let source = Node::<i32>::state_in_arena(&arena, 0);
-        let refs = source.core.refs.clone();
-        let key = source.core.key();
-        let cancelled = crate::batch::batch_in(&arena.domain(), {
-            let graph = graph.clone();
-            let refs = refs.clone();
-            move || {
-                let owned = source;
-                owned.set(2);
-                drop(owned);
-
-                assert_eq!(
-                    refs.get(),
-                    0,
-                    "explicit rollback should not restore a counted batch owner reference"
-                );
-                assert!(
-                    graph.borrow().is_live_key(key),
-                    "rollback also runs with a pinned slot while the batch remains open"
-                );
-                Err::<(), _>("cancelled")
-            }
-        });
-        assert_eq!(cancelled, Err("cancelled"));
-
-        assert_eq!(refs.get(), 0);
-        assert!(
-            !graph.borrow().is_live_key(key),
-            "batch pin should release after rollback too"
-        );
-    }
-
-    #[test]
-    fn batch_target_stale_generation_does_not_borrow_reused_slot() {
-        let arena = GraphArena::new();
-        let graph = arena.0.clone();
-        let stale_target: BatchTarget;
-        let old_key;
-        {
-            let node = Node::<i32>::state_in_arena(&arena, 1);
-            old_key = node.core.key();
-            stale_target =
-                BatchTarget::from_core(&node.core).expect("pin tracks live batch target");
-            let borrowed = stale_target
-                .borrowed_core()
-                .expect("pin may borrow while owner is alive");
-            assert_eq!(
-                borrowed
-                    .cache_any()
-                    .and_then(|value| value.downcast_ref::<i32>().copied()),
-                Some(1)
-            );
-            drop(node);
-            assert!(
-                graph.borrow().is_live_key(old_key),
-                "pin keeps dead owner slot alive while batch-target lives"
-            );
-        }
-
-        drop(stale_target);
-        assert!(!graph.borrow().is_live_key(old_key));
-
-        let reused = Node::<i32>::state_in_arena(&arena, 2);
-        assert_eq!(old_key.id, reused.core.key().id);
-        assert_ne!(old_key.generation, reused.core.key().generation);
-        assert!(
-            graph.borrow().is_live_key(reused.core.key()),
-            "reused slot is live with the new generation"
-        );
-    }
-
-    #[test]
-    fn wave_scope_blamed_does_not_add_ref_pin() {
-        let g = TestArena::new();
-        // DR-8/B54 next slice: `blamed` is a generation-keyed arena reference rather
-        // than another counted Core clone. The touched-set now pins live nodes in the
-        // owner arena for drop/unwind safety; neither touch nor blame increments Core refs.
-        let source = g.state::<i32>(1);
-        let refs = source.core.refs.clone();
-
-        with_wave_owner(
-            &source.core,
-            || {
-                let owner_pinned = refs.get();
-                wave_register(&source.core);
-                let touched_pinned = refs.get();
-                assert_eq!(touched_pinned, owner_pinned);
-
-                wave_set_blamed(&source.core);
-                assert_eq!(
-                    refs.get(),
-                    touched_pinned,
-                    "blame records a generation key, not a counted Core clone"
-                );
-            },
-            || {},
-        );
-
-        assert_eq!(
-            refs.get(),
-            1,
-            "all wave-owner/touched arena pins are released after the wave"
-        );
-    }
-
-    #[test]
-    fn generation_keyed_blame_recovers_after_callback_drop_and_fn_panic() {
-        let g = crate::graph::graph();
-        // DR-8/B54: the fn-running node is pinned by the touched set, while `blamed`
-        // itself is only a generation key. If a subscriber callback drops another
-        // same-arena node and the fn then panics, recovery still emits ERROR on the
-        // blamed node without holding a GraphCore borrow across the callback.
-        let held: Rc<RefCell<Option<Node<i32>>>> =
-            Rc::new(RefCell::new(Some(g.producer::<i32, _>(|_| {}))));
-        let source = g.state_empty::<i32>();
-        let derived: Node<i32> = g.node(vec![source.erased()], |ctx| {
-            ctx.emit(*ctx.dep(0).value::<i32>().unwrap());
-            panic!("panic after subscriber callback");
-        });
-        let log = Rc::new(RefCell::new(Vec::<String>::new()));
-        let h = held.clone();
-        let l = log.clone();
-        let _u = derived.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |m: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    l.borrow_mut().push(format!("{m:?}"));
-                    if matches!(m, Message::Data(_)) {
-                        let _ = h.borrow_mut().take();
-                    }
-                };
-                for m in msgs {
-                    handle(m);
-                }
-            },
-        );
-
-        source.set(1);
-
-        // R-failure: a panic in the function is the node's ERROR, and what it sent
-        // before the panic is dropped, so the subscriber sees no DATA.
-        assert!(held.borrow().is_some());
-        assert_eq!(derived.status().output, crate::OutputStatus::Errored);
-        assert!(
-            log.borrow().iter().any(|k| k == "ERROR"),
-            "a panicking function ends its node with ERROR"
-        );
-        assert!(!log.borrow().iter().any(|k| k == "DATA"));
-    }
-
-    #[test]
-    fn stale_blamed_generation_does_not_target_reused_slot() {
-        // A stale blamed key must not match a later node that reused the same arena slot.
-        // This is an artificial cold-path probe for the panic recovery lookup: generation
-        // is part of the key, so the old slot id cannot reset or ERROR the new occupant.
-        let arena = GraphArena::new();
-        let old = Node::<i32>::state_in_arena(&arena, 1);
-        let old_key = old.core.key();
-        let old_arena_key = old.core.arena_node_key();
-        drop(old);
-
-        let reused = Node::<i32>::state_in_arena(&arena, 2);
-        assert_eq!(old_key.id, reused.core.key().id);
-        assert_ne!(old_key.generation, reused.core.key().generation);
-
-        let owner = Node::<i32>::state_in_arena(&arena, 3);
-        with_wave_owner(
-            &owner.core,
-            || {
-                wave_register(&reused.core);
-                with_wave(&reused.core.domain(), |w| {
-                    w.borrow_mut().as_mut().expect("wave installed").blamed = Some(old_arena_key);
-                });
-                panic!("stale blame");
-            },
-            || {},
-        );
-
-        assert_eq!(
-            reused.status().cache,
-            crate::CacheStatus::Ready,
-            "stale generation key must not ERROR/reset the reused slot occupant"
-        );
-        assert_eq!(
-            owner.status().output,
-            crate::OutputStatus::Errored,
-            "stale blame falls back to the live wave owner"
-        );
-    }
-
-    #[test]
-    fn blame_key_is_arena_qualified_for_nested_cross_arena_panic() {
-        // DR-8/B54: each arena has its own wave (R-graph-domain@3), so a nested public
-        // call into another GraphArena runs as that arena's own wave. Two arenas can
-        // both have slot 0/generation 0; blame stays arena-qualified, so the recovery
-        // ERROR lands on the node that panicked.
-        let arena_a = GraphArena::new();
-        let arena_b = GraphArena::new();
-        let outer = Node::<i32>::state_empty_in_arena(&arena_a);
-        let panicker = Node::<i32>::producer_opts_in_arena(&arena_b, NodeOpts::default(), |_| {
-            panic!("nested cross-arena panic");
-        });
-
-        assert_eq!(outer.core.key(), panicker.core.key());
-        assert_ne!(outer.core.arena_node_key(), panicker.core.arena_node_key());
-
-        let p = panicker.clone();
-        let _u = outer.subscribe(
-            move |msgs: &[crate::protocol::Message<crate::protocol::AnyValue>]| {
-                let handle = |m: &crate::protocol::Message<crate::protocol::AnyValue>| {
-                    if matches!(m, Message::Data(_)) {
-                        let _ = p.subscribe(|_| {});
-                    }
-                };
-                for m in msgs {
-                    handle(m);
-                }
-            },
-        );
-
-        outer.set(1);
-
-        assert_eq!(
-            outer.status().cache,
-            crate::CacheStatus::Ready,
-            "outer same-slot node must not receive the nested arena's recovery ERROR"
-        );
-        assert_eq!(
-            panicker.status().output,
-            crate::OutputStatus::Errored,
-            "panic recovery should blame the nested arena node that ran the fn"
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "GraphCore generation overflow")]
-    fn arena_generation_overflow_fails_closed() {
-        // A stale NodeKey must never become live again via generation wraparound.
-        let arena = GraphArena::new();
-        let first = Node::<i32>::state_in_arena(&arena, 1);
-        let slot = first.core.id.0;
-        drop(first);
-        arena.0.borrow_mut().entries[slot].generation = u64::MAX;
-
-        let _second = Node::<i32>::state_in_arena(&arena, 2);
-    }
-
-    // ── rewire (R-rewire / D42, C-8) ──
 }

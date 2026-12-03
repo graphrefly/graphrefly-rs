@@ -1558,7 +1558,7 @@ where
             }
             reducer.status.pending = reducer.pending.len();
             crate::ledger::store(ctx, &reducer);
-            ctx.emit(reducer.status);
+            ctx.down(crate::protocol::data_wave([reducer.status]));
         },
         {
             let mut opts = no_terminal_graph_opts(format!("{name}/status"));
@@ -1626,14 +1626,14 @@ where
                 if let WireBridgeEvent::Outbound { envelope } = &event.event {
                     if let Some(request) = pending_request_from_envelope(envelope) {
                         if !pending.insert(request.clone()) {
-                            ctx.emit(RemoteCallError {
+                            ctx.down(crate::protocol::data_wave([RemoteCallError {
                                 operation: Some(request.operation),
                                 request_id: Some(request.request_id.clone()),
                                 error: format!(
                                     "remote_call: duplicate in-flight request_id '{}'",
                                     request.request_id
                                 ),
-                            });
+                            }]));
                         }
                     }
                 }
@@ -1684,25 +1684,25 @@ where
                         let request = pending
                             .remove_by_seq(outbound.metadata.seq)
                             .or_else(|| pending_request_from_envelope(outbound));
-                        ctx.emit(RemoteCallError {
+                        ctx.down(crate::protocol::data_wave([RemoteCallError {
                             operation: request.as_ref().map(|request| request.operation.clone()),
                             request_id: request.as_ref().map(|request| request.request_id.clone()),
                             error: error.clone(),
-                        });
+                        }]));
                     }
                     WireBridgeEvent::Exhausted { seq, error, .. } => {
                         let request = pending.remove_by_seq(*seq);
-                        ctx.emit(RemoteCallError {
+                        ctx.down(crate::protocol::data_wave([RemoteCallError {
                             operation: request.as_ref().map(|request| request.operation.clone()),
                             request_id: request.as_ref().map(|request| request.request_id.clone()),
                             error: error.clone(),
-                        });
+                        }]));
                     }
-                    WireBridgeEvent::Invalid { error } => ctx.emit(RemoteCallError {
+                    WireBridgeEvent::Invalid { error } => ctx.down(crate::protocol::data_wave([RemoteCallError {
                         operation: None,
                         request_id: None,
                         error: error.clone(),
-                    }),
+                    }])),
                     WireBridgeEvent::Inbound { envelope } => {
                         if let Some(WireBridgePayload::Data(response)) = &envelope.payload {
                             let response_key = remote_call_response_key(response);
@@ -1715,7 +1715,7 @@ where
                             let request_id = remote_call_response_request_id(response);
                             if let Some(request) = pending.get_by_request_id(request_id) {
                                 if !remote_call_response_matches_pending(response, request) {
-                                    ctx.emit(RemoteCallError {
+                                    ctx.down(crate::protocol::data_wave([RemoteCallError {
                                         operation: Some(request.operation.clone()),
                                         request_id: Some(request.request_id.clone()),
                                         error: format!(
@@ -1723,26 +1723,26 @@ where
                                             remote_call_response_operation(response),
                                             request.operation
                                         ),
-                                    });
+                                    }]));
                                 }
                             } else {
-                                ctx.emit(RemoteCallError {
+                                ctx.down(crate::protocol::data_wave([RemoteCallError {
                                     operation: Some(remote_call_response_operation(response).to_owned()),
                                     request_id: Some(request_id.to_owned()),
                                     error:
                                         "remote_call: orphan response for unknown or completed request"
                                             .to_owned(),
-                                });
+                                }]));
                             }
                         }
                     }
                     WireBridgeEvent::SessionMismatch { .. }
                     | WireBridgeEvent::OutOfOrder { .. }
-                    | WireBridgeEvent::LateReceipt { .. } => ctx.emit(RemoteCallError {
+                    | WireBridgeEvent::LateReceipt { .. } => ctx.down(crate::protocol::data_wave([RemoteCallError {
                         operation: None,
                         request_id: None,
                         error: remote_call_bridge_error_message(&event.event),
-                    }),
+                    }])),
                     _ => {}
                 }
             }
@@ -1928,11 +1928,13 @@ where
                 .values::<RemoteResponderEvent<TRequest, TResponse>>()
             {
                 match event.as_ref() {
-                    RemoteResponderEvent::Response { command, .. } => ctx.emit(command.clone()),
+                    RemoteResponderEvent::Response { command, .. } => {
+                        ctx.down(crate::protocol::data_wave([command.clone()]))
+                    }
                     RemoteResponderEvent::Rejected {
                         command: Some(command),
                         ..
-                    } => ctx.emit(command.clone()),
+                    } => ctx.down(crate::protocol::data_wave([command.clone()])),
                     _ => {}
                 }
             }
@@ -1958,7 +1960,7 @@ where
                 .values::<RemoteResponderEvent<TRequest, TResponse>>()
             {
                 if let RemoteResponderEvent::Request { request, .. } = event.as_ref() {
-                    ctx.emit(request.clone());
+                    ctx.down(crate::protocol::data_wave([request.clone()]));
                 }
             }
         },
@@ -2027,7 +2029,7 @@ where
                 }
             }
             crate::ledger::store(ctx, &status);
-            ctx.emit(status);
+            ctx.down(crate::protocol::data_wave([status]));
         },
         {
             let mut opts = no_terminal_graph_opts(format!("{name}/status"));
@@ -2071,11 +2073,11 @@ where
                         command,
                     } => {
                         if let Some(error) = response_command_error(command) {
-                            ctx.emit(RemoteCallError {
+                            ctx.down(crate::protocol::data_wave([RemoteCallError {
                                 operation: Some(operation.clone()),
                                 request_id: Some(request_id.clone()),
                                 error,
-                            });
+                            }]));
                         }
                     }
                     RemoteResponderEvent::Rejected {
@@ -2083,16 +2085,18 @@ where
                         operation,
                         error,
                         ..
-                    } => ctx.emit(RemoteCallError {
+                    } => ctx.down(crate::protocol::data_wave([RemoteCallError {
                         operation: operation.clone(),
                         request_id: request_id.clone(),
                         error: error.clone(),
-                    }),
-                    RemoteResponderEvent::Invalid { error } => ctx.emit(RemoteCallError {
-                        operation: None,
-                        request_id: None,
-                        error: error.clone(),
-                    }),
+                    }])),
+                    RemoteResponderEvent::Invalid { error } => {
+                        ctx.down(crate::protocol::data_wave([RemoteCallError {
+                            operation: None,
+                            request_id: None,
+                            error: error.clone(),
+                        }]))
+                    }
                     _ => {}
                 }
             }
@@ -2233,7 +2237,7 @@ fn emit_event<TOutbound: Clone + 'static, TInbound: Clone + 'static>(
     state: &Rc<RefCell<BridgeState<TOutbound>>>,
     event: WireBridgeEvent<TOutbound, TInbound>,
 ) {
-    ctx.emit(indexed(state, event));
+    ctx.down(crate::protocol::data_wave([indexed(state, event)]));
 }
 
 /// Emits `events` as one array, each with the bridge's next index.
@@ -3065,7 +3069,7 @@ where
                 ledger.high_water = event.index;
             }
             crate::ledger::store(ctx, &ledger);
-            ctx.emit(ledger.status);
+            ctx.down(crate::protocol::data_wave([ledger.status]));
         },
         {
             let mut opts = GraphNodeOpts::named(format!("{name}/status"));
@@ -3700,7 +3704,7 @@ mod tests {
             move |ctx| {
                 let len = ctx.dep(0).values::<WireBridgeIngress<String>>().len();
                 batch_sizes_sink.borrow_mut().push(len);
-                ctx.emit(len);
+                ctx.down(crate::protocol::data_wave([len]));
             },
             GraphNodeOpts::named("inbound-batch-sizes"),
         );

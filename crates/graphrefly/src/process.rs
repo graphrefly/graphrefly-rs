@@ -949,7 +949,7 @@ where
                 match fact.as_ref() {
                     ProcessEffectRunnerFact::Command(command, payload) => {
                         counters.commanded += 1;
-                        ctx.emit(ProcessEffectRunnerStatus {
+                        ctx.down(crate::protocol::data_wave([ProcessEffectRunnerStatus {
                             state: ProcessEffectRunnerStatusState::Commanded,
                             effect_id: Some(payload.effect_id.clone()),
                             effect_type: Some(payload.effect_type.clone()),
@@ -958,11 +958,11 @@ where
                             requested: counters.requested,
                             commanded: counters.commanded,
                             rejected: counters.rejected,
-                        });
+                        }]));
                     }
                     ProcessEffectRunnerFact::Error(error) => {
                         counters.rejected += 1;
-                        ctx.emit(ProcessEffectRunnerStatus {
+                        ctx.down(crate::protocol::data_wave([ProcessEffectRunnerStatus {
                             state: ProcessEffectRunnerStatusState::Rejected,
                             effect_id: error.effect_id.clone(),
                             effect_type: error.effect_type.clone(),
@@ -971,7 +971,7 @@ where
                             requested: counters.requested,
                             commanded: counters.commanded,
                             rejected: counters.rejected,
-                        });
+                        }]));
                     }
                     ProcessEffectRunnerFact::Outcome(_) => {}
                 }
@@ -1176,7 +1176,7 @@ where
                 .values::<ProcessEffectRunnerFact<TCommand, TResult>>()
             {
                 if let Some(selected) = select(fact.as_ref()) {
-                    ctx.emit(selected);
+                    ctx.down(crate::protocol::data_wave([selected]));
                 }
             }
         }),
@@ -1666,7 +1666,7 @@ fn runtime_projection<
                 .values::<ProcessRuntimeFact<TState, TEvent, TEffect, TCommand>>()
             {
                 if let Some(selected) = select(fact.as_ref()) {
-                    ctx.emit(selected);
+                    ctx.down(crate::protocol::data_wave([selected]));
                 }
             }
         }),

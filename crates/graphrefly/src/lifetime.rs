@@ -87,31 +87,3 @@ impl fmt::Debug for Setup {
 pub fn cleanup(f: impl FnOnce(&CleanupCtx) + 'static) -> Option<Cleanup> {
     Some(Box::new(f))
 }
-
-/// The open lifetime of a node, kept in its arena slot.
-pub(crate) struct Lifetime {
-    pub(crate) id: u64,
-    pub(crate) signal: AbortSignal,
-    pub(crate) cleanup: Option<Cleanup>,
-    pub(crate) setup_done: bool,
-}
-
-thread_local! {
-    static NEXT_LIFETIME: Cell<u64> = const { Cell::new(1) };
-}
-
-impl Lifetime {
-    pub(crate) fn open() -> Self {
-        let id = NEXT_LIFETIME.with(|n| {
-            let id = n.get();
-            n.set(id + 1);
-            id
-        });
-        Self {
-            id,
-            signal: AbortSignal::new(),
-            cleanup: None,
-            setup_done: false,
-        }
-    }
-}

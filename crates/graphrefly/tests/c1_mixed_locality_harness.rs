@@ -61,7 +61,9 @@ fn bytes_node(g: &Graph, name: &str, deps: Vec<graphrefly::Core>, add: u8) -> No
         deps,
         move |ctx| {
             if let Some(v) = ctx.dep(0).value::<Vec<u8>>() {
-                ctx.emit(vec![byte(&v) + add]);
+                ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(vec![
+                    byte(&v) + add,
+                ]))]);
             }
         },
         GraphNodeOpts::named(name),
@@ -101,7 +103,10 @@ fn c1_cross_graph_diamond_runs_its_fan_in_once() {
                     (ctx.dep(0).value::<Vec<u8>>(), ctx.dep(1).value::<Vec<u8>>())
                 {
                     d_runs.borrow_mut().push((byte(&b), byte(&c)));
-                    ctx.emit(vec![byte(&b), byte(&c)]);
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(vec![
+                        byte(&b),
+                        byte(&c),
+                    ]))]);
                 }
             },
             GraphNodeOpts::named("D"),
@@ -208,7 +213,9 @@ fn c1b_gate_releases_each_cause_whole_in_order_at_most_once() {
                     ctx.down(vec![Message::Data(Rc::new(vec![99u8]) as AnyValue)]);
                     ctx.down(vec![Message::Data(Rc::new(vec![100u8]) as AnyValue)]);
                 } else {
-                    ctx.emit((*v).clone());
+                    ctx.down(vec![graphrefly::Message::Data(std::rc::Rc::new(
+                        (*v).clone(),
+                    ))]);
                 }
             }
         },

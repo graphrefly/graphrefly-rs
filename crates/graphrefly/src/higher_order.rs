@@ -197,18 +197,18 @@ fn run_map_body<TIn: Clone + 'static, TOut: 'static>(
     if let Some(error) = first_error_terminal(ctx) {
         cleanup_all_inners(ctx, &mut st);
         ctx.state_set(st);
-        ctx.down(vec![Message::Error(error.into())]);
+        ctx.down(vec![Message::error(error)]);
         return;
     }
 
-    if is_complete(ctx.dep_if(0).and_then(|d| d.terminal())) {
+    if is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
         st.source_done = true;
     }
 
     let mut to_remove = Vec::new();
     let mut survivors = Vec::new();
     for (i, inner) in st.inners.iter().enumerate() {
-        if is_complete(ctx.dep_if(i + 1).and_then(|d| d.terminal())) {
+        if is_complete(ctx.deps().nth(i + 1).and_then(|d| d.terminal())) {
             push_unique(&mut to_remove, inner.clone());
         } else {
             survivors.push(inner.clone());
@@ -217,7 +217,10 @@ fn run_map_body<TIn: Clone + 'static, TOut: 'static>(
     st.inners = survivors;
 
     let mut to_add = Vec::new();
-    let source_batch = ctx.dep_if(0).map_or_else(Vec::new, |d| d.values::<TIn>());
+    let source_batch = ctx
+        .deps()
+        .next()
+        .map_or_else(Vec::new, |d| d.values::<TIn>());
     if !source_batch.is_empty() {
         match mode {
             Mode::Switch => {
@@ -341,7 +344,7 @@ fn run_repeat_body<T: 'static>(ctx: &Ctx, factory: &Rc<dyn Fn() -> Node<T>>, cou
             ctx.rewire_remove(inner);
         }
         ctx.state_set(st);
-        ctx.down(vec![Message::Error(error.into())]);
+        ctx.down(vec![Message::error(error)]);
         return;
     }
 
@@ -357,7 +360,7 @@ fn run_repeat_body<T: 'static>(ctx: &Ctx, factory: &Rc<dyn Fn() -> Node<T>>, cou
         return;
     }
 
-    if st.inner.is_some() && is_complete(ctx.dep_if(0).and_then(|d| d.terminal())) {
+    if st.inner.is_some() && is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
         let old = st.inner.take().expect("repeat inner was checked as Some");
         ctx.rewire_remove(old);
         if st.round + 1 < count {
@@ -429,7 +432,7 @@ fn forward_data(ctx: &Ctx, dep: usize) {
     if dep >= ctx.dep_len() {
         return;
     }
-    for wave in ctx.dep_if(dep).map_or(&[][..], |d| d.raw_waves()) {
+    for wave in ctx.deps().nth(dep).map_or(&[][..], |d| d.raw_waves()) {
         for value in wave {
             ctx.down(vec![Message::Data(value.clone())]);
         }
@@ -438,7 +441,7 @@ fn forward_data(ctx: &Ctx, dep: usize) {
 
 fn first_error_terminal(ctx: &Ctx) -> Option<String> {
     for i in 0..ctx.dep_len() {
-        if let Some(DepTerminal::Error(error)) = ctx.dep_if(i).and_then(|d| d.terminal()) {
+        if let Some(DepTerminal::Error(error)) = ctx.deps().nth(i).and_then(|d| d.terminal()) {
             return Some(error.to_string());
         }
     }

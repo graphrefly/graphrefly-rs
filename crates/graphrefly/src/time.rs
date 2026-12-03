@@ -2,7 +2,7 @@
 //!
 //! Operators stay graph-layer sugar over visible helper deps. Raw time work lives
 //! only in [`crate::sources::timer`]; helper timer nodes are created in the owning
-//! node's graph arena/dispatcher through a crate-private `Ctx` initializer.
+//! node's graph through a crate-private `Ctx` initializer.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
@@ -29,10 +29,12 @@ fn delayed_value<S: Clone + 'static>(ctx: &Ctx, value: S, ms: u64) -> Node<S> {
                 ..crate::node::NodeOpts::default()
             },
             move |ctx| {
-                if let Some(DepTerminal::Error(error)) = ctx.dep_if(0).and_then(|d| d.terminal()) {
+                if let Some(DepTerminal::Error(error)) =
+                    ctx.deps().next().and_then(|d| d.terminal())
+                {
                     ctx.down(vec![Message::Error(error.to_string().into())]);
                 } else if dep_has_data(ctx, 0)
-                    || is_complete(ctx.dep_if(0).and_then(|d| d.terminal()))
+                    || is_complete(ctx.deps().next().and_then(|d| d.terminal()))
                 {
                     ctx.down(vec![
                         Message::Data(Rc::new(value.clone())),
@@ -123,7 +125,7 @@ fn run_throttle_body<S: Clone + 'static>(ctx: &Ctx, ms: u64) {
 
     if st.timer.is_some()
         && (dep_has_data(ctx, timer_dep)
-            || is_complete(ctx.dep_if(timer_dep).and_then(|d| d.terminal())))
+            || is_complete(ctx.deps().nth(timer_dep).and_then(|d| d.terminal())))
     {
         if let Some(timer) = st.timer.take() {
             to_remove.push(timer);
@@ -144,12 +146,12 @@ fn run_throttle_body<S: Clone + 'static>(ctx: &Ctx, ms: u64) {
         for timer in to_remove {
             ctx.rewire_remove(timer);
         }
-        ctx.down(vec![Message::Error(error.into())]);
+        ctx.down(vec![Message::error(error)]);
         return;
     }
 
     if !st.source_done {
-        let source_batch = ctx.dep_if(0).map_or_else(Vec::new, |d| d.values::<S>());
+        let source_batch = ctx.deps().next().map_or_else(Vec::new, |d| d.values::<S>());
         if st.timer.is_none() {
             if let Some(value) = source_batch.first() {
                 ctx.down(vec![Message::Data(Rc::new((**value).clone()))]);
@@ -159,7 +161,7 @@ fn run_throttle_body<S: Clone + 'static>(ctx: &Ctx, ms: u64) {
             }
         }
 
-        if is_complete(ctx.dep_if(0).and_then(|d| d.terminal())) {
+        if is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
             st.source_done = true;
             if st.timer.is_some() {
                 set_to_timer_only = true;
@@ -233,9 +235,9 @@ fn run_audit_body<S: Clone + 'static>(ctx: &Ctx, duration_selector: &AuditProjec
             suppress_next_notifier: false,
         });
 
-    let source_batch = ctx.dep_if(0).map_or_else(Vec::new, |d| d.values::<S>());
+    let source_batch = ctx.deps().next().map_or_else(Vec::new, |d| d.values::<S>());
     let notifier_signaled =
-        dep_has_data(ctx, 1) || is_complete(ctx.dep_if(1).and_then(|d| d.terminal()));
+        dep_has_data(ctx, 1) || is_complete(ctx.deps().nth(1).and_then(|d| d.terminal()));
     let notifier_fired = st.window_open && notifier_signaled && !st.suppress_next_notifier;
     let fired_notifier = notifier_fired.then(|| st.notifier.clone()).flatten();
     if st.window_open && notifier_signaled && st.suppress_next_notifier {
@@ -264,7 +266,7 @@ fn run_audit_body<S: Clone + 'static>(ctx: &Ctx, duration_selector: &AuditProjec
             notifier: None,
             suppress_next_notifier: false,
         });
-        ctx.down(vec![Message::Error(error.into())]);
+        ctx.down(vec![Message::error(error)]);
         return;
     }
 
@@ -272,7 +274,7 @@ fn run_audit_body<S: Clone + 'static>(ctx: &Ctx, duration_selector: &AuditProjec
         st.latest = Some((**value).clone());
     }
 
-    if is_complete(ctx.dep_if(0).and_then(|d| d.terminal())) {
+    if is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
         if let Some(value) = st.latest.clone() {
             ctx.down(vec![Message::Data(Rc::new(value))]);
         }
@@ -328,17 +330,14 @@ pub fn timeout<S: Clone + 'static>(source: &Node<S>, ms: u64) -> Node<S> {
         run_timeout_body::<S>(ctx, ms, &initial_for_body, &source_for_body);
     });
 
-    let node = crate::operators::init_node_in_arena_with_dispatcher(
+    crate::operators::init_node_in_arena(
         Operator::fixed("timeout", 2, time_helper_opts(), move |ctx| {
             body(ctx);
         }),
         &source_core.arena(),
-        source_core.dispatcher(),
         vec![initial_timer, source_core.clone()],
         NodeOpts::default(),
-    );
-    node.erased().set_environment(source_core.environment());
-    node
+    )
 }
 
 fn run_timeout_body<S: Clone + 'static>(ctx: &Ctx, ms: u64, initial_timer: &Core, source: &Core) {
@@ -351,18 +350,18 @@ fn run_timeout_body<S: Clone + 'static>(ctx: &Ctx, ms: u64, initial_timer: &Core
 
     // A failed clock (no driver) ends the helper before anything is forwarded: at a
     // first run the clock's ERROR and the source's snapshot arrive together.
-    if let Some(DepTerminal::Error(error)) = ctx.dep_if(0).and_then(|d| d.terminal()) {
+    if let Some(DepTerminal::Error(error)) = ctx.deps().next().and_then(|d| d.terminal()) {
         ctx.state_set(TimeoutState { timer: None });
         ctx.down(vec![Message::Error(error.to_string().into())]);
         return;
     }
 
-    let source_batch = ctx.dep_if(1).map_or_else(Vec::new, |d| d.values::<S>());
+    let source_batch = ctx.deps().nth(1).map_or_else(Vec::new, |d| d.values::<S>());
     for value in &source_batch {
         ctx.down(vec![Message::Data(Rc::new((**value).clone()))]);
     }
 
-    if is_complete(ctx.dep_if(1).and_then(|d| d.terminal())) {
+    if is_complete(ctx.deps().nth(1).and_then(|d| d.terminal())) {
         if let Some(timer) = st.timer.take() {
             ctx.rewire_remove(timer);
         }
@@ -371,7 +370,7 @@ fn run_timeout_body<S: Clone + 'static>(ctx: &Ctx, ms: u64, initial_timer: &Core
         return;
     }
 
-    if let Some(DepTerminal::Error(error)) = ctx.dep_if(1).and_then(|d| d.terminal()) {
+    if let Some(DepTerminal::Error(error)) = ctx.deps().nth(1).and_then(|d| d.terminal()) {
         if let Some(timer) = st.timer.take() {
             ctx.rewire_remove(timer);
         }
@@ -393,7 +392,7 @@ fn run_timeout_body<S: Clone + 'static>(ctx: &Ctx, ms: u64, initial_timer: &Core
         return;
     }
 
-    if dep_has_data(ctx, 0) || is_complete(ctx.dep_if(0).and_then(|d| d.terminal())) {
+    if dep_has_data(ctx, 0) || is_complete(ctx.deps().next().and_then(|d| d.terminal())) {
         ctx.state_set(TimeoutState { timer: None });
         ctx.down(vec![Message::Error(
             format!("timeout: no value within {ms}ms").into(),
@@ -413,17 +412,14 @@ pub fn buffer_time<S: Clone + 'static>(source: &Node<S>, ms: u64) -> Node<Vec<S>
         run_buffer_time_body::<S>(ctx, &interval_for_body);
     });
 
-    let node = crate::operators::init_node_in_arena_with_dispatcher(
+    crate::operators::init_node_in_arena(
         Operator::fixed("bufferTime", 2, time_helper_opts(), move |ctx| {
             body(ctx);
         }),
         &source_core.arena(),
-        source_core.dispatcher(),
         vec![interval_node, source_core.clone()],
         NodeOpts::default(),
-    );
-    node.erased().set_environment(source_core.environment());
-    node
+    )
 }
 
 fn run_buffer_time_body<S: Clone + 'static>(ctx: &Ctx, initial_interval: &Core) {
@@ -435,11 +431,11 @@ fn run_buffer_time_body<S: Clone + 'static>(ctx: &Ctx, initial_interval: &Core) 
             interval: Some(initial_interval.clone()),
         });
 
-    for value in ctx.dep_if(1).map_or_else(Vec::new, |d| d.values::<S>()) {
+    for value in ctx.deps().nth(1).map_or_else(Vec::new, |d| d.values::<S>()) {
         st.buffer.push((*value).clone());
     }
 
-    if is_complete(ctx.dep_if(1).and_then(|d| d.terminal())) {
+    if is_complete(ctx.deps().nth(1).and_then(|d| d.terminal())) {
         if !st.buffer.is_empty() {
             ctx.down(vec![Message::Data(Rc::new(st.buffer.clone()))]);
         }
@@ -454,7 +450,7 @@ fn run_buffer_time_body<S: Clone + 'static>(ctx: &Ctx, initial_interval: &Core) 
         return;
     }
 
-    if let Some(DepTerminal::Error(error)) = ctx.dep_if(1).and_then(|d| d.terminal()) {
+    if let Some(DepTerminal::Error(error)) = ctx.deps().nth(1).and_then(|d| d.terminal()) {
         if let Some(interval) = st.interval.take() {
             ctx.rewire_remove(interval);
         }
@@ -466,7 +462,7 @@ fn run_buffer_time_body<S: Clone + 'static>(ctx: &Ctx, initial_interval: &Core) 
         return;
     }
 
-    if let Some(DepTerminal::Error(error)) = ctx.dep_if(0).and_then(|d| d.terminal()) {
+    if let Some(DepTerminal::Error(error)) = ctx.deps().next().and_then(|d| d.terminal()) {
         ctx.state_set(BufferTimeState::<S> {
             buffer: Vec::new(),
             interval: None,
@@ -492,15 +488,7 @@ fn scoped_interval(anchor: &Core, ms: u64) -> Node<u64> {
 }
 
 fn scoped_time_source(anchor: &Core, op: Operator<u64>) -> Node<u64> {
-    let node = crate::operators::init_node_in_arena_with_dispatcher(
-        op,
-        &anchor.arena(),
-        anchor.dispatcher(),
-        vec![],
-        NodeOpts::default(),
-    );
-    node.erased().set_environment(anchor.environment());
-    node
+    crate::operators::init_node_in_arena(op, &anchor.arena(), vec![], NodeOpts::default())
 }
 
 fn time_helper_opts() -> NodeOpts {
@@ -514,7 +502,8 @@ fn time_helper_opts() -> NodeOpts {
 fn dep_has_data(ctx: &Ctx, dep: usize) -> bool {
     dep < ctx.dep_len()
         && ctx
-            .dep_if(dep)
+            .deps()
+            .nth(dep)
             .map_or(&[][..], |d| d.raw_waves())
             .iter()
             .any(|wave| !wave.is_empty())
@@ -525,7 +514,7 @@ fn is_complete(term: Option<&DepTerminal>) -> bool {
 }
 
 fn first_error(ctx: &Ctx) -> Option<String> {
-    (0..ctx.dep_len()).find_map(|i| match ctx.dep_if(i).and_then(|d| d.terminal()) {
+    (0..ctx.dep_len()).find_map(|i| match ctx.deps().nth(i).and_then(|d| d.terminal()) {
         Some(DepTerminal::Error(error)) => Some(error.to_string()),
         _ => None,
     })

@@ -1,7 +1,7 @@
 //! Injectable local async/time driver boundary (D111).
 //!
 //! The wave core stays synchronous: driver callbacks re-enter through
-//! `DeferredCtx`, and `Dispatcher::invoke` remains sync void. Tokio, when enabled,
+//! `DeferredCtx`, and a node function stays synchronous. Tokio, when enabled,
 //! is only an adapter behind this trait.
 
 use std::future::Future;

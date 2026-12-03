@@ -405,10 +405,12 @@ fn websocket_session_events(
                     }
                     WebSocketSessionCommand::Close { code, reason } => {
                         cancel_websocket_retry_timers(&state);
-                        out.emit(WebSocketSessionEvent::Closing {
-                            code: *code,
-                            reason: reason.clone(),
-                        });
+                        out.down(crate::protocol::data_wave([
+                            WebSocketSessionEvent::Closing {
+                                code: *code,
+                                reason: reason.clone(),
+                            },
+                        ]));
                         let cleanup = close_websocket_session_connection(&state, false);
                         emit_outbound_canceled(
                             &out,
@@ -420,10 +422,12 @@ fn websocket_session_events(
                         if let Some(session) = cleanup.session {
                             session.close(*code, reason.clone());
                         }
-                        out.emit(WebSocketSessionEvent::Closed {
-                            code: *code,
-                            reason: reason.clone(),
-                        });
+                        out.down(crate::protocol::data_wave([
+                            WebSocketSessionEvent::Closed {
+                                code: *code,
+                                reason: reason.clone(),
+                            },
+                        ]));
                     }
                 }
             }
@@ -464,10 +468,12 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
         }
         state.current_attempt = args.attempt;
     }
-    args.out.emit(WebSocketSessionEvent::Attempt {
-        attempt: args.attempt,
-        max_attempts: args.policy.max_attempts,
-    });
+    args.out.down(crate::protocol::data_wave([
+        WebSocketSessionEvent::Attempt {
+            attempt: args.attempt,
+            max_attempts: args.policy.max_attempts,
+        },
+    ]));
     let Some(driver) = args.driver.clone() else {
         exhaust_websocket_session(
             &args.state,
@@ -493,9 +499,11 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
             match event {
                 WebSocketDriverEvent::Event(WebSocketEvent::Open) => {
                     state_for_callback.0.borrow_mut().connected = true;
-                    out_for_callback.emit(WebSocketSessionEvent::Open {
-                        attempt: args.attempt,
-                    });
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Open {
+                            attempt: args.attempt,
+                        },
+                    ]));
                     flush_pending_websocket_outbound(
                         &state_for_callback,
                         &out_for_callback,
@@ -503,14 +511,14 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
                     );
                 }
                 WebSocketDriverEvent::Event(WebSocketEvent::Text(text)) => {
-                    out_for_callback.emit(WebSocketSessionEvent::Message(
-                        WebSocketSessionInbound::Text(text),
-                    ));
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Message(WebSocketSessionInbound::Text(text)),
+                    ]));
                 }
                 WebSocketDriverEvent::Event(WebSocketEvent::Binary(bytes)) => {
-                    out_for_callback.emit(WebSocketSessionEvent::Message(
-                        WebSocketSessionInbound::Binary(bytes),
-                    ));
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Message(WebSocketSessionInbound::Binary(bytes)),
+                    ]));
                 }
                 WebSocketDriverEvent::Event(WebSocketEvent::Close { code, reason }) => {
                     let normal_close = code == Some(1000);
@@ -520,7 +528,9 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
                         cleanup.canceled,
                         format!("{name_for_callback}: session closed"),
                     );
-                    out_for_callback.emit(WebSocketSessionEvent::Closed { code, reason });
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Closed { code, reason },
+                    ]));
                     if normal_close {
                         let pending = drain_pending_websocket_outbound(&state_for_callback);
                         emit_outbound_canceled(
@@ -618,12 +628,13 @@ fn retry_or_exhaust_websocket_session(args: WebSocketSessionRetry) {
     }
     let next_attempt = args.attempt.saturating_add(1);
     let delay_ms = args.policy.next_delay_ms(next_attempt).unwrap_or_default();
-    args.out.emit(WebSocketSessionEvent::Retry {
-        attempt: args.attempt,
-        next_attempt,
-        delay_ms,
-        error: args.error,
-    });
+    args.out
+        .down(crate::protocol::data_wave([WebSocketSessionEvent::Retry {
+            attempt: args.attempt,
+            next_attempt,
+            delay_ms,
+            error: args.error,
+        }]));
     if delay_ms == 0 {
         start_websocket_session_attempt(WebSocketSessionStart {
             state: args.state,
@@ -684,42 +695,42 @@ fn send_websocket_session_message(
         match send_policy {
             WebSocketSessionSendPolicy::Reject => {
                 let error = format!("{name}: session is not open");
-                out.emit(WebSocketSessionEvent::Outbound(
-                    WebSocketSessionOutbound::Rejected {
+                out.down(crate::protocol::data_wave([
+                    WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Rejected {
                         seq: item.seq,
                         message: item.message,
                         error: error.clone(),
-                    },
-                ));
-                out.emit(WebSocketSessionEvent::Error {
+                    }),
+                ]));
+                out.down(crate::protocol::data_wave([WebSocketSessionEvent::Error {
                     attempt: (state.0.borrow().current_attempt > 0)
                         .then_some(state.0.borrow().current_attempt),
                     error,
-                });
+                }]));
             }
             WebSocketSessionSendPolicy::Buffer { max_pending } => {
                 if state.0.borrow().pending_outbound.len() >= *max_pending {
                     let error = format!("{name}: outbound buffer full");
-                    out.emit(WebSocketSessionEvent::Outbound(
-                        WebSocketSessionOutbound::Rejected {
+                    out.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Rejected {
                             seq: item.seq,
                             message: item.message,
                             error: error.clone(),
-                        },
-                    ));
-                    out.emit(WebSocketSessionEvent::Error {
+                        }),
+                    ]));
+                    out.down(crate::protocol::data_wave([WebSocketSessionEvent::Error {
                         attempt: (state.0.borrow().current_attempt > 0)
                             .then_some(state.0.borrow().current_attempt),
                         error,
-                    });
+                    }]));
                     return;
                 }
-                out.emit(WebSocketSessionEvent::Outbound(
-                    WebSocketSessionOutbound::Queued {
+                out.down(crate::protocol::data_wave([
+                    WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Queued {
                         seq: item.seq,
                         message: item.message.clone(),
-                    },
-                ));
+                    }),
+                ]));
                 state.0.borrow_mut().pending_outbound.push(item);
             }
         }
@@ -737,33 +748,33 @@ fn send_websocket_session_item(
     let session = {
         let state_ref = state.0.borrow();
         if !state_ref.connected {
-            out.emit(WebSocketSessionEvent::Outbound(
-                WebSocketSessionOutbound::Rejected {
+            out.down(crate::protocol::data_wave([
+                WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Rejected {
                     seq: item.seq,
                     message: item.message,
                     error: format!("{name}: session is not open"),
-                },
-            ));
-            out.emit(WebSocketSessionEvent::Error {
+                }),
+            ]));
+            out.down(crate::protocol::data_wave([WebSocketSessionEvent::Error {
                 attempt: (state_ref.current_attempt > 0).then_some(state_ref.current_attempt),
                 error: format!("{name}: session is not open"),
-            });
+            }]));
             return;
         }
         state_ref.current_session.clone()
     };
     let Some(session) = session else {
-        out.emit(WebSocketSessionEvent::Outbound(
-            WebSocketSessionOutbound::Rejected {
+        out.down(crate::protocol::data_wave([
+            WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Rejected {
                 seq: item.seq,
                 message: item.message,
                 error: format!("{name}: missing WebSocket session capability"),
-            },
-        ));
-        out.emit(WebSocketSessionEvent::Error {
+            }),
+        ]));
+        out.down(crate::protocol::data_wave([WebSocketSessionEvent::Error {
             attempt: None,
             error: format!("{name}: missing WebSocket session capability"),
-        });
+        }]));
         return;
     };
     let state_for_callback = state.clone();
@@ -778,12 +789,12 @@ fn send_websocket_session_item(
         });
         send_id
     };
-    out.emit(WebSocketSessionEvent::Outbound(
-        WebSocketSessionOutbound::Sending {
+    out.down(crate::protocol::data_wave([
+        WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Sending {
             seq: item.seq,
             message: item.message.clone(),
-        },
-    ));
+        }),
+    ]));
     let send_active = Rc::new(Cell::new(true));
     let send_active_for_callback = send_active.clone();
     let cancel = session.send(
@@ -800,30 +811,34 @@ fn send_websocket_session_item(
             };
             match result {
                 Ok(_) => {
-                    out_for_callback.emit(WebSocketSessionEvent::Outbound(
-                        WebSocketSessionOutbound::Sent {
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Sent {
                             seq: live_item.seq,
                             message: live_item.message.clone(),
+                        }),
+                    ]));
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Sent {
+                            message: live_item.message,
                         },
-                    ));
-                    out_for_callback.emit(WebSocketSessionEvent::Sent {
-                        message: live_item.message,
-                    });
+                    ]));
                 }
                 Err(error) => {
                     let error = error.to_string();
-                    out_for_callback.emit(WebSocketSessionEvent::Outbound(
-                        WebSocketSessionOutbound::Rejected {
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Rejected {
                             seq: live_item.seq,
                             message: live_item.message,
                             error: error.clone(),
+                        }),
+                    ]));
+                    out_for_callback.down(crate::protocol::data_wave([
+                        WebSocketSessionEvent::Error {
+                            attempt: (state_for_callback.0.borrow().current_attempt > 0)
+                                .then_some(state_for_callback.0.borrow().current_attempt),
+                            error,
                         },
-                    ));
-                    out_for_callback.emit(WebSocketSessionEvent::Error {
-                        attempt: (state_for_callback.0.borrow().current_attempt > 0)
-                            .then_some(state_for_callback.0.borrow().current_attempt),
-                        error,
-                    });
+                    ]));
                 }
             }
         }),
@@ -954,7 +969,7 @@ fn websocket_session_nodes(
                 next = reduce_websocket_session_status(&next, event.as_ref());
             }
             ctx.state_set(next.clone());
-            ctx.emit(next);
+            ctx.down(crate::protocol::data_wave([next]));
         },
         GraphNodeOpts::named(format!("{name}/status")),
     );
@@ -1140,25 +1155,25 @@ fn remove_websocket_live_outbound(
 
 fn emit_outbound_canceled(out: &DeferredCtx, items: Vec<PendingWebSocketOutbound>, reason: String) {
     for item in items {
-        out.emit(WebSocketSessionEvent::Outbound(
-            WebSocketSessionOutbound::Canceled {
+        out.down(crate::protocol::data_wave([
+            WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Canceled {
                 seq: item.seq,
                 message: item.message,
                 reason: reason.clone(),
-            },
-        ));
+            }),
+        ]));
     }
 }
 
 fn emit_outbound_rejected(out: &DeferredCtx, items: Vec<PendingWebSocketOutbound>, error: String) {
     for item in items {
-        out.emit(WebSocketSessionEvent::Outbound(
-            WebSocketSessionOutbound::Rejected {
+        out.down(crate::protocol::data_wave([
+            WebSocketSessionEvent::Outbound(WebSocketSessionOutbound::Rejected {
                 seq: item.seq,
                 message: item.message,
                 error: error.clone(),
-            },
-        ));
+            }),
+        ]));
     }
 }
 
@@ -1176,7 +1191,9 @@ fn exhaust_websocket_session(
     );
     let pending = drain_pending_websocket_outbound(state);
     emit_outbound_rejected(out, pending, error.clone());
-    out.emit(WebSocketSessionEvent::Exhausted { attempt, error });
+    out.down(crate::protocol::data_wave([
+        WebSocketSessionEvent::Exhausted { attempt, error },
+    ]));
 }
 
 struct WebSocketConnectionCleanup {
@@ -1413,10 +1430,14 @@ where
                 });
             }
             match ctx.dep(0).terminal() {
-                Some(DepTerminal::Complete) => ctx.emit(OutboundEvent::<T, R>::UpstreamComplete),
-                Some(DepTerminal::Error(error)) => ctx.emit(OutboundEvent::<T, R>::UpstreamError {
-                    error: error.to_string(),
-                }),
+                Some(DepTerminal::Complete) => ctx.down(crate::protocol::data_wave([
+                    OutboundEvent::<T, R>::UpstreamComplete,
+                ])),
+                Some(DepTerminal::Error(error)) => ctx.down(crate::protocol::data_wave([
+                    OutboundEvent::<T, R>::UpstreamError {
+                        error: error.to_string(),
+                    },
+                ])),
                 None => {}
             }
         },
@@ -1468,10 +1489,12 @@ where
     if !args.active.get() {
         return;
     }
-    args.out.emit(OutboundEvent::<T, R>::Attempt {
-        value: args.value.clone(),
-        attempt: args.attempt,
-    });
+    args.out.down(crate::protocol::data_wave([
+        OutboundEvent::<T, R>::Attempt {
+            value: args.value.clone(),
+            attempt: args.attempt,
+        },
+    ]));
     let send_value = args.value.clone();
     let cancel_slot: CancelSlot = Rc::new(RefCell::new(None));
     let done = Rc::new(Cell::new(false));
@@ -1497,11 +1520,13 @@ where
                 return;
             }
             match result {
-                Ok(result) => callback_args.out.emit(OutboundEvent::<T, R>::Sent {
-                    value: callback_args.value,
-                    attempt: callback_args.attempt,
-                    result,
-                }),
+                Ok(result) => callback_args.out.down(crate::protocol::data_wave([
+                    OutboundEvent::<T, R>::Sent {
+                        value: callback_args.value,
+                        attempt: callback_args.attempt,
+                        result,
+                    },
+                ])),
                 Err(error) => {
                     let error = error.to_string();
                     if callback_args.policy.should_retry(callback_args.attempt) {
@@ -1514,14 +1539,18 @@ where
                             let scheduler_error =
                                 "outbound adapter: missing async driver for delayed retry"
                                     .to_owned();
-                            callback_args.out.emit(OutboundEvent::<T, R>::Exhausted {
-                                value: callback_args.value,
-                                attempt: callback_args.attempt,
-                                error: scheduler_error.clone(),
-                            });
                             callback_args
                                 .out
-                                .down(vec![Message::Error(scheduler_error.into())]);
+                                .down(crate::protocol::data_wave([
+                                    OutboundEvent::<T, R>::Exhausted {
+                                        value: callback_args.value,
+                                        attempt: callback_args.attempt,
+                                        error: scheduler_error.clone(),
+                                    },
+                                ]));
+                            callback_args
+                                .out
+                                .down(vec![Message::error(scheduler_error)]);
                             return;
                         }
                         let active = callback_args.active.clone();
@@ -1530,12 +1559,14 @@ where
                         let policy = callback_args.policy.clone();
                         let async_driver = callback_args.async_driver.clone();
                         let send = callback_args.send.clone();
-                        callback_args.out.emit(OutboundEvent::<T, R>::Retry {
-                            value: callback_args.value.clone(),
-                            attempt: callback_args.attempt,
-                            delay_ms,
-                            error: error.clone(),
-                        });
+                        callback_args.out.down(crate::protocol::data_wave([
+                            OutboundEvent::<T, R>::Retry {
+                                value: callback_args.value.clone(),
+                                attempt: callback_args.attempt,
+                                delay_ms,
+                                error: error.clone(),
+                            },
+                        ]));
                         let next_args = StartArgs {
                             value: callback_args.value,
                             attempt: next_attempt,
@@ -1562,11 +1593,13 @@ where
                             cancels.borrow_mut().push(sleep_slot);
                         }
                     } else {
-                        callback_args.out.emit(OutboundEvent::<T, R>::Exhausted {
-                            value: callback_args.value,
-                            attempt: callback_args.attempt,
-                            error,
-                        });
+                        callback_args.out.down(crate::protocol::data_wave([
+                            OutboundEvent::<T, R>::Exhausted {
+                                value: callback_args.value,
+                                attempt: callback_args.attempt,
+                                error,
+                            },
+                        ]));
                     }
                 }
             }
@@ -1582,12 +1615,14 @@ where
         None => {
             if !done.get() {
                 let error = "outbound adapter: missing driver send capability".to_owned();
-                out.emit(OutboundEvent::<T, R>::Exhausted {
-                    value: args.value,
-                    attempt: args.attempt,
-                    error: error.clone(),
-                });
-                out.down(vec![Message::Error(error.into())]);
+                out.down(crate::protocol::data_wave([
+                    OutboundEvent::<T, R>::Exhausted {
+                        value: args.value,
+                        attempt: args.attempt,
+                        error: error.clone(),
+                    },
+                ]));
+                out.down(vec![Message::error(error)]);
             }
         }
     }
@@ -1617,7 +1652,7 @@ where
                 next = reduce_status(&next, event.as_ref());
             }
             ctx.state_set(next.clone());
-            ctx.emit(next);
+            ctx.down(crate::protocol::data_wave([next]));
             if let Some(DepTerminal::Error(error)) = ctx.dep(0).terminal() {
                 ctx.down(vec![Message::Error(error.to_string().into())]);
             }

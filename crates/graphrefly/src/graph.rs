@@ -12,9 +12,8 @@ use std::rc::Rc;
 
 use crate::checkpoint::GraphCheckpointJson;
 use crate::ctx::{Ctx, DepRecord};
-use crate::dispatcher::{default_dispatcher, Dispatcher, NodeFn};
 use crate::environment::EnvironmentDrivers;
-use crate::node::{Core, GraphArena, Node, NodeOpts, State, Status};
+use crate::node::{Core, GraphArena, Node, NodeFn, NodeOpts, NodeSeed, State, Status};
 use crate::operators::Operator;
 use crate::protocol::{AnyValue, Message};
 
@@ -41,7 +40,6 @@ pub(crate) fn assert_local_name(name: &str) {
 pub struct GraphOptions {
     pub name: Option<String>,
     pub profile: bool,
-    pub dispatcher: Option<Dispatcher>,
     pub environment: EnvironmentDrivers,
     /// The host reporter (R-failure@3): failures in this graph with no caller and no
     /// node to end, such as a panicking sink or cleanup, go to it, and only to it.
@@ -55,7 +53,6 @@ impl fmt::Debug for GraphOptions {
         f.debug_struct("GraphOptions")
             .field("name", &self.name)
             .field("profile", &self.profile)
-            .field("dispatcher", &self.dispatcher)
             .field("environment", &self.environment)
             .field("report", &self.report.is_some())
             .finish()
@@ -67,7 +64,6 @@ impl GraphOptions {
         Self {
             name: Some(name.into()),
             profile: false,
-            dispatcher: None,
             environment: EnvironmentDrivers::default(),
             report: None,
         }
@@ -79,6 +75,55 @@ impl GraphOptions {
         self.report = Some(Rc::new(report));
         self
     }
+}
+
+/// One function's invocation counters, while profiling is on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ProfileStat {
+    pub(crate) invokes: u64,
+    pub(crate) total_duration_ns: u128,
+    pub(crate) last_duration_ns: u128,
+}
+
+/// Profiling is a graph-layer wrapper around a registered node's function
+/// (graphrefly-rs:D15 (3)).
+fn profiled(
+    f: NodeFn,
+    id: String,
+    stats: Rc<RefCell<HashMap<String, ProfileStat>>>,
+    enabled: Rc<Cell<bool>>,
+) -> NodeFn {
+    Rc::new(move |ctx: &Ctx| {
+        if !enabled.get() {
+            f(ctx);
+            return;
+        }
+        let start = std::time::Instant::now();
+        let result = catch_unwind(AssertUnwindSafe(|| f(ctx)));
+        let ns = start.elapsed().as_nanos();
+        {
+            let mut stats = stats.borrow_mut();
+            let stat = stats.entry(id.clone()).or_default();
+            stat.invokes += 1;
+            stat.total_duration_ns = stat.total_duration_ns.saturating_add(ns);
+            stat.last_duration_ns = ns;
+        }
+        if let Err(p) = result {
+            resume_unwind(p);
+        }
+    })
+}
+
+/// What a restore gives one node it is about to build (R-checkpoint).
+pub(crate) struct RestorePlan {
+    pub(crate) policies: (
+        bool,
+        crate::node::Policy,
+        crate::node::Policy,
+        crate::node::Policy,
+    ),
+    pub(crate) seed: Option<NodeSeed>,
+    pub(crate) wrap: Option<Box<dyn FnOnce(NodeFn) -> NodeFn>>,
 }
 
 /// Graph-layer node options: naming/metadata live here, behavioral knobs are
@@ -191,9 +236,12 @@ struct TopologyObserverEntry {
 struct GraphInner {
     name: Option<String>,
     arena: GraphArena,
-    dispatcher: Dispatcher,
-    environment: EnvironmentDrivers,
-    profile_enabled: Cell<bool>,
+    profile_enabled: Rc<Cell<bool>>,
+    /// Per registered node: its function's invocation counters, while profiling is on.
+    profile_stats: Rc<RefCell<HashMap<String, ProfileStat>>>,
+    /// What a restore gives the nodes it is about to build, by id: taken when the node
+    /// is made (graphrefly-rs:D15 (5)).
+    restore_plans: RefCell<HashMap<String, RestorePlan>>,
     entries: RefCell<Vec<Entry>>,
     by_id: RefCell<HashMap<String, Core>>,
     retired_ids: RefCell<HashSet<String>>,
@@ -401,21 +449,14 @@ impl TopologyGroup {
 
 impl Graph {
     pub fn new(opts: GraphOptions) -> Self {
-        let dispatcher = opts.dispatcher.unwrap_or_else(default_dispatcher);
-        let mut environment = opts.environment;
-        if environment.local_async_driver().is_none() {
-            environment.set_local_async_driver(dispatcher.local_async_driver());
-        }
-        if opts.profile {
-            dispatcher.set_recording(true);
-        }
+        let environment = opts.environment;
         Self {
             inner: Rc::new(GraphInner {
                 name: opts.name,
-                arena: GraphArena::with_reporter(opts.report),
-                dispatcher,
-                environment,
-                profile_enabled: Cell::new(opts.profile),
+                arena: GraphArena::new(opts.report, environment),
+                profile_enabled: Rc::new(Cell::new(opts.profile)),
+                profile_stats: Rc::new(RefCell::new(HashMap::new())),
+                restore_plans: RefCell::new(HashMap::new()),
                 entries: RefCell::new(Vec::new()),
                 by_id: RefCell::new(HashMap::new()),
                 retired_ids: RefCell::new(HashSet::new()),
@@ -485,15 +526,10 @@ impl Graph {
         initial: Option<T>,
     ) -> Node<T> {
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("node"));
-        let node = Node::derived_opts_initial_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            deps,
-            opts.node.clone(),
-            initial,
-            f,
-        );
-        self.add(node, "node", opts)
+        let f: NodeFn = Rc::new(f);
+        self.add("node", opts, move |arena, id, node, seed| {
+            arena.node(Some(id), deps, node, f, initial, seed)
+        })
     }
 
     /// Graph-owned state node with an initial value.
@@ -503,13 +539,9 @@ impl Graph {
 
     /// Graph-owned state node with an initial value and options.
     pub fn state_opts<T: 'static>(&self, initial: T, opts: GraphNodeOpts) -> State<T> {
-        let node = Node::state_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            initial,
-            opts.node.clone(),
-        );
-        State::from_node(self.add(node, "state", opts))
+        State::from_node(self.add("state", opts, move |arena, id, node, seed| {
+            arena.state(Some(id), Some(initial), node, seed)
+        }))
     }
 
     /// Graph-owned state node with no value yet.
@@ -519,12 +551,9 @@ impl Graph {
 
     /// Graph-owned state node with no value yet, with options.
     pub fn state_empty_opts<T: 'static>(&self, opts: GraphNodeOpts) -> State<T> {
-        let node = Node::state_empty_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            opts.node.clone(),
-        );
-        State::from_node(self.add(node, "state", opts))
+        State::from_node(self.add("state", opts, |arena, id, node, seed| {
+            arena.state::<T>(Some(id), None, node, seed)
+        }))
     }
 
     /// ctx-level depless source; runs once on activation.
@@ -537,13 +566,10 @@ impl Graph {
         f: F,
         opts: GraphNodeOpts,
     ) -> Node<T> {
-        let node = Node::producer_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            opts.node.clone(),
-            f,
-        );
-        self.add(node, "producer", opts)
+        let f: NodeFn = Rc::new(f);
+        self.add("producer", opts, move |arena, id, node, seed| {
+            arena.node::<T>(Some(id), Vec::new(), node, f, None, seed)
+        })
     }
 
     /// Value-level derived sugar: return `Some(value)` to emit DATA, `None` for
@@ -566,14 +592,10 @@ impl Graph {
         opts: GraphNodeOpts,
     ) -> Node<T> {
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("derived"));
-        let node = Node::derived_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            deps,
-            opts.node.clone(),
-            move |ctx| run_derived(ctx, &f),
-        );
-        self.add(node, "derived", opts)
+        let f: NodeFn = Rc::new(move |ctx: &Ctx| run_derived(ctx, &f));
+        self.add("derived", opts, move |arena, id, node, seed| {
+            arena.node::<T>(Some(id), deps, node, f, None, seed)
+        })
     }
 
     /// Value-level sink sugar, with derived's gate: the callback runs once every
@@ -615,20 +637,20 @@ impl Graph {
                 }
             })
         });
-        let node = Node::derived_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            deps,
-            node_opts,
-            move |ctx| {
-                if !sugar_gate(ctx) {
-                    return;
-                }
-                let values = Values::new(ctx.dep_records());
-                *run_slot.borrow_mut() = f(&values);
-            },
-        );
-        self.add(node, "effect", opts)
+        let f: NodeFn = Rc::new(move |ctx: &Ctx| {
+            if !sugar_gate(ctx) {
+                return;
+            }
+            let values = Values::new(ctx.dep_records());
+            *run_slot.borrow_mut() = f(&values);
+        });
+        let opts = GraphNodeOpts {
+            node: node_opts,
+            ..opts
+        };
+        self.add("effect", opts, move |arena, id, node, seed| {
+            arena.node::<()>(Some(id), deps, node, f, None, seed)
+        })
     }
 
     /// A transaction: `Ok` commits, `Err` or panic discards the body's writes and requests.
@@ -654,14 +676,10 @@ impl Graph {
         if opts.restore.is_none() {
             opts.restore = op.recipe.clone();
         }
-        let node = crate::operators::init_node_in_arena_with_dispatcher(
-            op.clone(),
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            deps,
-            opts.node.clone(),
-        );
-        self.add(node, op.factory, opts)
+        let factory = op.factory;
+        self.add(factory, opts, move |arena, id, node, seed| {
+            crate::operators::init_node_with(op, arena, Some(id), deps, node, seed)
+        })
     }
 
     /// The graph's topology as data (R-graph-surface@1, R-node@2): every node in
@@ -744,10 +762,7 @@ impl Graph {
         total_invokes: &mut u64,
     ) {
         for entry in self.inner.entries.borrow().iter() {
-            let stat = entry
-                .core
-                .handle()
-                .and_then(|handle| self.inner.dispatcher.stat_for(handle));
+            let stat = self.inner.profile_stats.borrow().get(&entry.id).copied();
             let invokes = stat.map_or(0, |s| s.invokes);
             *total_invokes += invokes;
             nodes.insert(
@@ -768,7 +783,6 @@ impl Graph {
     }
 
     fn enable_profile_recorder_recursive(&self) {
-        self.inner.dispatcher.set_recording(true);
         self.inner.profile_enabled.set(true);
         for mount in self.inner.mounts.borrow().iter() {
             mount.graph.enable_profile_recorder_recursive();
@@ -819,12 +833,9 @@ impl Graph {
         id: String,
         opts: GraphNodeOpts,
     ) -> Node<GraphCheckpointJson> {
-        let node = Node::state_empty_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            opts.node.clone(),
-        );
-        self.add_with_id(node, "state", id, opts)
+        self.add_with_id("state", id, opts, |arena, id, node, seed| {
+            arena.state::<GraphCheckpointJson>(Some(id), None, node, seed)
+        })
     }
 
     pub(crate) fn restore_node_with_id(
@@ -836,59 +847,52 @@ impl Graph {
         opts: GraphNodeOpts,
     ) -> Node<GraphCheckpointJson> {
         self.assert_graph_local_deps(&deps, &id);
-        let node = Node::derived_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            deps,
-            opts.node.clone(),
-            move |ctx| f(ctx),
-        );
-        self.add_with_id(node, &factory, id, opts)
+        self.add_with_id(&factory, id, opts, move |arena, id, node, seed| {
+            arena.node::<GraphCheckpointJson>(Some(id), deps, node, f, None, seed)
+        })
+    }
+
+    /// Gives the node `id` this graph is about to build its saved policies and seed.
+    pub(crate) fn plan_restore(&self, id: String, plan: RestorePlan) {
+        self.inner.restore_plans.borrow_mut().insert(id, plan);
     }
 
     pub(crate) fn mount_restored(&self, child: Graph, at: String) {
         crate::topology::mount(self, child, at);
     }
 
-    fn add<T: 'static>(&self, node: Node<T>, factory: &str, opts: GraphNodeOpts) -> Node<T> {
+    /// Registers a node `build` makes with the id this graph gives it: its name, or
+    /// `factory#n` (graphrefly-rs:D15 (5)).
+    fn add<T: 'static>(
+        &self,
+        factory: &str,
+        opts: GraphNodeOpts,
+        build: impl FnOnce(&GraphArena, String, NodeOpts, Option<NodeSeed>) -> Node<T>,
+    ) -> Node<T> {
         let id = opts.name.clone().unwrap_or_else(|| {
             let next = self.inner.seq.get();
             self.inner.seq.set(next + 1);
             format!("{factory}#{next}")
         });
-        self.add_with_id(node, factory, id, opts)
+        self.add_with_id(factory, id, opts, build)
     }
 
     pub(crate) fn empty_source<T: 'static>(&self, factory: &str, opts: GraphNodeOpts) -> Node<T> {
-        let node = Node::state_empty_opts_in_arena_with_dispatcher(
-            &self.inner.arena,
-            self.inner.dispatcher.clone(),
-            opts.node.clone(),
-        );
-        self.add(node, factory, opts)
+        self.add(factory, opts, |arena, id, node, seed| {
+            arena.state::<T>(Some(id), None, node, seed)
+        })
     }
 
     fn add_with_id<T: 'static>(
         &self,
-        node: Node<T>,
         factory: &str,
         id: String,
         opts: GraphNodeOpts,
+        build: impl FnOnce(&GraphArena, String, NodeOpts, Option<NodeSeed>) -> Node<T>,
     ) -> Node<T> {
         assert_local_name(&id);
         if let Some(name) = &opts.name {
             assert_local_name(name);
-        }
-        assert!(
-            node.erased().same_graph_arena(&self.inner.arena),
-            "graph node belongs to a different graph arena"
-        );
-        let core = node.erased();
-        core.set_environment(self.inner.environment.clone());
-        // A registered factory reference is the instance's recipe (R-node,
-        // R-checkpoint); an explicit NodeOpts.recipe wins.
-        if let Some(restore) = &opts.restore {
-            core.set_recipe_if_absent(restore.to_recipe());
         }
         assert!(
             !self.inner.by_id.borrow().contains_key(&id),
@@ -898,7 +902,37 @@ impl Graph {
             !self.inner.retired_ids.borrow().contains(&id),
             "graph node id '{id}' has been released from this graph lifecycle (D122)"
         );
-        core.set_graph_id(id.clone());
+        let mut node_opts = opts.node.clone();
+        // A registered factory reference is the instance's recipe (R-node,
+        // R-checkpoint); an explicit NodeOpts.recipe wins.
+        if node_opts.recipe.is_none() {
+            node_opts.recipe = opts.restore.as_ref().map(RestoreFactoryMeta::to_recipe);
+        }
+        // A restore gives the node its saved policies and seed at construction
+        // (R-checkpoint, graphrefly-rs:D15 (5)).
+        let plan = self.inner.restore_plans.borrow_mut().remove(&id);
+        let mut seed = None;
+        let mut wrap = None;
+        if let Some(plan) = plan {
+            let (quiet, complete, error, invalidate) = plan.policies;
+            node_opts.quiet = quiet;
+            node_opts.complete = complete;
+            node_opts.error = error;
+            node_opts.invalidate = invalidate;
+            seed = plan.seed;
+            wrap = plan.wrap;
+        }
+        let node = build(&self.inner.arena, id.clone(), node_opts, seed);
+        let core = node.erased();
+        if let Some(wrap) = wrap {
+            core.wrap_fn(wrap);
+        }
+        if !core.is_state() {
+            let stats = self.inner.profile_stats.clone();
+            let enabled = self.inner.profile_enabled.clone();
+            let stat_id = id.clone();
+            core.wrap_fn(move |f| profiled(f, stat_id, stats, enabled));
+        }
         let entry = Entry {
             core: core.clone(),
             id: id.clone(),
@@ -1453,7 +1487,7 @@ pub(crate) fn run_derived<T: 'static>(ctx: &Ctx, f: &dyn Fn(&Values<'_>) -> Opti
     }
     let values = Values::new(ctx.dep_records());
     if let Some(value) = f(&values) {
-        ctx.emit(value);
+        ctx.down(crate::protocol::data_wave([value]));
     }
 }
 

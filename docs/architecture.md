@@ -83,7 +83,8 @@ archaeology.
 
 The clean-slate crate includes:
 
-- Sync wave-protocol substrate: protocol, node, dispatcher, ctx, batch, rewire.
+- Sync wave-protocol substrate: protocol, kernel (a port of the root reference kernel,
+  graphrefly-rs:D15), node, ctx, batch.
 - Graph-layer Rust API: `graph`, state/producer/derived/effect/mount helpers,
   describe/observe/profile, operators, sources, and passive storage helpers.
 - Composition and diagnostics helpers such as `pipe`, `stratify`, and
