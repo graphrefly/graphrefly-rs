@@ -138,7 +138,8 @@ where
             }));
             ctx.state_set(LatestCancel(std::cell::RefCell::new(Some(cancel))));
         },
-    );
+    )
+    .not_restorable("a running worker is not restored");
     graph.init_node(op, deps, opts)
 }
 

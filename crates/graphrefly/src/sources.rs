@@ -380,6 +380,7 @@ fn process_source(factory: &'static str, command: ProcessCommand) -> Operator<Pr
             install_driver_cancel(&active, &cancel_slot, cancel);
         },
     )
+    .not_restorable("a live connection is not restored")
 }
 
 pub fn from_http(url: impl Into<String>) -> Operator<HttpResponse> {
@@ -430,6 +431,7 @@ pub fn from_http_with_options(request: HttpRequest) -> Operator<HttpResponse> {
             install_driver_cancel(&active, &cancel_slot, cancel);
         },
     )
+    .not_restorable("a live connection is not restored")
 }
 
 pub fn from_sse(url: impl Into<String>) -> Operator<SseEvent> {
@@ -590,6 +592,7 @@ pub fn from_sse_with_options(request: SseRequest) -> Operator<SseEvent> {
             install_driver_cancel(&active, &cancel_slot, cancel);
         },
     )
+    .not_restorable("a live connection is not restored")
 }
 
 const SSE_PARSER_MAX_BUFFER_BYTES: usize = 64 * 1024;
@@ -819,6 +822,7 @@ pub fn from_websocket_with_options(request: WebSocketRequest) -> Operator<WebSoc
             install_driver_cancel(&active, &cancel_slot, cancel);
         },
     )
+    .not_restorable("a live connection is not restored")
 }
 
 /// from_webhook: register an inbound webhook bridge through the graph environment.
@@ -881,6 +885,7 @@ pub fn from_webhook_with_options(registration: WebhookRegistration) -> Operator<
             install_driver_cancel(&active, &cancel_slot, cancel);
         },
     )
+    .not_restorable("a live connection is not restored")
 }
 
 /// Filesystem event kind emitted by [`from_fs_watch`].
@@ -1200,6 +1205,7 @@ where
             }
         },
     )
+    .not_restorable("its watch state is held outside the graph")
 }
 
 fn initial_scan_events(roots: &[WatchRoot], opts: &FromFsWatchOptions) -> Vec<FsEvent> {
@@ -1662,6 +1668,7 @@ pub fn from_cron_with_options(expr: &str, opts: FromCronOptions) -> Operator<Cro
             }
         },
     )
+    .not_restorable("its watch state is held outside the graph")
 }
 
 fn git_text(repo_path: &Path, args: &[&str]) -> Result<String, String> {
@@ -1889,9 +1896,20 @@ where
             }
         },
     )
+    .not_restorable("its watch state is held outside the graph")
 }
 
 fn timer_source(factory: &'static str, ms: u64) -> Operator<u64> {
+    timer_source_of(factory, ms, |n| n)
+}
+
+/// A timer source whose tick is `tick(0)`: a restore builds it over JSON
+/// (graphrefly-rs:D9).
+pub(crate) fn timer_source_of<T: 'static>(
+    factory: &'static str,
+    ms: u64,
+    tick: fn(u64) -> T,
+) -> Operator<T> {
     let duration = Duration::from_millis(ms);
     source_op(
         factory,
@@ -1909,24 +1927,29 @@ fn timer_source(factory: &'static str, ms: u64) -> Operator<u64> {
             let cancel = driver.sleep(
                 duration,
                 Box::new(move || {
-                    out.down(vec![Message::Data(Rc::new(0u64)), Message::Complete]);
+                    out.down(vec![Message::Data(Rc::new(tick(0))), Message::Complete]);
                 }),
             );
             on_close.set(cancel);
         },
     )
+    .with_recipe(factory, Some(serde_json::json!({ "ms": ms })))
 }
 
 /// timer: one tick (`0`) after `ms`, then COMPLETE.
 ///
 /// Requires a graph-local driver (D111); missing driver reports ERROR on activation.
+/// It carries the recipe `timer` with `{ "ms": ms }` (graphrefly-rs:D25 (1)): restored
+/// before it fired, it waits a full `ms` again from its activation, since work in
+/// flight at capture is lost (graphrefly:D802).
 pub fn timer(ms: u64) -> Operator<u64> {
     timer_source("timer", ms)
 }
 
 /// from_timer: stable source-name alias for [`timer`].
 ///
-/// Preserves the real factory name (`fromTimer`) in describe/render output.
+/// Preserves the real factory name (`fromTimer`) in describe/render output, and
+/// carries the recipe `fromTimer` with `{ "ms": ms }`.
 pub fn from_timer(ms: u64) -> Operator<u64> {
     timer_source("fromTimer", ms)
 }
@@ -1934,7 +1957,16 @@ pub fn from_timer(ms: u64) -> Operator<u64> {
 /// interval: ticks `0, 1, 2, ...` every `ms` until deactivation.
 ///
 /// Requires a graph-local driver (D111); missing driver reports ERROR on activation.
+/// The next tick's number is the lifetime's private state, so a checkpoint saves it,
+/// and it carries the recipe `interval` with `{ "ms": ms }` (graphrefly-rs:D25 (1)): a
+/// restored interval goes on from the saved number, a full `ms` after its activation.
 pub fn interval(ms: u64) -> Operator<u64> {
+    interval_of(ms, |n| n)
+}
+
+/// An interval whose ticks are `tick(n)`: a restore builds it over JSON
+/// (graphrefly-rs:D9).
+pub(crate) fn interval_of<T: 'static>(ms: u64, tick: fn(u64) -> T) -> Operator<T> {
     let period = Duration::from_millis(ms);
     source_op(
         "interval",
@@ -1949,16 +1981,23 @@ pub fn interval(ms: u64) -> Operator<u64> {
                 return;
             };
             let out = ctx.defer();
-            let count = Rc::new(Cell::new(0u64));
-            let tick = Rc::new(move || {
-                let next = count.get();
-                count.set(next + 1);
-                out.down(vec![Message::Data(Rc::new(next))]);
+            // JSON, so a restored lifetime reads it as it was saved.
+            if ctx.state_get::<serde_json::Value>().is_none() {
+                ctx.state_set(serde_json::json!(0u64));
+            }
+            let on_tick = Rc::new(move || {
+                let next = out
+                    .state_get::<serde_json::Value>()
+                    .and_then(|n| n.as_u64())
+                    .unwrap_or(0);
+                out.state_set(serde_json::json!(next + 1));
+                out.down(vec![Message::Data(Rc::new(tick(next)))]);
             });
-            let cancel = driver.interval(period, tick);
+            let cancel = driver.interval(period, on_tick);
             on_close.set(cancel);
         },
     )
+    .with_recipe("interval", Some(serde_json::json!({ "ms": ms })))
 }
 
 /// future_local: run a fresh single-thread local fallible future on activation.

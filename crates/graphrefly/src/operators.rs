@@ -119,6 +119,15 @@ impl<T> Operator<T> {
         self
     }
 
+    /// This operator as one a checkpoint does not carry, for `reason` (a live
+    /// connection, state held outside the graph): capture refuses its node with
+    /// `not restorable: <id>: <reason>` unless the caller gives it a recipe
+    /// (graphrefly-rs:D25 (4)).
+    pub(crate) fn not_restorable(mut self, reason: &'static str) -> Self {
+        self.opts.recipe = Some(crate::checkpoint::not_restorable_recipe(reason));
+        self
+    }
+
     /// This operator over exactly `arity` inputs.
     pub(crate) fn with_arity(mut self, arity: usize) -> Self {
         self.arity = Some(arity);

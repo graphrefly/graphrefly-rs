@@ -1,4 +1,4 @@
-//! Graph capture and restore (R-checkpoint@1, graphrefly:D802).
+//! Graph capture and restore (R-checkpoint@3, graphrefly:D802).
 //!
 //! [`Graph::checkpoint`] is taken only at a wave boundary and saves, for each node in
 //! creation order, its declared dependencies, its current instance's recipe (a
@@ -11,7 +11,7 @@
 //! gets its saved state as a seed, and at its first activation its setup runs and its
 //! function runs once only if a dependency no longer holds what it had received. The
 //! layout is graphrefly-rs's own (graphrefly:D802), tagged
-//! `graphrefly-rs/checkpoint@1`; it carries no version evidence, and a checkpoint
+//! `graphrefly-rs/checkpoint@2`; it carries no version evidence, and a checkpoint
 //! with any other tag, another package's included, is refused.
 //!
 //! Restored values and private state are `serde_json::Value`, whatever type the
@@ -45,7 +45,7 @@ use crate::node::NodeFn;
 use crate::node::{Core, NodeSeed, Policy};
 use crate::protocol::{AnyValue, ErrorPayload};
 
-/// The tag of this package's checkpoint layout (R-checkpoint@1, graphrefly:D802):
+/// The tag of this package's checkpoint layout (R-checkpoint@3, graphrefly:D802):
 /// each package defines its own layout, so the tag names the package. The layout:
 /// each node's last-array values, terminal (an ERROR payload included), private state,
 /// received inputs and lifetime dependencies; no status, lifecycle or version
@@ -439,6 +439,10 @@ pub fn default_restore_registry() -> GraphRestoreRegistry {
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("empty")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("never")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("throwError")),
+        // The timer sources: their recipe is `{ ms }` (graphrefly-rs:D25 (1)).
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("timer")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("fromTimer")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("interval")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("take")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("skip")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("first")),
@@ -642,6 +646,11 @@ impl OperatorRestoreDescriptor {
                     .filter(|v| !v.is_boolean())
                     .ok_or_else(|| not_restorable(ctx.id, "its recipe has no ERROR payload"))?,
             ),
+            // Over JSON, as every restored node (graphrefly-rs:D9).
+            "timer" | "fromTimer" => {
+                crate::sources::timer_source_of(self.0, count("ms")? as u64, Value::from)
+            }
+            "interval" => crate::sources::interval_of(count("ms")? as u64, Value::from),
             "take" => crate::operators::take(count("n")?),
             "skip" => crate::operators::skip(count("n")?),
             // The built-in operators without a callback, and those given none
@@ -1340,7 +1349,7 @@ fn checkpoint_graph(graph: &Graph) -> RestoreResult<GraphCheckpoint> {
         // A node that cannot be rebuilt is refused at capture, as this node's last
         // check (R-checkpoint@3, graphrefly:D812): what is not JSON is named first.
         if let Err(reason) = factory {
-            return Err(not_restorable(&entry.id, reason));
+            return Err(not_restorable(&entry.id, &reason));
         }
         nodes.push(saved_node);
     }
@@ -1378,13 +1387,17 @@ fn is_non_authoritative_helper(core: &Core) -> bool {
 }
 
 /// The node's current recipe (R-node): a state with none is rebuilt as a state; a
-/// computed node with none is local-only, and one whose recipe has no reference is
-/// missing its recipe (R-checkpoint@3).
+/// computed node with none is local-only, one whose recipe has no reference is missing
+/// its recipe (R-checkpoint@3), and one built as not restorable gives its own reason
+/// (graphrefly-rs:D25 (4)).
 fn checkpoint_factory(
     entry: &CheckpointEntry,
     is_state: bool,
-) -> Result<GraphCheckpointFactory, &'static str> {
+) -> Result<GraphCheckpointFactory, String> {
     match entry.core.recipe() {
+        Some(recipe) if not_restorable_reason(&recipe).is_some() => {
+            Err(not_restorable_reason(&recipe).expect("a reason").to_owned())
+        }
         Some(recipe) => match RestoreFactoryMeta::from_recipe(&recipe) {
             Some(meta) if !meta.ref_.is_empty() => Ok(GraphCheckpointFactory::RegistryRef {
                 ref_: meta.ref_,
@@ -1394,17 +1407,31 @@ fn checkpoint_factory(
             // what is not JSON is named before a missing recipe (R-checkpoint@3).
             _ => match recipe.get("config") {
                 Some(config) if validate_checkpoint_json(config, "recipe.config").is_err() => {
-                    Err("its recipe config is not JSON")
+                    Err("its recipe config is not JSON".to_owned())
                 }
-                _ => Err("missing recipe"),
+                _ => Err("missing recipe".to_owned()),
             },
         },
         None if is_state => Ok(GraphCheckpointFactory::RegistryRef {
             ref_: "state".to_owned(),
             config: None,
         }),
-        None => Err("local-only, built or replaced without a recipe"),
+        None => Err("local-only, built or replaced without a recipe".to_owned()),
     }
+}
+
+/// The recipe key of a node a checkpoint does not carry, with its reason
+/// (graphrefly-rs:D25 (4)).
+pub(crate) const NOT_RESTORABLE_KEY: &str = "notRestorable";
+
+/// The recipe of a node a checkpoint does not carry, for `reason`
+/// (graphrefly-rs:D25 (4)).
+pub(crate) fn not_restorable_recipe(reason: &str) -> GraphCheckpointJson {
+    serde_json::json!({ NOT_RESTORABLE_KEY: reason })
+}
+
+fn not_restorable_reason(recipe: &GraphCheckpointJson) -> Option<&str> {
+    recipe.get(NOT_RESTORABLE_KEY).and_then(Value::as_str)
 }
 
 /// Whether a restore reads the node's lifetime records: a computed node that has not

@@ -436,7 +436,13 @@ fn websocket_session_events(
         },
         GraphNodeOpts::named(format!("{events_name}/events")).with_node(
             // The lifetime's cleanup deactivates the session state (R-lifetime@2).
-            NodeOpts::default().with_setup(|_| {
+            NodeOpts {
+                recipe: Some(crate::checkpoint::not_restorable_recipe(
+                    "a live connection is not restored",
+                )),
+                ..NodeOpts::default()
+            }
+            .with_setup(|_| {
                 crate::lifetime::cleanup(|closing| {
                     if let Some(state) = closing.state_get::<WebSocketSessionStateCell>() {
                         deactivate_websocket_session_state(&state);
@@ -1443,26 +1449,35 @@ where
                 None => {}
             }
         },
-        GraphNodeOpts::named(name).with_node(NodeOpts::default().with_setup(|ctx| {
-            // One active flag and one cancel list per lifetime; the cleanup stops
-            // every attempt the lifetime started (R-lifetime@2).
-            ctx.state_set(OutboundLifetime {
-                active: Rc::new(Cell::new(true)),
-                cancels: Rc::new(RefCell::new(Vec::new())),
-            });
-            crate::lifetime::cleanup(|closing| {
-                if let Some(lifetime) = closing.state_get::<OutboundLifetime>() {
-                    lifetime.active.set(false);
-                    let slots: Vec<CancelSlot> = lifetime.cancels.borrow_mut().drain(..).collect();
-                    for slot in slots {
-                        let cancel = slot.borrow_mut().take();
-                        if let Some(cancel) = cancel {
-                            cancel();
+        GraphNodeOpts::named(name).with_node(
+            NodeOpts {
+                recipe: Some(crate::checkpoint::not_restorable_recipe(
+                    "a live connection is not restored",
+                )),
+                ..NodeOpts::default()
+            }
+            .with_setup(|ctx| {
+                // One active flag and one cancel list per lifetime; the cleanup stops
+                // every attempt the lifetime started (R-lifetime@2).
+                ctx.state_set(OutboundLifetime {
+                    active: Rc::new(Cell::new(true)),
+                    cancels: Rc::new(RefCell::new(Vec::new())),
+                });
+                crate::lifetime::cleanup(|closing| {
+                    if let Some(lifetime) = closing.state_get::<OutboundLifetime>() {
+                        lifetime.active.set(false);
+                        let slots: Vec<CancelSlot> =
+                            lifetime.cancels.borrow_mut().drain(..).collect();
+                        for slot in slots {
+                            let cancel = slot.borrow_mut().take();
+                            if let Some(cancel) = cancel {
+                                cancel();
+                            }
                         }
                     }
-                }
-            })
-        })),
+                })
+            }),
+        ),
     )
 }
 

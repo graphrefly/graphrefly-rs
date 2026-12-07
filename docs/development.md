@@ -231,6 +231,20 @@ nullable `privateState` / `received` fields; a state's or an ended node's record
 only its values and terminal. Saved policies override recipe defaults. Dependencies
 live only in each node's `deps` / `lifetimeDeps`.
 
+Which factories a checkpoint carries (graphrefly-rs:D25): the built-in operators, the
+modules, the named collections, `of`, `from_iter`, `empty`, `never`, `throw_error`,
+`timer`, `from_timer` and `interval` (their recipe `{ ms }`; `interval` saves its next
+tick number) carry their recipe; a callback operator restores from the recipe its caller
+gives and a descriptor the host registers. Collection items are saved through the
+registered checkpoint encoders, as other saved values are. Transport sources and
+adapters (`from_http`, `from_sse`, `from_websocket`, `from_webhook`, `from_process`,
+`frame_source`, `websocket_session`, the `to_*` adapters) are refused with `a live
+connection is not restored`, `worker_derived` with `a running worker is not restored`,
+and `from_cron`, `from_fs_watch` and `from_git_hook` with `its watch state is held
+outside the graph`, unless the caller gives a recipe of its own. A restore is cold
+(graphrefly-rs:D12): it reattaches no persistence writer and holds nothing, and the host
+retains what it needs.
+
 An ERROR carries an `ErrorPayload`, `Json(value)` (any JSON but a boolean) or
 `Bytes(bytes)` (graphrefly-rs:D23). `Message::error`, `State::error` and `throw_error`
 take `impl Into<ErrorPayload>`; so do the error types of `future_local`,

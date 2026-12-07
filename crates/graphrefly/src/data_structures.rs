@@ -11,7 +11,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Number, Value};
+use serde_json::{json, Value};
 
 use crate::checkpoint::{
     register_backend_state_contributor, register_collection_checkpoint_helper,
@@ -1967,41 +1967,16 @@ fn index_rows_to_checkpoint_json<K: Clone + 'static, S: Clone + 'static, V: Clon
         .map(Value::Array)
 }
 
+/// A collection item as checkpoint JSON, through the registered checkpoint encoders and
+/// the built-in types as every other saved value (graphrefly-rs:D25 (1)), plus a
+/// `&'static str`, which a collection of string literals holds.
 fn any_to_checkpoint_json<T: 'static>(value: &T) -> Result<Value, String> {
     let any = value as &dyn Any;
-    if let Some(v) = any.downcast_ref::<Value>() {
-        return Ok(v.clone());
-    }
-    if let Some(v) = any.downcast_ref::<String>() {
-        return Ok(Value::String(v.clone()));
-    }
     if let Some(v) = any.downcast_ref::<&'static str>() {
         return Ok(Value::String((*v).to_owned()));
     }
-    if let Some(v) = any.downcast_ref::<bool>() {
-        return Ok(Value::Bool(*v));
-    }
-    if let Some(v) = any.downcast_ref::<i32>() {
-        return Ok(Value::Number(Number::from(*v)));
-    }
-    if let Some(v) = any.downcast_ref::<i64>() {
-        return Ok(Value::Number(Number::from(*v)));
-    }
-    if let Some(v) = any.downcast_ref::<u32>() {
-        return Ok(Value::Number(Number::from(*v)));
-    }
-    if let Some(v) = any.downcast_ref::<u64>() {
-        return Ok(Value::Number(Number::from(*v)));
-    }
-    if let Some(v) = any.downcast_ref::<usize>() {
-        return Ok(Value::Number(Number::from(*v as u64)));
-    }
-    if let Some(v) = any.downcast_ref::<f64>() {
-        if let Some(n) = Number::from_f64(*v) {
-            return Ok(Value::Number(n));
-        }
-    }
-    Err("collection backend value is not strict JSON compatible (D160)".to_owned())
+    crate::checkpoint::value_json(any, "collection item")
+        .map_err(|_| "collection backend value is not strict JSON compatible (D160)".to_owned())
 }
 
 fn assert_unique_restore_map_keys<K: 'static, V>(

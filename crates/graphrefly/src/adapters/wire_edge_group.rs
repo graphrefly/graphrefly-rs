@@ -297,13 +297,21 @@ pub fn frame_source(
     let name = name.into();
     graph.producer_opts(
         |_| {},
-        GraphNodeOpts::named(name).with_node(NodeOpts::default().with_setup(move |ctx| {
-            let out = Rc::new(ctx.defer());
-            let deliver: FrameDeliver =
-                Rc::new(move |frame| out.down(crate::protocol::data_wave([frame])));
-            let close = open(deliver);
-            crate::lifetime::cleanup(move |_| close())
-        })),
+        GraphNodeOpts::named(name).with_node(
+            NodeOpts {
+                recipe: Some(crate::checkpoint::not_restorable_recipe(
+                    "a live connection is not restored",
+                )),
+                ..NodeOpts::default()
+            }
+            .with_setup(move |ctx| {
+                let out = Rc::new(ctx.defer());
+                let deliver: FrameDeliver =
+                    Rc::new(move |frame| out.down(crate::protocol::data_wave([frame])));
+                let close = open(deliver);
+                crate::lifetime::cleanup(move |_| close())
+            }),
+        ),
     )
 }
 
