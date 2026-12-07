@@ -381,3 +381,45 @@ fn a_bundle_with_rust_struct_values_is_refused_for_them() {
         "not restorable: retry/status: its retained values are not JSON"
     );
 }
+
+/// graphrefly-rs:D25 (4): worker_derived is refused, since a running worker is not
+/// restored.
+#[cfg(feature = "tokio-worker")]
+#[test]
+fn a_worker_derived_node_is_refused_as_a_running_worker() {
+    let g = graphrefly::graph();
+    let s = g.state_opts(1i32, GraphNodeOpts::named("s"));
+    let _w = graphrefly::worker_derived(
+        &g,
+        vec![s.erased()],
+        |ctx| ctx.dep(0).value::<i32>().map(|v| *v),
+        |v: i32| Ok::<i32, String>(v * 2),
+        GraphNodeOpts::named("w"),
+    );
+    assert_eq!(
+        refusal(&g),
+        "not restorable: w: a running worker is not restored"
+    );
+}
+
+/// graphrefly-rs:D25 (4): the outbound adapters and the websocket session are refused as
+/// live connections at their events node, each marked in its own code.
+#[test]
+fn outbound_adapters_and_the_websocket_session_are_refused_as_live_connections() {
+    use graphrefly::{to_http, websocket_session, HttpRequest, WebSocketRequest};
+    let g = graphrefly::graph();
+    let s = g.state_empty_opts::<String>(GraphNodeOpts::named("s"));
+    let out = to_http(&g, &s, |url: &String| HttpRequest::new("GET", url.clone()));
+    let _u = out.events.subscribe(|_| {});
+    assert_eq!(
+        refusal(&g),
+        "not restorable: toHttp: a live connection is not restored"
+    );
+
+    let g = graphrefly::graph();
+    let _ws = websocket_session(&g, WebSocketRequest::new("wss://example.invalid/"));
+    assert_eq!(
+        refusal(&g),
+        "not restorable: webSocketSession/events: a live connection is not restored"
+    );
+}
