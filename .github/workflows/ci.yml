@@ -142,8 +142,9 @@ jobs:
   # `graphrefly/formal`, the language-neutral authority repo.
   #
   # CI fetches the models via raw GitHub URLs so this workflow doesn't need a
-  # sibling-repo checkout. When the formal models change, this CI picks them up
-  # on the next run.
+  # sibling-repo checkout. They are read at the pinned root commit, the trace
+  # runner's ROOT_PIN, as the `rust` job's fixtures, probes and traces are: a
+  # change to the formal models reaches this job when the pin moves.
   # ---------------------------------------------------------------------
   tlc:
     name: TLA+ model check (kernel_wave, kernel_lifetime)
@@ -164,12 +165,20 @@ jobs:
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
           test -s /tmp/tla2tools.jar
 
+      # The same step as in the `rust` job: one pin, in one place.
+      - name: Read the pinned graphrefly root commit
+        id: root
+        shell: bash
+        run: |
+          pin=$(sed -nE 's/^const ROOT_PIN: &str = "([0-9a-f]{40})";$/\1/p' crates/graphrefly/tests/operator_traces.rs)
+          test -n "$pin"
+          echo "commit=$pin" >> "$GITHUB_OUTPUT"
+
       - name: Fetch formal models from graphrefly/formal
-        # NOTE: pinned via the `TLA_REF` env var. `main` picks up canonical-spec
-        # amendments immediately. The D797 kernel models (graphrefly:D798) replaced
-        # the retired wave_protocol and wave_rewire models.
+        # NOTE: `TLA_REF` is the pinned root commit. The D797 kernel models
+        # (graphrefly:D798) replaced the retired wave_protocol and wave_rewire models.
         env:
-          TLA_REF: main
+          TLA_REF: ${{ steps.root.outputs.commit }}
         shell: bash -euo pipefail {0}
         run: |
           mkdir -p /tmp/tla
