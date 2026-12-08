@@ -587,6 +587,8 @@ impl Graph {
     /// DATA; the kernel itself has no such gate ([`Graph::node`] runs on whatever its
     /// dependencies hold).
     ///
+    /// Contract: O-derived@1.
+    ///
     /// # Panics
     ///
     /// Panics when `deps` names a node twice (O-common@2), or a node of another graph.
