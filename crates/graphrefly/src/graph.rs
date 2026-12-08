@@ -586,6 +586,10 @@ impl Graph {
     /// The callback runs once every dependency has a value, then whenever one sends
     /// DATA; the kernel itself has no such gate ([`Graph::node`] runs on whatever its
     /// dependencies hold).
+    ///
+    /// # Panics
+    ///
+    /// Panics when `deps` names a node twice (O-common@2), or a node of another graph.
     pub fn derived<T: 'static, F: Fn(&Values<'_>) -> Option<T> + 'static>(
         &self,
         deps: Vec<Core>,
@@ -594,6 +598,11 @@ impl Graph {
         self.derived_opts(deps, f, GraphNodeOpts::default())
     }
 
+    /// [`Graph::derived`] with options.
+    ///
+    /// # Panics
+    ///
+    /// As [`Graph::derived`] does.
     pub fn derived_opts<T: 'static, F: Fn(&Values<'_>) -> Option<T> + 'static>(
         &self,
         deps: Vec<Core>,
@@ -601,6 +610,13 @@ impl Graph {
         opts: GraphNodeOpts,
     ) -> Node<T> {
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("derived"));
+        // O-common@2: an operator's inputs are distinct nodes, refused when it is built.
+        for (i, a) in deps.iter().enumerate() {
+            assert!(
+                !deps[..i].iter().any(|b| b.ptr_eq(a)),
+                "derived: its inputs are distinct nodes"
+            );
+        }
         let f: NodeFn = Rc::new(move |ctx: &Ctx| run_derived(ctx, &f));
         self.add("derived", opts, move |kernel, id, node, seed| {
             kernel.node::<T>(Some(id), deps, node, f, None, seed)

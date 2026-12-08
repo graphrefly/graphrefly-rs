@@ -1907,3 +1907,61 @@ fn a_freed_graph_closes_its_open_lifetimes() {
     assert!(closed.get(), "the cleanup ran when the graph was freed");
     assert!(signal.borrow().as_ref().unwrap().is_aborted());
 }
+
+/// O-common@2: an operator's inputs are distinct nodes, one given twice is refused
+/// when the operator is built. `derived` (O-derived@1) refuses as the other operators
+/// do, before a node is made.
+#[test]
+fn derived_refuses_a_dependency_given_twice() {
+    let g = graph();
+    let a = g.state_opts(1i32, GraphNodeOpts::named("a"));
+    let b = g.state_opts(2i32, GraphNodeOpts::named("b"));
+    let group = graphrefly::topology::group_opts(&g, TopologyGroupOptions::named("view"));
+    let sum = |values: &Values<'_>| Some(*values.value::<i32>(0)? + *values.value::<i32>(1)?);
+    let refusal = |build: &dyn Fn()| {
+        let panic = catch_unwind(AssertUnwindSafe(build)).expect_err("the build is refused");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default()
+    };
+    let expected = "derived: its inputs are distinct nodes";
+    assert_eq!(
+        refusal(&|| {
+            g.derived::<i32, _>(vec![a.erased(), a.erased()], sum);
+        }),
+        expected
+    );
+    assert_eq!(
+        refusal(&|| {
+            g.derived_opts::<i32, _>(
+                vec![a.erased(), b.erased(), a.erased()],
+                sum,
+                GraphNodeOpts::named("sum"),
+            );
+        }),
+        expected
+    );
+    assert_eq!(
+        refusal(&|| {
+            group.derived_opts::<i32, _>(
+                vec![a.erased(), a.erased()],
+                sum,
+                GraphNodeOpts::named("view.sum"),
+            );
+        }),
+        expected
+    );
+    let ids: Vec<String> = g.describe().into_iter().map(|n| n.id).collect();
+    assert_eq!(ids, ["a", "b"], "a refused derived makes no node");
+
+    // Distinct dependencies are taken as before.
+    let ok = g.derived_opts::<i32, _>(
+        vec![a.erased(), b.erased()],
+        sum,
+        GraphNodeOpts::named("sum"),
+    );
+    let _stop = ok.subscribe(|_| {});
+    assert_eq!(ok.cache(), Some(3));
+}
