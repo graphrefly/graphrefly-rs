@@ -154,6 +154,30 @@ impl<T> Operator<T> {
         self
     }
 
+    /// Why the operator is not built over `inputs`, if it is not: a number of inputs it
+    /// does not take, or one given twice where its inputs must be distinct nodes
+    /// (O-common@2). `same` says whether two inputs are one node. Building the operator
+    /// panics with the reason; a restore refuses the node with it.
+    pub(crate) fn refuses_inputs<I>(
+        &self,
+        inputs: &[I],
+        same: impl Fn(&I, &I) -> bool,
+    ) -> Option<String> {
+        let factory = self.factory;
+        if let Some(arity) = self.arity.filter(|arity| inputs.len() != *arity) {
+            return Some(format!("{factory}: expected {arity} dependencies"));
+        }
+        if inputs.len() < self.min_inputs {
+            let min = self.min_inputs;
+            return Some(format!("{factory}: expected at least {min} dependencies"));
+        }
+        let twice = |i: usize| inputs[..i].iter().any(|earlier| same(earlier, &inputs[i]));
+        if self.distinct && (1..inputs.len()).any(twice) {
+            return Some(format!("{factory}: its inputs are distinct nodes"));
+        }
+        None
+    }
+
     /// The same operator, typed as sending `U`: its function is type-erased, so only
     /// the handle's type changes (the built-in restore registry builds over JSON).
     pub(crate) fn retype<U>(self) -> Operator<U> {
@@ -418,28 +442,8 @@ pub(crate) fn init_node_with<T: 'static>(
     caller_opts: NodeOpts,
     seed: Option<crate::node::NodeSeed>,
 ) -> Node<T> {
-    if let Some(arity) = op.arity {
-        assert_eq!(
-            deps.len(),
-            arity,
-            "{}: expected {arity} dependencies",
-            op.factory
-        );
-    }
-    assert!(
-        deps.len() >= op.min_inputs,
-        "{}: expected at least {} dependencies",
-        op.factory,
-        op.min_inputs
-    );
-    if op.distinct {
-        for (i, a) in deps.iter().enumerate() {
-            assert!(
-                !deps[..i].iter().any(|b| b.ptr_eq(a)),
-                "{}: its inputs are distinct nodes",
-                op.factory
-            );
-        }
+    if let Some(reason) = op.refuses_inputs(&deps, Core::ptr_eq) {
+        panic!("{reason}");
     }
     let mut opts = merge_node_opts(&op.opts, caller_opts);
     if opts.factory.is_none() {

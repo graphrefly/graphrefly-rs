@@ -612,6 +612,9 @@ impl GraphRestoreDescriptor for StateRestoreDescriptor {
 
 /// A built-in operator or source, rebuilt over JSON values from its recipe config
 /// (R-checkpoint@1): the operator supplies its function/setup; saved node policies win.
+/// It refuses the dependencies building the operator refuses, with the builder's
+/// words: a number of inputs it does not take, or one given twice (O-common@2,
+/// graphrefly-rs:D31).
 pub struct OperatorRestoreDescriptor(pub &'static str);
 
 impl OperatorRestoreDescriptor {
@@ -666,12 +669,21 @@ impl OperatorRestoreDescriptor {
             "valve" => crate::operators::valve(),
             "withLatestFrom" => crate::combinators::with_latest_from::<Value>().retype(),
             "zip" => crate::combinators::zip::<Value>().retype(),
-            "concat" => crate::combinators::concat_of(
-                field("sources")
+            "concat" => {
+                let sources = field("sources")
                     .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| not_restorable(ctx.id, "its recipe has no sources"))?,
-            ),
+                    .ok_or_else(|| not_restorable(ctx.id, "its recipe has no sources"))?;
+                // Its inputs are the sources its recipe names: `concat_of` panics for
+                // one named twice, and a restore refuses the node instead.
+                if (1..sources.len()).any(|i| sources[..i].contains(&sources[i])) {
+                    return Err(not_restorable(
+                        ctx.id,
+                        "concat: its inputs are distinct nodes",
+                    ));
+                }
+                crate::combinators::concat_of(sources)
+            }
             "race" => crate::combinators::race(),
             "sample" => crate::combinators::sample(),
             "takeUntil" => crate::combinators::take_until(),
@@ -710,6 +722,11 @@ impl GraphRestoreDescriptor for OperatorRestoreDescriptor {
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
         let op = self.operator(&ctx)?;
+        // A restore builds the operator, so it refuses the inputs building it refuses
+        // (O-common@2, graphrefly-rs:D31); only an edited checkpoint holds such a one.
+        if let Some(reason) = op.refuses_inputs(ctx.deps, |a, b| a == b) {
+            return Err(not_restorable(ctx.id, &reason));
+        }
         let mut opts = restored_opts(ctx.checkpoint)?;
         opts.node.setup = op.opts.setup.clone();
         Ok(RestoreNodeDefinition {

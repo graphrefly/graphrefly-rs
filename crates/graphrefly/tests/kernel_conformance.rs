@@ -4510,6 +4510,167 @@ fn built_in_operators_and_sources_restore_from_their_recipes() {
     assert_eq!(rthird.cache(), Some(json!(3)));
 }
 
+/// O-common@2 (graphrefly-rs:D31) — a restore builds a built-in operator from its
+/// recipe, so it refuses the inputs building it refuses, with the builder's words:
+/// a dependency given twice, and a number of inputs the operator does not take. Only
+/// an edited checkpoint holds such an operator.
+mod a_restored_built_in_operator_checks_its_inputs {
+    use super::*;
+    use graphrefly::{
+        concat, default_restore_registry, merge, of, restore_graph, sample, take, with_latest_from,
+        zip, Core, GraphCheckpoint, GraphCheckpointFactory, GraphNodeOpts, Operator,
+        RestoreGraphOptions,
+    };
+    use serde_json::{json, Value};
+
+    /// States a and b, and over them a zip z, a merge m, a withLatestFrom w, a sample
+    /// s, a take t and a concat c, with a source one that takes no input; all cold.
+    fn build() -> (graphrefly::Graph, Core, Core) {
+        let g = graphrefly::graph();
+        let a = g.state_opts(json!(1), GraphNodeOpts::named("a")).erased();
+        let b = g.state_opts(json!(2), GraphNodeOpts::named("b")).erased();
+        let both = || vec![a.clone(), b.clone()];
+        let named = GraphNodeOpts::named;
+        g.init_node(zip::<Value>(), both(), named("z"));
+        g.init_node(merge::<Value>(), both(), named("m"));
+        g.init_node(with_latest_from::<Value>(), both(), named("w"));
+        g.init_node(sample::<Value>(), both(), named("s"));
+        g.init_node(take::<Value>(2), vec![a.clone()], named("t"));
+        g.init_node(concat::<Value>(), both(), named("c"));
+        g.init_node(of(json!("x")), vec![], named("one"));
+        (g, a, b)
+    }
+
+    fn restored(edit: impl FnOnce(&mut GraphCheckpoint)) -> Result<graphrefly::Graph, String> {
+        let mut cp = build().0.checkpoint().expect("the operators are captured");
+        edit(&mut cp);
+        restore_graph(cp, RestoreGraphOptions::new(default_restore_registry()))
+            .map_err(|err| err.to_string())
+    }
+
+    /// The refusal of a restore whose checkpoint gives the node `id` the dependencies
+    /// `deps`.
+    fn refused_over(id: &str, deps: &[&str]) -> String {
+        match restored(|cp| {
+            let node = cp.nodes.iter_mut().find(|n| n.id == id).unwrap();
+            node.deps = deps.iter().map(|&dep| dep.to_owned()).collect();
+        }) {
+            Ok(_) => panic!("{id} over {deps:?} is refused"),
+            Err(err) => err,
+        }
+    }
+
+    /// What building `op` over `deps` panics with.
+    fn build_refuses<T: 'static>(
+        g: &graphrefly::Graph,
+        op: Operator<T>,
+        deps: Vec<Core>,
+    ) -> String {
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            g.init_node(op, deps, GraphNodeOpts::named("refused"));
+        }))
+        .expect_err("building it is refused");
+        err.downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .expect("a panic with a text")
+    }
+
+    #[test]
+    fn unedited_the_checkpoint_restores() {
+        restored(|_| {}).expect("restores");
+    }
+
+    /// "Its inputs are distinct nodes: one given twice is refused when the operator is
+    /// built."
+    #[test]
+    fn one_over_a_dependency_given_twice_is_refused() {
+        for (id, factory) in [
+            ("z", "zip"),
+            ("m", "merge"),
+            ("w", "withLatestFrom"),
+            ("s", "sample"),
+        ] {
+            assert_eq!(
+                refused_over(id, &["a", "a"]),
+                format!("not restorable: {id}: {factory}: its inputs are distinct nodes")
+            );
+        }
+        let (g, a, _) = build();
+        assert_eq!(
+            build_refuses(&g, zip::<Value>(), vec![a.clone(), a]),
+            "zip: its inputs are distinct nodes"
+        );
+    }
+
+    /// One over fewer inputs than it takes, or more, is refused as building it is.
+    #[test]
+    fn one_over_a_number_of_inputs_it_does_not_take_is_refused() {
+        let cases: [(&str, &[&str], &str); 7] = [
+            ("z", &[], "zip: expected at least 1 dependencies"),
+            ("m", &[], "merge: expected at least 1 dependencies"),
+            (
+                "w",
+                &["a"],
+                "withLatestFrom: expected at least 2 dependencies",
+            ),
+            ("s", &["a"], "sample: expected 2 dependencies"),
+            ("t", &[], "take: expected 1 dependencies"),
+            ("t", &["a", "b"], "take: expected 1 dependencies"),
+            ("one", &["a"], "of: expected 0 dependencies"),
+        ];
+        for (id, deps, reason) in cases {
+            assert_eq!(
+                refused_over(id, deps),
+                format!("not restorable: {id}: {reason}"),
+                "{id} over {deps:?}"
+            );
+        }
+        let (g, a, b) = build();
+        assert_eq!(
+            build_refuses(&g, with_latest_from::<Value>(), vec![a.clone()]),
+            "withLatestFrom: expected at least 2 dependencies"
+        );
+        assert_eq!(
+            build_refuses(&g, take::<Value>(2), vec![a, b]),
+            "take: expected 1 dependencies"
+        );
+    }
+
+    /// A zip takes one input at least, so one over a single input restores, as it is
+    /// built.
+    #[test]
+    fn a_zip_over_one_input_restores() {
+        let (g, a, _) = build();
+        g.init_node(zip::<Value>(), vec![a], GraphNodeOpts::named("alone"));
+        restored(|cp| {
+            let z = cp.nodes.iter_mut().find(|n| n.id == "z").unwrap();
+            z.deps = vec!["a".to_owned()];
+        })
+        .expect("restores");
+    }
+
+    /// concat's inputs are the sources its recipe names: one named twice is refused, as
+    /// `concat_of` refuses it.
+    #[test]
+    fn a_concat_whose_recipe_names_a_source_twice_is_refused() {
+        let refusal = catch_unwind(AssertUnwindSafe(|| {
+            restored(|cp| {
+                let c = cp.nodes.iter_mut().find(|n| n.id == "c").unwrap();
+                c.factory = GraphCheckpointFactory::RegistryRef {
+                    ref_: "concat".to_owned(),
+                    config: Some(json!({ "sources": ["a", "a"] })),
+                };
+            })
+        }))
+        .expect("a restore refuses the node and does not panic");
+        assert_eq!(
+            refusal.err().as_deref(),
+            Some("not restorable: c: concat: its inputs are distinct nodes")
+        );
+    }
+}
+
 /// Review Q15 (F 2.11) — activation, delivery, pending marks, closing and freeing are
 /// iterative: a chain far longer than 3,000 nodes activates, carries a wave, closes,
 /// activates again and is freed, on a test thread's small stack.
