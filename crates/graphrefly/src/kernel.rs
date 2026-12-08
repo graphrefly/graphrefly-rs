@@ -142,6 +142,10 @@ pub(crate) struct NodeData {
     pending_deps: Vec<usize>,
     inputs: Vec<Input>,
     hook: Option<TopologyHook>,
+    /// Why a checkpoint does not carry this instance (a live connection, state held
+    /// outside the graph): not a recipe, so a graph that requires one refuses the
+    /// node when it is built (graphrefly-rs:D25 (4), D27). The kernel never reads it.
+    pub(crate) not_restorable: Option<&'static str>,
 }
 
 pub(crate) struct KNode {
@@ -516,6 +520,7 @@ impl Kernel {
                 pending: false,
                 pending_deps: Vec::new(),
                 hook: None,
+                not_restorable: None,
             }),
         };
         if let Some(ids) = &seed_dep_ids_for_record {
@@ -1513,6 +1518,7 @@ impl Kernel {
                 d.private_state.take(),
             );
             d.recipe = recipe;
+            d.not_restorable = None;
             d.declared = deps.clone();
             d.seed_deps = None;
             d.lifetime = None;

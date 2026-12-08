@@ -1387,17 +1387,14 @@ fn is_non_authoritative_helper(core: &Core) -> bool {
 }
 
 /// The node's current recipe (R-node): a state with none is rebuilt as a state; a
-/// computed node with none is local-only, one whose recipe has no reference is missing
-/// its recipe (R-checkpoint@3), and one built as not restorable gives its own reason
-/// (graphrefly-rs:D25 (4)).
+/// computed node with none is local-only, or gives its own reason when it was built as
+/// not restorable (graphrefly-rs:D25 (4), D27); one whose recipe has no reference is
+/// missing its recipe (R-checkpoint@3).
 fn checkpoint_factory(
     entry: &CheckpointEntry,
     is_state: bool,
 ) -> Result<GraphCheckpointFactory, String> {
     match entry.core.recipe() {
-        Some(recipe) if not_restorable_reason(&recipe).is_some() => {
-            Err(not_restorable_reason(&recipe).expect("a reason").to_owned())
-        }
         Some(recipe) => match RestoreFactoryMeta::from_recipe(&recipe) {
             Some(meta) if !meta.ref_.is_empty() => Ok(GraphCheckpointFactory::RegistryRef {
                 ref_: meta.ref_,
@@ -1412,6 +1409,9 @@ fn checkpoint_factory(
                 _ => Err("missing recipe".to_owned()),
             },
         },
+        None if entry.core.not_restorable().is_some() => {
+            Err(entry.core.not_restorable().expect("a reason").to_owned())
+        }
         None if is_state => Ok(GraphCheckpointFactory::RegistryRef {
             ref_: "state".to_owned(),
             config: None,
@@ -1422,16 +1422,15 @@ fn checkpoint_factory(
 
 /// The recipe key of a node a checkpoint does not carry, with its reason
 /// (graphrefly-rs:D25 (4)).
-pub(crate) const NOT_RESTORABLE_KEY: &str = "notRestorable";
-
-/// The recipe of a node a checkpoint does not carry, for `reason`
-/// (graphrefly-rs:D25 (4)).
-pub(crate) fn not_restorable_recipe(reason: &str) -> GraphCheckpointJson {
-    serde_json::json!({ NOT_RESTORABLE_KEY: reason })
-}
-
-fn not_restorable_reason(recipe: &GraphCheckpointJson) -> Option<&str> {
-    recipe.get(NOT_RESTORABLE_KEY).and_then(Value::as_str)
+/// `node`, marked as one a checkpoint does not carry, for `reason` (a live connection):
+/// it has no recipe, so a graph that requires one has refused it when it was built,
+/// and capture refuses it with `reason` (graphrefly-rs:D25 (4), D27).
+pub(crate) fn not_restorable_node<T: 'static>(
+    node: crate::node::Node<T>,
+    reason: &'static str,
+) -> crate::node::Node<T> {
+    node.erased().set_not_restorable(reason);
+    node
 }
 
 /// Whether a restore reads the node's lifetime records: a computed node that has not

@@ -375,7 +375,7 @@ fn websocket_session_events(
     policy: RetryPolicy,
     send_policy: WebSocketSessionSendPolicy,
 ) -> Node<WebSocketSessionEvent> {
-    graph.node_opts::<WebSocketSessionEvent, _>(
+    let node = graph.node_opts::<WebSocketSessionEvent, _>(
         vec![command.erased()],
         move |ctx| {
             let state = init_websocket_session_state(ctx);
@@ -436,13 +436,7 @@ fn websocket_session_events(
         },
         GraphNodeOpts::named(format!("{events_name}/events")).with_node(
             // The lifetime's cleanup deactivates the session state (R-lifetime@2).
-            NodeOpts {
-                recipe: Some(crate::checkpoint::not_restorable_recipe(
-                    "a live connection is not restored",
-                )),
-                ..NodeOpts::default()
-            }
-            .with_setup(|_| {
+            NodeOpts::default().with_setup(|_| {
                 crate::lifetime::cleanup(|closing| {
                     if let Some(state) = closing.state_get::<WebSocketSessionStateCell>() {
                         deactivate_websocket_session_state(&state);
@@ -450,7 +444,8 @@ fn websocket_session_events(
                 })
             }),
         ),
-    )
+    );
+    crate::checkpoint::not_restorable_node(node, "a live connection is not restored")
 }
 
 struct WebSocketSessionStart {
@@ -1410,7 +1405,7 @@ where
     S: Fn(&Ctx) -> Option<OutboundSend<T, R>> + 'static,
 {
     let missing_driver_name = name.clone();
-    graph.node_opts::<OutboundEvent<T, R>, _>(
+    let node = graph.node_opts::<OutboundEvent<T, R>, _>(
         vec![source.erased()],
         move |ctx| {
             let Some(send) = send(ctx) else {
@@ -1449,36 +1444,28 @@ where
                 None => {}
             }
         },
-        GraphNodeOpts::named(name).with_node(
-            NodeOpts {
-                recipe: Some(crate::checkpoint::not_restorable_recipe(
-                    "a live connection is not restored",
-                )),
-                ..NodeOpts::default()
-            }
-            .with_setup(|ctx| {
-                // One active flag and one cancel list per lifetime; the cleanup stops
-                // every attempt the lifetime started (R-lifetime@2).
-                ctx.state_set(OutboundLifetime {
-                    active: Rc::new(Cell::new(true)),
-                    cancels: Rc::new(RefCell::new(Vec::new())),
-                });
-                crate::lifetime::cleanup(|closing| {
-                    if let Some(lifetime) = closing.state_get::<OutboundLifetime>() {
-                        lifetime.active.set(false);
-                        let slots: Vec<CancelSlot> =
-                            lifetime.cancels.borrow_mut().drain(..).collect();
-                        for slot in slots {
-                            let cancel = slot.borrow_mut().take();
-                            if let Some(cancel) = cancel {
-                                cancel();
-                            }
+        GraphNodeOpts::named(name).with_node(NodeOpts::default().with_setup(|ctx| {
+            // One active flag and one cancel list per lifetime; the cleanup stops
+            // every attempt the lifetime started (R-lifetime@2).
+            ctx.state_set(OutboundLifetime {
+                active: Rc::new(Cell::new(true)),
+                cancels: Rc::new(RefCell::new(Vec::new())),
+            });
+            crate::lifetime::cleanup(|closing| {
+                if let Some(lifetime) = closing.state_get::<OutboundLifetime>() {
+                    lifetime.active.set(false);
+                    let slots: Vec<CancelSlot> = lifetime.cancels.borrow_mut().drain(..).collect();
+                    for slot in slots {
+                        let cancel = slot.borrow_mut().take();
+                        if let Some(cancel) = cancel {
+                            cancel();
                         }
                     }
-                })
-            }),
-        ),
-    )
+                }
+            })
+        })),
+    );
+    crate::checkpoint::not_restorable_node(node, "a live connection is not restored")
 }
 
 /// An outbound node's per-lifetime state, kept in its private state.

@@ -288,15 +288,79 @@ fn refusal(g: &Graph) -> String {
 #[test]
 fn a_transport_source_is_refused_as_a_live_connection() {
     let g = graphrefly::graph();
-    let _h = g.init_node(
+    let h = g.init_node(
         graphrefly::from_http("https://example.invalid/secret"),
         vec![],
         GraphNodeOpts::named("h"),
     );
+    // The refusal is no recipe (graphrefly-rs:D27): the definition shows none.
+    assert!(h.definition().recipe.is_none());
     assert_eq!(
         refusal(&g),
         "not restorable: h: a live connection is not restored"
     );
+}
+
+/// The panic message of `build`, which must panic.
+fn build_panic(build: impl FnOnce()) -> String {
+    let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+        .expect_err("building the node panics");
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+/// graphrefly-rs:D27: a source built as not restorable has no recipe, so a graph that
+/// requires one refuses it when it is built, as graphrefly-ts and graphrefly-py do.
+#[test]
+fn a_graph_requiring_recipes_refuses_a_transport_source_when_it_is_built() {
+    let requiring = || {
+        graphrefly::graph_opts(GraphOptions {
+            require_recipe: true,
+            ..GraphOptions::default()
+        })
+    };
+    let required = "this graph requires a recipe on every computed node";
+
+    let g = requiring();
+    let message = build_panic(|| {
+        g.init_node(
+            graphrefly::from_http("https://example.invalid/"),
+            vec![],
+            GraphNodeOpts::named("h"),
+        );
+    });
+    assert!(message.contains(required), "{message}");
+    assert!(g.find("h").is_none());
+
+    let g = requiring();
+    let message = build_panic(|| {
+        graphrefly::frame_source(&g, "frames", |_deliver| Box::new(|| {}));
+    });
+    assert!(message.contains(required), "{message}");
+
+    let g = requiring();
+    let s = g.state_empty_opts::<String>(GraphNodeOpts::named("s"));
+    let message = build_panic(|| {
+        graphrefly::to_http(&g, &s, |url: &String| {
+            graphrefly::HttpRequest::new("GET", url.clone())
+        });
+    });
+    assert!(message.contains(required), "{message}");
+
+    // A caller's recipe is a recipe: the requiring graph builds the source.
+    let g = requiring();
+    let _h = g.init_node(
+        graphrefly::from_http("https://example.invalid/"),
+        vec![],
+        GraphNodeOpts {
+            restore: Some(graphrefly::RestoreFactoryMeta::registry_ref("host:feed")),
+            ..GraphNodeOpts::named("h")
+        },
+    );
+    assert!(g.find("h").is_some());
 }
 
 /// graphrefly-rs:D25 (4): a frame source, the transport end of a wire edge group, is

@@ -52,6 +52,9 @@ pub struct Operator<T> {
     /// Builds the node from its inputs, for an operator whose declared dependencies
     /// are not the inputs it is given (concat).
     declare: Option<Rc<DeclareFn>>,
+    /// Why a checkpoint does not carry a node of this operator, if it does not: not
+    /// a recipe (graphrefly-rs:D27).
+    not_restorable: Option<&'static str>,
     _t: PhantomData<fn() -> T>,
 }
 
@@ -66,6 +69,7 @@ impl<T> Clone for Operator<T> {
             min_inputs: self.min_inputs,
             distinct: self.distinct,
             declare: self.declare.clone(),
+            not_restorable: self.not_restorable,
             _t: PhantomData,
         }
     }
@@ -93,6 +97,7 @@ impl<T> Operator<T> {
             min_inputs: 0,
             distinct: false,
             declare: None,
+            not_restorable: None,
             _t: PhantomData,
         }
     }
@@ -120,11 +125,12 @@ impl<T> Operator<T> {
     }
 
     /// This operator as one a checkpoint does not carry, for `reason` (a live
-    /// connection, state held outside the graph): capture refuses its node with
+    /// connection, state held outside the graph): its node gets no recipe, so a graph
+    /// that requires one refuses it when it is built, and capture refuses it with
     /// `not restorable: <id>: <reason>` unless the caller gives it a recipe
-    /// (graphrefly-rs:D25 (4)).
+    /// (graphrefly-rs:D25 (4), D27).
     pub(crate) fn not_restorable(mut self, reason: &'static str) -> Self {
-        self.opts.recipe = Some(crate::checkpoint::not_restorable_recipe(reason));
+        self.not_restorable = Some(reason);
         self
     }
 
@@ -160,6 +166,7 @@ impl<T> Operator<T> {
             min_inputs: self.min_inputs,
             distinct: self.distinct,
             declare: self.declare,
+            not_restorable: self.not_restorable,
             _t: PhantomData,
         }
     }
@@ -448,7 +455,11 @@ pub(crate) fn init_node_with<T: 'static>(
         }
         None => (deps, op.body.clone()),
     };
-    kernel.node(id, deps, opts, body, None, seed)
+    let node = kernel.node(id, deps, opts, body, None, seed);
+    if let Some(reason) = op.not_restorable {
+        node.erased().set_not_restorable(reason);
+    }
+    node
 }
 
 // ---------------------------------------------------------------------------

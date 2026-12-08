@@ -241,7 +241,9 @@ adapters (`from_http`, `from_sse`, `from_websocket`, `from_webhook`, `from_proce
 `frame_source`, `websocket_session`, the `to_*` adapters) are refused with `a live
 connection is not restored`, `worker_derived` with `a running worker is not restored`,
 and `from_cron`, `from_fs_watch` and `from_git_hook` with `its watch state is held
-outside the graph`, unless the caller gives a recipe of its own. A restore is cold
+outside the graph`, unless the caller gives a recipe of its own. These get no recipe
+(graphrefly-rs:D27): `definition().recipe` is `None`, and a graph that requires a recipe
+refuses them when they are built. A restore is cold
 (graphrefly-rs:D12): it reattaches no persistence writer and holds nothing, and the host
 retains what it needs.
 

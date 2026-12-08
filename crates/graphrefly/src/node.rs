@@ -558,6 +558,18 @@ impl Core {
         self.knode().d.borrow().recipe.clone()
     }
 
+    /// Why a checkpoint does not carry the current instance, if it was built as one
+    /// that is not restorable (graphrefly-rs:D27).
+    pub(crate) fn not_restorable(&self) -> Option<&'static str> {
+        self.knode().d.borrow().not_restorable
+    }
+
+    /// Marks the current instance as one a checkpoint does not carry, for `reason`
+    /// (graphrefly-rs:D27); a replace clears it.
+    pub(crate) fn set_not_restorable(&self, reason: &'static str) {
+        self.knode().d.borrow_mut().not_restorable = Some(reason);
+    }
+
     /// Sends `msgs` from this node as a later wave: a request (R-request-order).
     pub(crate) fn request_down_next(&self, msgs: Wave<AnyValue>) {
         let frames = crate::kernel::prepare(msgs);

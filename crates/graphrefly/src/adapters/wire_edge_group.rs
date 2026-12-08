@@ -295,24 +295,17 @@ pub fn frame_source(
     open: impl Fn(FrameDeliver) -> Box<dyn FnOnce()> + 'static,
 ) -> Node<WireEdgeCause> {
     let name = name.into();
-    graph.producer_opts(
+    let node = graph.producer_opts(
         |_| {},
-        GraphNodeOpts::named(name).with_node(
-            NodeOpts {
-                recipe: Some(crate::checkpoint::not_restorable_recipe(
-                    "a live connection is not restored",
-                )),
-                ..NodeOpts::default()
-            }
-            .with_setup(move |ctx| {
-                let out = Rc::new(ctx.defer());
-                let deliver: FrameDeliver =
-                    Rc::new(move |frame| out.down(crate::protocol::data_wave([frame])));
-                let close = open(deliver);
-                crate::lifetime::cleanup(move |_| close())
-            }),
-        ),
-    )
+        GraphNodeOpts::named(name).with_node(NodeOpts::default().with_setup(move |ctx| {
+            let out = Rc::new(ctx.defer());
+            let deliver: FrameDeliver =
+                Rc::new(move |frame| out.down(crate::protocol::data_wave([frame])));
+            let close = open(deliver);
+            crate::lifetime::cleanup(move |_| close())
+        })),
+    );
+    crate::checkpoint::not_restorable_node(node, "a live connection is not restored")
 }
 
 /// The receiver side of group `group`: the gate `name` over `frames`, an inbound node
