@@ -1,7 +1,7 @@
 {
   "by_kind": {
     "not run: the package's language cannot carry a value of the trace": 7,
-    "pass": 701
+    "pass": 704
   },
   "command": "GRAPHREFLY_RS_TRACE_REPORT=write cargo test -p graphrefly-rs --test operator_traces",
   "format": "graphrefly-rs/operator-trace-report@1",
@@ -2852,10 +2852,22 @@
       "reason": "the package's language cannot carry a value of the trace",
       "result": "not run",
       "trace": "OT-709"
+    },
+    {
+      "result": "pass",
+      "trace": "OT-710"
+    },
+    {
+      "result": "pass",
+      "trace": "OT-711"
+    },
+    {
+      "result": "pass",
+      "trace": "OT-712"
     }
   ],
   "root": {
-    "commit": "74a0239ed1cb936fbfd22c9f55e0667e287f0606",
+    "commit": "aa5c2960231dda2f5f6a4725c119e95c62497160",
     "repository": "graphrefly",
     "traces": "operators/traces.jsonl"
   },
@@ -2899,11 +2911,11 @@
     "repeat",
     "latestAsync"
   ],
-  "source_revision": "0aa8a5bf7dc84b0cbd37e30a3a17002d6566da9d",
+  "source_revision": "dedafe9e95d28b9f445ee4e149789719b88a5074",
   "totals": {
     "fail": 0,
     "not_run": 7,
-    "pass": 701,
-    "traces": 708
+    "pass": 704,
+    "traces": 711
   }
 }
