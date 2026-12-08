@@ -1,8 +1,8 @@
 //! Module scenarios written to the CURRENT root conformance texts.
 //!
-//! Source: `graphrefly/spec/conformance.jsonl` at root commit 6548b07: C-30, C-31, C-32,
+//! Source: `graphrefly/spec/conformance.jsonl` at root commit aa5c296: C-30, C-31, C-32,
 //! C-43, C-45 and C-46 whole, and clauses (2), (3) and (4) of C-60, under R-pause@2,
-//! R-restart@2, R-demand@1, R-history@1 and R-checkpoint@3.
+//! R-restart@3, R-demand@1, R-history@1 and R-checkpoint@3.
 //!
 //! Each test names its scenario and clause, quotes the sentence it checks, and asserts
 //! what the expect text says. A scenario whose input has many steps is split by step:
@@ -19,6 +19,9 @@
 //! - A body that throws in a batch is a body that returns `Err`.
 //! - A retry's delay runs on a manual clock the test moves; a restore is given a new
 //!   clock, so the captured graph's timers never fire in the restored one.
+//! - An inner under a manual terminal policy is an [`Operator`] with those policies
+//!   given to `retry`, which is the restart owner over it; `restartable` builds its inner
+//!   under the auto policies.
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
@@ -35,10 +38,10 @@ use graphrefly::{
     restored_opts, AnyValue, Ctx, DeferredCtx, DriverCancel, Graph, GraphCheckpoint,
     GraphCheckpointFactory, GraphCheckpointNodeKind, GraphNodeOpts, GraphOptions,
     GraphRestoreDescriptor, GraphRestoreEntry, GraphRestoreRegistry, GraphRestoreResult,
-    HistoryOpts, HostFailure, Lifecycle, LocalAsyncDriver, Message, Node, NodeOpts, OutputStatus,
-    Pausable, PausableOpts, Pullable, PullableOpts, RestartRetry, Restartable, RestartableOpts,
-    RestoreDefineCtx, RestoreGraphOptions, RestoreNodeDefinition, RestoreNodeKind, Setup, State,
-    StateRestoreDescriptor, StateWrite,
+    HistoryOpts, HostFailure, Lifecycle, LocalAsyncDriver, Message, Node, NodeOpts, Operator,
+    OutputStatus, Pausable, PausableOpts, Pullable, PullableOpts, RestartRetry, Restartable,
+    RestartableOpts, RestoreDefineCtx, RestoreGraphOptions, RestoreNodeDefinition, RestoreNodeKind,
+    RetryOpts, Setup, State, StateRestoreDescriptor, StateWrite,
 };
 use serde_json::{json, Value};
 
@@ -2244,6 +2247,126 @@ fn c60_2c_with_rounds_left_o_ends_with_the_inners_complete() {
     assert_eq!(output(&c.o.node), OutputStatus::Completed);
     assert_eq!(c.t.terminals("s <- o"), ["COMPLETE"]);
     assert_eq!(c.starts.get(), 1);
+}
+
+/// The inner of C-60 (2)'s fifth and sixth graphs: [`fwd_inner`], which leaves a terminal
+/// it is given alone, under `policy`.
+fn manual_inner(policy: NodeOpts) -> Operator<Value> {
+    Operator::with_opts("fwd", policy, fwd_inner)
+}
+
+/// The owner o over `deps` with that inner, three attempts 100 ms apart, and its sink s.
+fn c60_manual(
+    g: &Graph,
+    deps: Vec<graphrefly::Core>,
+    policy: NodeOpts,
+    starts: &Rc<Cell<u32>>,
+) -> (Restartable<Value>, Trace, Unsub) {
+    let inner = manual_inner(NodeOpts {
+        setup: Some(counting(starts)),
+        ..policy
+    });
+    let o = graphrefly::retry(
+        g,
+        RetryOpts {
+            max_attempts: 3,
+            initial_ms: 100.0,
+            name: Some("o".into()),
+            ..RetryOpts::new(inner, deps)
+        },
+    );
+    let t = Trace::default();
+    let s = t.sub("s", "o", &o.node);
+    (o, t, s)
+}
+
+/// The same definition built fresh on the dependencies as they stand: what an attempt
+/// would have given, as the values it sends and its output.
+fn c60_fresh(
+    g: &Graph,
+    deps: Vec<graphrefly::Core>,
+    policy: NodeOpts,
+) -> (Vec<String>, OutputStatus) {
+    let fresh = g.init_node(manual_inner(policy), deps, named("fresh"));
+    let t = Trace::default();
+    let _f = t.sub("f", "fresh", &fresh);
+    (t.datas("f <- fresh"), output(&fresh))
+}
+
+/// C-60 (2) — "The inner's policies change none of this. In the fifth the inner goes on
+/// after u's ERROR: the request starts no attempt, the write of v reaches the sink, and
+/// when the inner fails O ends at once with the inner's ERROR and makes no attempt,
+/// though a fresh inner would have run on u's ERROR as input."
+#[test]
+fn c60_2d_under_manual_error_the_inner_goes_on_and_its_failure_ends_o_at_once() {
+    let manual_error = || NodeOpts {
+        error: Manual,
+        ..NodeOpts::default()
+    };
+    let clock = Clock::default();
+    let g = clocked(&clock);
+    let v = g.state_opts(json!(1), named("v"));
+    let u = g.state_opts(json!(0), named("u"));
+    let starts = Rc::new(Cell::new(0));
+    let deps = || vec![v.erased(), u.erased()];
+    let (o, t, _s) = c60_manual(&g, deps(), manual_error(), &starts);
+    u.error("gone");
+    assert_eq!(
+        output(&o.inner),
+        OutputStatus::Open,
+        "the inner goes on after u's ERROR"
+    );
+    o.restart();
+    assert_eq!(starts.get(), 1, "the request starts no attempt");
+    v.set(json!(2));
+    assert_eq!(t.datas("s <- o"), ["1", "2"], "the write of v reaches s");
+    assert_eq!(output(&o.node), OutputStatus::Open);
+    assert_eq!(starts.get(), 1);
+    v.set(json!("bad"));
+    assert_eq!(output(&o.node), OutputStatus::Errored, "at once");
+    assert_eq!(t.terminals("s <- o"), ["ERROR(bad)"]);
+    assert_eq!(clock.running(), 0, "no timer");
+    assert_eq!(starts.get(), 1, "no attempt");
+    v.set(json!("good"));
+    assert_eq!(
+        c60_fresh(&g, deps(), manual_error()),
+        (vec!["\"good\"".to_owned()], OutputStatus::Open),
+        "a fresh inner would have run on u's ERROR as input"
+    );
+}
+
+/// C-60 (2) — "In the sixth O ends with the inner's ERROR when the delay has passed and
+/// makes no attempt, though a fresh inner would have sent u's value and stayed open."
+#[test]
+fn c60_2e_under_manual_complete_o_ends_with_the_inners_error_after_the_delay() {
+    let manual_complete = || NodeOpts {
+        complete: Manual,
+        ..NodeOpts::default()
+    };
+    let clock = Clock::default();
+    let g = clocked(&clock);
+    let u = g.state_opts(json!(1), named("u"));
+    let starts = Rc::new(Cell::new(0));
+    let (o, t, _s) = c60_manual(&g, vec![u.erased()], manual_complete(), &starts);
+    u.set(json!("bad"));
+    u.set(json!("good"));
+    u.complete();
+    assert_eq!(t.datas("s <- o"), ["1"]);
+    assert!(t.terminals("s <- o").is_empty(), "the retry waits");
+    assert_eq!(output(&o.node), OutputStatus::Open);
+    assert_eq!(clock.running(), 1);
+    clock.advance(99);
+    assert_eq!(output(&o.node), OutputStatus::Open);
+    clock.advance(1);
+    assert_eq!(output(&o.node), OutputStatus::Errored);
+    assert_eq!(t.terminals("s <- o"), ["ERROR(bad)"]);
+    assert_eq!(t.datas("s <- o"), ["1"]);
+    assert_eq!(starts.get(), 1, "no attempt");
+    assert_eq!(
+        c60_fresh(&g, vec![u.erased()], manual_complete()),
+        (vec!["\"good\"".to_owned()], OutputStatus::Open),
+        "a fresh inner would have sent u's value and stayed open"
+    );
 }
 
 /// C-60 (3) — "The first request starts an attempt. The INVALIDATE starts none: the sink
