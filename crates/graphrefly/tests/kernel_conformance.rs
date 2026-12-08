@@ -4316,6 +4316,43 @@ mod restored_derived {
         assert_eq!(rd.cache(), Some(json!(2)), "the value sent before is kept");
     }
 
+    /// The refusal of a restore whose checkpoint gives the derived `d` the dependencies
+    /// `deps`; only an edited checkpoint holds such a derived.
+    fn refused_over(deps: &[&str]) -> String {
+        let mut cp = checkpoint();
+        let d = cp.nodes.iter_mut().find(|n| n.id == "d").unwrap();
+        d.deps = deps.iter().map(|&dep| dep.to_owned()).collect();
+        // A cold record: no lifetime records to match the edited dependencies.
+        d.values.clear();
+        d.received = None;
+        match restore_graph(
+            cp,
+            RestoreGraphOptions::new(registry(&Rc::new(Cell::new(0)), false)),
+        ) {
+            Ok(_) => panic!("a derived over {deps:?} is refused"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    /// O-derived@2 — a restore builds the derived, so it refuses one with no
+    /// dependency, as `Graph::derived` does.
+    #[test]
+    fn a_restored_derived_with_no_dependency_is_refused() {
+        assert_eq!(
+            refused_over(&[]),
+            "not restorable: d: a derived takes at least one dependency"
+        );
+    }
+
+    /// O-common@2 — and one with a dependency given twice.
+    #[test]
+    fn a_restored_derived_with_a_repeated_dependency_is_refused() {
+        assert_eq!(
+            refused_over(&["s", "s"]),
+            "not restorable: d: a derived's inputs are distinct nodes"
+        );
+    }
+
     #[test]
     fn a_derived_definition_with_a_setup_is_refused() {
         let runs = Rc::new(Cell::new(0));

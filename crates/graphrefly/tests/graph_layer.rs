@@ -1333,7 +1333,7 @@ fn substrate_rewire_rejects_cross_arena_deps() {
     let g1 = graph();
     let g2 = graph();
     let source = g1.state(1i32);
-    let target = g2.derived::<i32, _>(vec![], |_| Some(0));
+    let target = g2.producer::<i32, _>(|_| {});
 
     target.replace(
         vec![source.erased()],
@@ -1908,8 +1908,53 @@ fn a_freed_graph_closes_its_open_lifetimes() {
     assert!(signal.borrow().as_ref().unwrap().is_aborted());
 }
 
+/// The text of the panic a refused build gives.
+fn refusal(build: &dyn Fn()) -> String {
+    let panic = catch_unwind(AssertUnwindSafe(build)).expect_err("the build is refused");
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+/// O-derived@2 (graphrefly:D835): a derived takes at least one dependency, and one
+/// given none is refused when it is built, before a node is made.
+#[test]
+fn derived_refuses_no_dependency() {
+    let g = graph();
+    let group = graphrefly::topology::group_opts(&g, TopologyGroupOptions::named("view"));
+    let seven = |_: &Values<'_>| Some(7i32);
+    let expected = "derived: it takes at least one dependency";
+    assert_eq!(
+        refusal(&|| {
+            g.derived::<i32, _>(vec![], seven);
+        }),
+        expected
+    );
+    assert_eq!(
+        refusal(&|| {
+            g.derived_opts::<i32, _>(vec![], seven, GraphNodeOpts::named("seven"));
+        }),
+        expected
+    );
+    assert_eq!(
+        refusal(&|| {
+            group.derived::<i32, _>(vec![], seven);
+        }),
+        expected
+    );
+    assert_eq!(
+        refusal(&|| {
+            group.derived_opts::<i32, _>(vec![], seven, GraphNodeOpts::named("view.seven"));
+        }),
+        expected
+    );
+    assert!(g.describe().is_empty(), "a refused derived makes no node");
+}
+
 /// O-common@2: an operator's inputs are distinct nodes, one given twice is refused
-/// when the operator is built. `derived` (O-derived@1) refuses as the other operators
+/// when the operator is built. `derived` (O-derived@2) refuses as the other operators
 /// do, before a node is made.
 #[test]
 fn derived_refuses_a_dependency_given_twice() {
@@ -1918,14 +1963,6 @@ fn derived_refuses_a_dependency_given_twice() {
     let b = g.state_opts(2i32, GraphNodeOpts::named("b"));
     let group = graphrefly::topology::group_opts(&g, TopologyGroupOptions::named("view"));
     let sum = |values: &Values<'_>| Some(*values.value::<i32>(0)? + *values.value::<i32>(1)?);
-    let refusal = |build: &dyn Fn()| {
-        let panic = catch_unwind(AssertUnwindSafe(build)).expect_err("the build is refused");
-        panic
-            .downcast_ref::<String>()
-            .cloned()
-            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
-            .unwrap_or_default()
-    };
     let expected = "derived: its inputs are distinct nodes";
     assert_eq!(
         refusal(&|| {

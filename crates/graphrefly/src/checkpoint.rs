@@ -569,7 +569,8 @@ pub enum RestoreNodeKind {
     Custom(Rc<CustomRestoreFn>),
     /// A `derived` node: the registry gives the value-level callback, and restore
     /// builds the node with the same sugar and gate as [`crate::Graph::derived`]. A
-    /// derived definition brings no setup.
+    /// derived definition brings no setup, and its node has at least one dependency,
+    /// each a distinct node.
     Derived(Rc<DerivedRestoreFn>),
 }
 
@@ -2018,6 +2019,17 @@ fn build_node(
                     id,
                     "a derived definition gives a value-level callback and no setup",
                 ));
+            }
+            // A restore builds the derived, so it refuses what `Graph::derived` refuses
+            // (graphrefly:D835, O-common@2); only an edited checkpoint holds such a one.
+            if item.deps.is_empty() {
+                return Err(not_restorable(
+                    id,
+                    "a derived takes at least one dependency",
+                ));
+            }
+            if (1..item.deps.len()).any(|i| item.deps[..i].contains(&item.deps[i])) {
+                return Err(not_restorable(id, "a derived's inputs are distinct nodes"));
             }
             let body: NodeFn = Rc::new(move |ctx: &Ctx| crate::graph::run_derived(ctx, &*callback));
             graph

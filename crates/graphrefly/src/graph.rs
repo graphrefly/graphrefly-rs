@@ -593,7 +593,8 @@ impl Graph {
     ///
     /// # Panics
     ///
-    /// Panics when `deps` names a node twice (O-common@2), or a node of another graph.
+    /// Panics when `deps` is empty (a derived takes at least one dependency), names a
+    /// node twice (O-common@2), or names a node of another graph.
     pub fn derived<T: 'static, F: Fn(&Values<'_>) -> Option<T> + 'static>(
         &self,
         deps: Vec<Core>,
@@ -613,6 +614,12 @@ impl Graph {
         f: F,
         opts: GraphNodeOpts,
     ) -> Node<T> {
+        // A derived takes at least one dependency: one given none is refused when it
+        // is built (graphrefly:D835).
+        assert!(
+            !deps.is_empty(),
+            "derived: it takes at least one dependency"
+        );
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("derived"));
         // O-common@2: an operator's inputs are distinct nodes, refused when it is built.
         for (i, a) in deps.iter().enumerate() {
@@ -1524,7 +1531,7 @@ const DERIVED_RESULT_IS_NO_VALUE: &str =
 /// The gate of `derived` and `effect` (sugar, not kernel: graphrefly:D797 (9)):
 /// the callback runs once every dependency has a value, and after that when a
 /// dependency sent DATA in this invocation. A dependency's latest value is kept while
-/// the gate waits, so the first callback sees every value. A node with no
+/// the gate waits, so the first callback sees every value. An effect with no
 /// dependencies runs on its first run.
 fn sugar_gate(ctx: &Ctx) -> bool {
     let mut fresh = ctx.dep_len() == 0;

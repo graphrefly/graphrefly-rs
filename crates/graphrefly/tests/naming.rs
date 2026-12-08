@@ -21,6 +21,9 @@ fn rejected_with(f: impl FnOnce(), expected: &str) {
 #[test]
 fn every_local_name_boundary_rejects_mount_separator_without_registration() {
     let g = graph();
+    // A derived takes at least one dependency (O-derived@2), so its name is refused
+    // over this one.
+    let dep = g.state_opts(0, GraphNodeOpts::named("dep"));
     for name in ["a::b", "::", "module/child::value", "#a::b"] {
         rejected(|| {
             g.state_opts(1, GraphNodeOpts::named(name));
@@ -35,7 +38,7 @@ fn every_local_name_boundary_rejects_mount_separator_without_registration() {
             g.producer_opts::<i32, _>(|_| {}, GraphNodeOpts::named(name));
         });
         rejected(|| {
-            g.derived_opts::<i32, _>(vec![], |_| Some(1), GraphNodeOpts::named(name));
+            g.derived_opts::<i32, _>(vec![dep.erased()], |_| Some(1), GraphNodeOpts::named(name));
         });
         rejected(|| {
             g.effect_opts(vec![], |_| None, GraphNodeOpts::named(name));
@@ -49,7 +52,8 @@ fn every_local_name_boundary_rejects_mount_separator_without_registration() {
         rejected(|| {
             topology::mount(&g, graph(), name);
         });
-        assert!(g.describe().is_empty());
+        let ids: Vec<String> = g.describe().into_iter().map(|n| n.id).collect();
+        assert_eq!(ids, ["dep"], "a refused name makes no node");
         assert!(topology::snapshot(&g)
             .subgraphs
             .unwrap_or_default()
