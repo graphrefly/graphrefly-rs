@@ -147,15 +147,16 @@ impl RestartRetry {
 
 /// The owner's private state (R-restart@2): the round that runs, the failures counted
 /// in it, the replaces this lifetime asked for, whether a retry waits for its delay,
-/// and the last request served. The timers are the lifetime's, cleared when it closes,
-/// and are not saved.
+/// and the last request served. The timer is the lifetime's one waiting retry: it is
+/// cancelled when another attempt is started or scheduled and when the lifetime
+/// closes, dropped when it fires, and not saved.
 struct OwnerState {
     round: u64,
     failures: u64,
     attempt: u64,
     waiting: bool,
     seen: u64,
-    timers: Vec<DriverCancel>,
+    timer: Option<DriverCancel>,
 }
 
 impl OwnerState {
@@ -166,7 +167,7 @@ impl OwnerState {
             attempt: 0,
             waiting: false,
             seen: 0,
-            timers: Vec::new(),
+            timer: None,
         }
     }
 
@@ -192,7 +193,7 @@ impl OwnerState {
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             seen: n("seen", 0),
-            timers: Vec::new(),
+            timer: None,
         }
     }
 }
@@ -251,6 +252,8 @@ fn duration_of(ms: f64) -> Duration {
 /// Starts attempt `st.attempt` after `delay`: at once without one, else when the
 /// driver's timer ends, unless the lifetime has closed or another attempt has started
 /// by then. `end` is the terminal the owner ends with when no attempt can be made.
+/// The retry that waited for the attempt before it can no longer start, so its timer
+/// is cancelled first.
 fn schedule(
     ctx: &Ctx,
     st: &Rc<Shared>,
@@ -258,6 +261,10 @@ fn schedule(
     end: Option<DepTerminal>,
     cfg: &Rc<OwnerConfig>,
 ) {
+    let replaced = st.borrow_mut().timer.take();
+    if let Some(cancel) = replaced {
+        cancel();
+    }
     if delay > 0.0 {
         let driver = ctx
             .local_async_driver()
@@ -277,6 +284,9 @@ fn schedule(
                 if signal.is_aborted() || st.borrow().attempt != attempt {
                     return;
                 }
+                // This attempt's timer has fired: its handle is held no longer.
+                let fired = st.borrow_mut().timer.take();
+                drop(fired);
                 st.borrow_mut().waiting = false;
                 // An upstream may have ended while the retry waited.
                 if would_end_at_once(&cfg.deps) {
@@ -288,7 +298,7 @@ fn schedule(
                 renew(&cfg.inner);
             }),
         );
-        st.borrow_mut().timers.push(cancel);
+        st.borrow_mut().timer = Some(cancel);
     } else {
         st.borrow_mut().waiting = false;
         if would_end_at_once(&cfg.deps) {
@@ -408,11 +418,10 @@ fn owner(cfg: Rc<OwnerConfig>) -> (NodeFn, Setup) {
         let owner_core = ctx.node.clone();
         let cfg = cfg.clone();
         cleanup(move |closing| {
-            let timers: Vec<DriverCancel> = closing
+            let waiting = closing
                 .state_get::<Shared>()
-                .map(|st| st.borrow_mut().timers.drain(..).collect())
-                .unwrap_or_default();
-            for cancel in timers {
+                .and_then(|st| st.borrow_mut().timer.take());
+            if let Some(cancel) = waiting {
                 cancel();
             }
             // Unless the owner itself has ended, its next activation starts a fresh inner.
@@ -728,6 +737,8 @@ mod tests {
         now: Cell<u64>,
         next: Cell<u64>,
         timers: RefCell<Vec<Timer>>,
+        /// Each cancel handle given out holds one more reference to this.
+        handles: Rc<()>,
     }
 
     #[derive(Clone, Default)]
@@ -760,6 +771,11 @@ mod tests {
         fn running(&self) -> usize {
             self.0.timers.borrow().len()
         }
+
+        /// The cancel handles given out and not yet called or dropped.
+        fn held(&self) -> usize {
+            Rc::strong_count(&self.0.handles) - 1
+        }
     }
 
     impl LocalAsyncDriver for Clock {
@@ -769,7 +785,9 @@ mod tests {
             let due = self.0.now.get() + u64::try_from(duration.as_millis()).unwrap();
             self.0.timers.borrow_mut().push((id, due, callback));
             let weak = Rc::downgrade(&self.0);
+            let handle = self.0.handles.clone();
             Box::new(move || {
+                let _handle = handle;
                 if let Some(inner) = weak.upgrade() {
                     inner.timers.borrow_mut().retain(|t| t.0 != id);
                 }
@@ -1194,6 +1212,61 @@ mod tests {
             "the retry of attempt 1 did not replace attempt 2"
         );
         assert_eq!(t.data("s"), ["2"]);
+    }
+
+    #[test]
+    fn a_replaced_retry_is_cancelled_so_one_timer_waits_whatever_the_requests() {
+        let (g, clock) = clocked();
+        let attempts = Rc::new(Cell::new(0));
+        let f = {
+            let attempts = attempts.clone();
+            move |_: &Ctx| {
+                attempts.set(attempts.get() + 1);
+                panic!("boom");
+            }
+        };
+        let mut opts = named(RestartableOpts::new(vec![], f));
+        opts.retry = retry(1_000, 20.0);
+        let r = restartable::<i32>(&g, opts);
+        let _s = r.node.subscribe(|_| {});
+        assert_eq!((attempts.get(), clock.running()), (1, 1));
+        for request in 1..=14 {
+            r.restart();
+            assert_eq!(
+                (attempts.get(), clock.running(), clock.held()),
+                (1 + request, 1, 1),
+                "after request {request}"
+            );
+        }
+        clock.advance(20);
+        assert_eq!(attempts.get(), 16, "exactly one attempt started");
+        assert_eq!((clock.running(), clock.held()), (1, 1));
+        assert_eq!(ended(&r.node), None);
+    }
+
+    #[test]
+    fn a_retry_that_has_fired_leaves_no_handle_behind() {
+        let (g, clock) = clocked();
+        let attempts = Rc::new(Cell::new(0));
+        let f = {
+            let attempts = attempts.clone();
+            move |ctx: &Ctx| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    panic!("boom");
+                }
+                ctx.down(vec![Message::Data(Rc::new(attempts.get()) as AnyValue)]);
+            }
+        };
+        let mut opts = named(RestartableOpts::new(vec![], f));
+        opts.retry = retry(3, 20.0);
+        let r = restartable::<i32>(&g, opts);
+        let t = Trace::new();
+        let _s = t.sub("s", "r", &r.node);
+        assert_eq!((clock.running(), clock.held()), (1, 1));
+        clock.advance(20);
+        assert_eq!(t.data("s"), ["2"]);
+        assert_eq!((clock.running(), clock.held()), (0, 0));
     }
 
     #[test]
