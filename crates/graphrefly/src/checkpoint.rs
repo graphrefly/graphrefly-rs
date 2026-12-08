@@ -486,7 +486,7 @@ pub fn default_restore_registry() -> GraphRestoreRegistry {
         GraphRestoreEntry::descriptor(CollectionSnapshotRequestRestoreDescriptor(
             "reactiveIndex.snapshotRequest",
         )),
-        // The modules' recipes (R-pause@2, R-history@1, R-demand@1, R-restart@2).
+        // The modules' recipes (R-pause@2, R-history@1, R-demand@1, R-restart@3).
         GraphRestoreEntry::descriptor(crate::modules::pause::PausableRestoreDescriptor),
         GraphRestoreEntry::descriptor(crate::modules::history::HistoryRestoreDescriptor),
         GraphRestoreEntry::descriptor(crate::modules::demand::HolderRestoreDescriptor),

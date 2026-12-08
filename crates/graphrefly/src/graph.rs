@@ -589,7 +589,7 @@ impl Graph {
     /// DATA; the kernel itself has no such gate ([`Graph::node`] runs on whatever its
     /// dependencies hold).
     ///
-    /// Contract: O-derived@1.
+    /// Contract: O-derived@2.
     ///
     /// # Panics
     ///

@@ -1,5 +1,5 @@
 //! The pause, history, demand and restart modules (R-pause@2, R-history@1, R-demand@1,
-//! R-restart@2), ported from the root reference modules; their Rust shapes are
+//! R-restart@3), ported from the root reference modules; their Rust shapes are
 //! graphrefly-rs:D17 (1)-(3), (7), (10) and (11).
 //!
 //! Each module places ordinary nodes in a [`Graph`], every one with its

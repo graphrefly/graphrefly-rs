@@ -12,7 +12,7 @@
 //!   its lifetime's dependencies by graph id, so a restored catchError follows its
 //!   replacement without calling the handler again.
 //! - [`retry`] and [`repeat`] are graph-first functions returning a [`Restartable`]: the
-//!   restart owner and its inner (R-restart@2), built by the restart module. The inner
+//!   restart owner and its inner (R-restart@3), built by the restart module. The inner
 //!   is the operator `of` over `deps` at `<id>/inner`, which the owner renews with a new
 //!   instance of its own definition for each attempt and round.
 //! - [`pause`] is the pausable's own function (R-pause@2) as an operator over the
@@ -268,10 +268,10 @@ fn owned_operator<T: 'static>(
 /// first included; after attempt n failed the next waits
 /// `min(initial_ms * factor^(n-1), max_ms)` milliseconds on the graph's environment
 /// driver. DATA already sent stays sent; a value sent gives no attempt back. It is the
-/// restart owner and inner (R-restart@2): the inner is `opts.of` over `opts.deps` at
+/// restart owner and inner (R-restart@3): the inner is `opts.of` over `opts.deps` at
 /// `<id>/inner`, each attempt a new instance of it, which runs on what its dependencies
-/// hold then. No attempt is made once a fresh inner would end at once on its
-/// dependencies' snapshots.
+/// hold then. No attempt is made once every dependency has ended, or one has ended with
+/// ERROR.
 ///
 /// An effective INVALIDATE of the active inner retracts the output and keeps the attempt
 /// and the budget; while a retry waits, an INVALIDATE of a dependency retracts it and
@@ -309,7 +309,7 @@ pub fn retry<T: 'static>(g: &Graph, opts: RetryOpts<T>) -> Restartable<T> {
 /// rounds are used. `rounds` is a positive integer and counts every round, the first
 /// included. With a retry policy an ERROR is retried as [`retry`] does, each round with a
 /// fresh attempt budget, counted apart from the rounds. DATA already sent stays sent. It
-/// is the restart owner and inner (R-restart@2): each round is a new instance of
+/// is the restart owner and inner (R-restart@3): each round is a new instance of
 /// `opts.of`, which runs on what its dependencies hold then.
 ///
 /// An effective INVALIDATE of the active inner retracts the output and keeps the round;

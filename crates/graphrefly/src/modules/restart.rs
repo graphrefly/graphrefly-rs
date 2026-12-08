@@ -1,4 +1,4 @@
-//! Restart as an owner node with an inner node at a fixed path (R-restart@2), ported
+//! Restart as an owner node with an inner node at a fixed path (R-restart@3), ported
 //! from the restart owner of the root reference's `reference/operators/recover.mjs`
 //! and the handle of `reference/modules/restart.mjs`.
 //!
@@ -33,13 +33,13 @@ use crate::lifetime::{cleanup, Setup};
 use crate::node::{Core, Node, NodeFn, NodeOpts, Policy, State, StateWrite};
 use crate::protocol::Message;
 
-/// The recipe reference of a restart owner (R-restart@2, R-checkpoint@3).
+/// The recipe reference of a restart owner (R-restart@3, R-checkpoint@3).
 pub const OWNER_REF: &str = "restart.owner";
 
 /// The restart owner's retry policy, the reference's `retryPolicy` config
 /// (graphrefly-rs:D17 (11)), apart from [`crate::RetryPolicy`]: after attempt `n` of a
 /// round failed, the next waits `min(initial_ms * factor^(n-1), max_ms)` milliseconds,
-/// while fewer than `max_attempts` attempts were made (R-restart@2). The default is one
+/// while fewer than `max_attempts` attempts were made (R-restart@3). The default is one
 /// attempt and no retry.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RestartRetry {
@@ -82,7 +82,7 @@ impl RestartRetry {
 
     /// The delay in milliseconds before the next attempt after attempt
     /// `failed_attempt` (1 for the first) failed, or `None` when no attempt is left
-    /// (the reference's `retryDelayMs`, R-restart@2).
+    /// (the reference's `retryDelayMs`, R-restart@3).
     #[must_use]
     pub fn delay_ms(&self, failed_attempt: u64) -> Option<f64> {
         if failed_attempt < 1 || failed_attempt >= u64::from(self.max_attempts) {
@@ -145,7 +145,7 @@ impl RestartRetry {
     }
 }
 
-/// The owner's private state (R-restart@2): the round that runs, the failures counted
+/// The owner's private state (R-restart@3): the round that runs, the failures counted
 /// in it, the replaces this lifetime asked for, whether a retry waits for its delay,
 /// and the last request served. The timer is the lifetime's one waiting retry: it is
 /// cancelled when another attempt is started or scheduled and when the lifetime
@@ -215,9 +215,10 @@ struct OwnerConfig {
     retry: RestartRetry,
 }
 
-/// No attempt when a fresh inner would end at once on its dependencies' snapshots
-/// (R-restart@2): when every dependency has ended, or one has ended with ERROR.
-fn would_end_at_once(deps: &[Core]) -> bool {
+/// No attempt is made once every dependency the owner holds for its inner has ended,
+/// or one of them has ended with ERROR, whatever the inner's terminal policies; an
+/// inner without dependencies is not stopped so (R-restart@3).
+fn no_attempt_on(deps: &[Core]) -> bool {
     let ends: Vec<Option<DepTerminal>> = deps.iter().map(ended_of).collect();
     (!ends.is_empty() && ends.iter().all(Option::is_some))
         || ends
@@ -225,7 +226,7 @@ fn would_end_at_once(deps: &[Core]) -> bool {
             .any(|e| matches!(e, Some(DepTerminal::Error(_))))
 }
 
-/// A new instance of the inner's own current definition (R-restart@2), as a request.
+/// A new instance of the inner's own current definition (R-restart@3), as a request.
 fn renew(inner: &Core) {
     let Some(k) = inner.try_kernel() else {
         return;
@@ -289,7 +290,7 @@ fn schedule(
                 drop(fired);
                 st.borrow_mut().waiting = false;
                 // An upstream may have ended while the retry waited.
-                if would_end_at_once(&cfg.deps) {
+                if no_attempt_on(&cfg.deps) {
                     if let Some(end) = &end {
                         later.down(vec![terminal_msg(end)]);
                     }
@@ -301,7 +302,7 @@ fn schedule(
         st.borrow_mut().timer = Some(cancel);
     } else {
         st.borrow_mut().waiting = false;
-        if would_end_at_once(&cfg.deps) {
+        if no_attempt_on(&cfg.deps) {
             if let Some(end) = &end {
                 ctx.down(vec![terminal_msg(end)]);
             }
@@ -332,7 +333,7 @@ fn request_of(ctx: &Ctx, cfg: &OwnerConfig) -> u64 {
         .unwrap_or(0)
 }
 
-/// The owner's function and setup (R-restart@2; the reference's `owner`).
+/// The owner's function and setup (R-restart@3; the reference's `owner`).
 fn owner(cfg: Rc<OwnerConfig>) -> (NodeFn, Setup) {
     let run_cfg = cfg.clone();
     let function: NodeFn = Rc::new(move |ctx: &Ctx| {
@@ -356,7 +357,7 @@ fn owner(cfg: Rc<OwnerConfig>) -> (NodeFn, Setup) {
                 ctx.down(data_of(array));
             }
         }
-        let restartable = !would_end_at_once(&cfg.deps);
+        let restartable = !no_attempt_on(&cfg.deps);
         let mut delay = 0.0;
         let again = {
             let mut s = st.borrow_mut();
@@ -410,7 +411,7 @@ fn owner(cfg: Rc<OwnerConfig>) -> (NodeFn, Setup) {
             .state_get::<Shared>()
             .expect("the owner's state was just set in an open lifetime");
         // A restored owner whose record says a retry was waiting starts that retry's
-        // delay again in full, for the same attempt (R-restart@2).
+        // delay again in full, for the same attempt (R-restart@3).
         if waiting {
             let delay = cfg.retry.delay_ms(failures).unwrap_or(0.0);
             schedule(ctx, &st, delay, ended_of(&cfg.inner), &cfg);
@@ -433,7 +434,7 @@ fn owner(cfg: Rc<OwnerConfig>) -> (NodeFn, Setup) {
     (function, setup)
 }
 
-/// The owner's policies (R-restart@2): manual COMPLETE, ERROR and INVALIDATE.
+/// The owner's policies (R-restart@3): manual COMPLETE, ERROR and INVALIDATE.
 fn owner_node_opts(setup: Setup, recipe: Option<Value>) -> NodeOpts {
     NodeOpts {
         complete: Policy::Manual,
@@ -449,7 +450,7 @@ fn has_driver(g: &Graph) -> bool {
     g.domain().environment().local_async_driver().is_some()
 }
 
-/// The options of [`restartable`] (R-restart@2, graphrefly-rs:D17 (1)).
+/// The options of [`restartable`] (R-restart@3, graphrefly-rs:D17 (1)).
 #[derive(Clone)]
 pub struct RestartableOpts {
     /// The inner's dependencies: long-lived nodes, which the owner holds too.
@@ -474,7 +475,7 @@ pub struct RestartableOpts {
 
 impl RestartableOpts {
     /// Options for an inner `f` over `deps`: one round, no retry, no recipe
-    /// (R-restart@2).
+    /// (R-restart@3).
     pub fn new(deps: Vec<Core>, f: impl Fn(&Ctx) + 'static) -> Self {
         Self {
             deps,
@@ -488,7 +489,7 @@ impl RestartableOpts {
     }
 }
 
-/// A restart owner, its inner and its restart state (R-restart@2,
+/// A restart owner, its inner and its restart state (R-restart@3,
 /// graphrefly-rs:D17 (1)).
 pub struct Restartable<T> {
     /// The owner: it faces downstream for good and forwards the inner's values.
@@ -510,7 +511,7 @@ impl<T> Clone for Restartable<T> {
 }
 
 impl<T: 'static> Restartable<T> {
-    /// Asks for a new attempt (R-restart@2): a set of the restart state with a function,
+    /// Asks for a new attempt (R-restart@3): a set of the restart state with a function,
     /// to the next request number taken from its value. A request made while the owner
     /// is inactive starts no attempt.
     pub fn restart(&self) {
@@ -522,7 +523,7 @@ impl<T: 'static> Restartable<T> {
 }
 
 /// An owner that faces downstream for good, with `opts.f` as an inner at
-/// `<id>/inner` over `opts.deps` that may end and start again (R-restart@2): the
+/// `<id>/inner` over `opts.deps` that may end and start again (R-restart@3): the
 /// inner's COMPLETE starts the next round while rounds are left, its ERROR a retry
 /// under `opts.retry`, and otherwise the owner ends with that terminal. Made in order:
 /// the restart state, the inner, the owner.
@@ -559,7 +560,7 @@ pub fn restartable<T: 'static>(g: &Graph, opts: RestartableOpts) -> Restartable<
 }
 
 /// A restart owner named `name` (by default a free `factory`, `factory1`, ...) over
-/// `deps`, whose inner `make_inner(g, "<id>/inner", deps)` builds (R-restart@2): the
+/// `deps`, whose inner `make_inner(g, "<id>/inner", deps)` builds (R-restart@3): the
 /// restart state, the inner and the owner, in that order. The owner carries
 /// `restart.owner` when the inner carries a recipe. [`restartable`] and the recover
 /// operators retry and repeat (O-retry@1, O-repeat@1) are built on it.
@@ -623,7 +624,7 @@ pub(crate) fn owned<T: 'static>(
 
 /// The handle of the restart owner `name`, after a restore (graphrefly-rs:D17 (1)):
 /// its inner is `<name>/inner` and its restart state `<name>/restart`, whose request
-/// numbers go on from its value (R-restart@2).
+/// numbers go on from its value (R-restart@3).
 ///
 /// # Panics
 ///
@@ -640,7 +641,7 @@ pub fn restartable_of<T: 'static>(g: &Graph, name: &str) -> Restartable<T> {
     }
 }
 
-/// Restores a restart owner (`restart.owner`, R-restart@2, R-checkpoint@3): its config
+/// Restores a restart owner (`restart.owner`, R-restart@3, R-checkpoint@3): its config
 /// gives the inner's dependencies, the rounds and the retry policy; the inner and the
 /// restart state are its next declared dependencies, already built in the restored
 /// graph. A retry that waits needs the restored graph's environment driver.
