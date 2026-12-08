@@ -581,8 +581,10 @@ impl Graph {
         })
     }
 
-    /// Value-level derived sugar: return `Some(value)` to emit DATA, `None` for
-    /// a no-emit/RESOLVED settle. Reads dep values through [`Values`], not raw `Ctx`.
+    /// Value-level derived sugar: the callback's `Some(value)` is the node's DATA. A
+    /// `None` is a result that is not a value, and ends the node with ERROR as a panic
+    /// in the callback does (O-common@2). Reads dep values through [`Values`], not raw
+    /// `Ctx`.
     /// The callback runs once every dependency has a value, then whenever one sends
     /// DATA; the kernel itself has no such gate ([`Graph::node`] runs on whatever its
     /// dependencies hold).
@@ -1499,23 +1501,31 @@ pub struct Explain {
     pub to: String,
 }
 
-/// The gate of `derived` and `effect` (sugar, not kernel: graphrefly:D797 (9)):
-/// the callback runs once every dependency has a value, and after that when a
-/// dependency sent DATA in this invocation. A dependency's latest value is kept while
-/// the gate waits, so the first callback sees every value. A node with no
-/// dependencies runs on its first run.
-/// One run of a `derived` node: behind the gate, the callback's value, if any, is the
-/// node's DATA. Shared with restore, so a restored derived is the same sugar.
+/// One run of a `derived` node: behind the gate, the callback's value is the node's
+/// DATA. A callback that returns `None` gave a result that is not a value, which is
+/// the node's ERROR as a panic in it is (O-common@2, R-messages, R-failure). Shared
+/// with restore, so a restored derived is the same sugar.
 pub(crate) fn run_derived<T: 'static>(ctx: &Ctx, f: &dyn Fn(&Values<'_>) -> Option<T>) {
     if !sugar_gate(ctx) {
         return;
     }
     let values = Values::new(ctx.dep_records());
-    if let Some(value) = f(&values) {
-        ctx.down(crate::protocol::data_wave([value]));
+    match f(&values) {
+        Some(value) => ctx.down(crate::protocol::data_wave([value])),
+        // The kernel makes the panic the node's ERROR, with this text as its payload.
+        None => panic!("{DERIVED_RESULT_IS_NO_VALUE}"),
     }
 }
 
+/// The ERROR payload of a `derived` whose callback returned `None`.
+const DERIVED_RESULT_IS_NO_VALUE: &str =
+    "derived: its callback's result is not a value (O-common@2, R-messages)";
+
+/// The gate of `derived` and `effect` (sugar, not kernel: graphrefly:D797 (9)):
+/// the callback runs once every dependency has a value, and after that when a
+/// dependency sent DATA in this invocation. A dependency's latest value is kept while
+/// the gate waits, so the first callback sees every value. A node with no
+/// dependencies runs on its first run.
 fn sugar_gate(ctx: &Ctx) -> bool {
     let mut fresh = ctx.dep_len() == 0;
     for dep in ctx.deps() {
@@ -1538,7 +1548,7 @@ fn sugar_gate(ctx: &Ctx) -> bool {
 /// let s = g.state(1i32);
 /// let _ = g.derived::<i32, _>(vec![s.erased()], |values| {
 ///     let _arrays = values.batches::<i32>(0); // arrays are ctx-level
-///     None
+///     Some(0)
 /// });
 /// ```
 ///
@@ -1547,7 +1557,7 @@ fn sugar_gate(ctx: &Ctx) -> bool {
 /// let s = g.state(1i32);
 /// let _ = g.derived::<i32, _>(vec![s.erased()], |values| {
 ///     let _ended = values.terminal(0); // a terminal given as input is ctx-level
-///     None
+///     Some(0)
 /// });
 /// ```
 pub struct Values<'a> {

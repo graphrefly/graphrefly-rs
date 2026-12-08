@@ -1965,3 +1965,83 @@ fn derived_refuses_a_dependency_given_twice() {
     let _stop = ok.subscribe(|_| {});
     assert_eq!(ok.cache(), Some(3));
 }
+
+/// The arrays a sink received, each message as text.
+type SeenArrays = Rc<RefCell<Vec<Vec<String>>>>;
+
+/// One received array as text: the message kinds, a DATA with its i32 and an ERROR
+/// with its text.
+fn seen_arrays(node: &graphrefly::Node<i32>) -> (SeenArrays, Box<dyn FnOnce()>) {
+    let seen: SeenArrays = Rc::new(RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    let stop = node.subscribe(move |msgs: &[Message<graphrefly::AnyValue>]| {
+        sink.borrow_mut().push(
+            msgs.iter()
+                .map(|m| match m {
+                    Message::Data(v) => format!("DATA {}", v.downcast_ref::<i32>().unwrap()),
+                    Message::Error(payload) => format!("ERROR {}", payload.as_str().unwrap()),
+                    other => kind_name(other).to_owned(),
+                })
+                .collect(),
+        );
+    });
+    (seen, stop)
+}
+
+/// O-common@2: a callback's result that the operator must send as DATA and that is
+/// not a value is the operator's ERROR (R-messages, R-failure). An `Option` can say
+/// "no value", so a `derived` callback that returns `None` ends the node: the root's
+/// trace OT-710, on each public form.
+#[test]
+fn a_derived_callback_that_returns_none_ends_it_with_error() {
+    let g = graph();
+    let group = graphrefly::topology::group_opts(&g, TopologyGroupOptions::named("view"));
+    let source = |name: &str| g.state_empty_opts::<i32>(GraphNodeOpts::named(name));
+    // A result on 1 and on 3, none on 2.
+    let unless_two = |values: &Values<'_>| {
+        let v = *values.value::<i32>(0)?;
+        (v != 2).then_some(v * 10)
+    };
+    let (s1, s2, s3, s4) = (source("s1"), source("s2"), source("s3"), source("s4"));
+    let built = [
+        (&s1, g.derived::<i32, _>(vec![s1.erased()], unless_two)),
+        (
+            &s2,
+            g.derived_opts::<i32, _>(vec![s2.erased()], unless_two, GraphNodeOpts::named("d")),
+        ),
+        (&s3, group.derived::<i32, _>(vec![s3.erased()], unless_two)),
+        (
+            &s4,
+            group.derived_opts::<i32, _>(
+                vec![s4.erased()],
+                unless_two,
+                GraphNodeOpts::named("view.d"),
+            ),
+        ),
+    ];
+    let error = "ERROR derived: its callback's result is not a value (O-common@2, R-messages)";
+    for (s, node) in &built {
+        let (seen, _stop) = seen_arrays(node);
+        assert_eq!(*seen.borrow(), [["START"]]);
+        seen.borrow_mut().clear();
+        s.set(1);
+        assert_eq!(*seen.borrow(), [["PENDING", "DATA 10"]]);
+        seen.borrow_mut().clear();
+        s.set(2);
+        assert_eq!(*seen.borrow(), [["PENDING", error]]);
+        assert_eq!(node.status().output, graphrefly::OutputStatus::Errored);
+        // A late sink is given the value sent before and that ERROR.
+        let (late, _stop_late) = seen_arrays(node);
+        assert_eq!(*late.borrow(), [["START", "DATA 10", error]]);
+        // An ended node does not run again.
+        seen.borrow_mut().clear();
+        s.set(3);
+        assert!(seen.borrow().is_empty());
+    }
+
+    // A result that is zero is a value.
+    let zero = g.derived::<i32, _>(vec![s1.erased()], |_| Some(0));
+    let _stop = zero.subscribe(|_| {});
+    assert_eq!(zero.cache(), Some(0));
+    assert_eq!(zero.status().output, graphrefly::OutputStatus::Open);
+}

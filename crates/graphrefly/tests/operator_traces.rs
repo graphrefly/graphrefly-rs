@@ -1051,7 +1051,8 @@ fn inner_operator(env: &Rc<Env>, inner: &OpNode, deps: usize) -> Result<Operator
                 e.write(id, last.clone());
             }
             if call.nothing_on.as_ref() == Some(&last) {
-                return;
+                // As the package's derived does of a callback's `None` (O-common@2).
+                panic!("derived: its callback's result is not a value (O-common@2, R-messages)");
             }
             let out = call.result(Value::Array(list));
             ctx.down(vec![Message::Data(Rc::new(out) as AnyValue)]);

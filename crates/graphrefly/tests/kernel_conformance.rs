@@ -4281,6 +4281,41 @@ mod restored_derived {
         assert_eq!(rd.cache(), Some(json!(10)));
     }
 
+    /// O-common@2 — a restored derived is the same sugar there too: a callback that
+    /// returns `None`, a result that is not a value, ends it with ERROR (R-messages,
+    /// R-failure).
+    #[test]
+    fn a_restored_derived_whose_callback_returns_none_ends_with_error() {
+        let runs = Rc::new(Cell::new(0));
+        let r = restore_graph(
+            checkpoint(),
+            RestoreGraphOptions::new(registry(&runs, false)),
+        )
+        .expect("restores");
+        let rs = r.find("s").unwrap().as_state::<Value>().unwrap();
+        let rd = r.find("d").unwrap().as_node::<Value>();
+        let errors = Rc::new(RefCell::new(Vec::new()));
+        let sink = errors.clone();
+        let _u = rd.subscribe(move |msgs| {
+            for m in msgs {
+                if let graphrefly::Message::Error(payload) = m {
+                    sink.borrow_mut().push(payload.as_str().map(str::to_owned));
+                }
+            }
+        });
+        // `Double` gives `None` for a value that is no integer.
+        rs.set(json!("no number"));
+        assert_eq!(runs.get(), 1);
+        assert_eq!(rd.status().output, graphrefly::OutputStatus::Errored);
+        assert_eq!(
+            *errors.borrow(),
+            [Some(
+                "derived: its callback's result is not a value (O-common@2, R-messages)".to_owned()
+            )]
+        );
+        assert_eq!(rd.cache(), Some(json!(2)), "the value sent before is kept");
+    }
+
     #[test]
     fn a_derived_definition_with_a_setup_is_refused() {
         let runs = Rc::new(Cell::new(0));
