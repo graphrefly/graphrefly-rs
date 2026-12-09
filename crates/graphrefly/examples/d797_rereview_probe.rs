@@ -6,6 +6,7 @@ use graphrefly::{
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeSet,
     panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
     rc::Rc,
@@ -283,20 +284,16 @@ fn main() {
     .unwrap();
     let result = Value::Object(result);
     assert_eq!(result, fixture["probeExpected"]);
-    // Every reason the fixture gives is compared; one a pinned fixture does not give yet,
-    // as a root before graphrefly:D836 lacks unbuiltDependencies, is not.
+    // The fixture gives exactly the reasons this probe makes, unbuiltDependencies among
+    // them (graphrefly:D836), and each is compared.
     let all = checkpoint_reasons();
-    let reasons = Value::Object(
-        fixture["checkpointReasons"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(|key| (key.clone(), all[key].clone()))
-            .collect(),
+    let given = fixture["checkpointReasons"].as_object().unwrap();
+    assert_eq!(
+        given.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+        REASONS.into_iter().collect::<BTreeSet<_>>(),
+        "the fixture's checkpointReasons"
     );
-    let expected: serde_json::Map<String, Value> = fixture["checkpointReasons"]
-        .as_object()
-        .unwrap()
+    let expected: serde_json::Map<String, Value> = given
         .iter()
         .map(|(key, reason)| {
             (
@@ -305,7 +302,7 @@ fn main() {
             )
         })
         .collect();
-    assert_eq!(reasons, Value::Object(expected));
+    assert_eq!(all, Value::Object(expected));
     let output = if std::env::args().any(|a| a == "--reasons") {
         all
     } else {
@@ -313,6 +310,19 @@ fn main() {
     };
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
+
+/// The reasons of the fixture's `checkpointReasons`, each made by this probe.
+const REASONS: [&str; 9] = [
+    "missingRecipe",
+    "retainedValues",
+    "receivedValues",
+    "privateState",
+    "recipeConfig",
+    "errorPayload",
+    "localOnly",
+    "missingReceived",
+    "unbuiltDependencies",
+];
 
 fn checkpoint_reasons() -> Value {
     use graphrefly::{
@@ -330,16 +340,7 @@ fn checkpoint_reasons() -> Value {
     saved.nodes[0].values = vec![json!(1)];
     saved.nodes[0].received = Some(vec![]);
     let mut reasons = serde_json::Map::new();
-    for reason in [
-        "missingRecipe",
-        "retainedValues",
-        "receivedValues",
-        "privateState",
-        "recipeConfig",
-        "errorPayload",
-        "localOnly",
-        "missingReceived",
-    ] {
+    for reason in REASONS {
         let mut cp = saved.clone();
         let node = &mut cp.nodes[0];
         // Outside the package's strict JSON-number range, while representable by serde_json.
@@ -377,6 +378,8 @@ fn checkpoint_reasons() -> Value {
                 continue;
             }
             "missingReceived" => node.received = None,
+            // Made below, over another graph.
+            "unbuiltDependencies" => continue,
             _ => {}
         }
         let registry = default_restore_registry();
