@@ -24,8 +24,8 @@ env:
 #     synchronize, but the only diff vs the just-tested main is mechanical
 #     (Cargo.toml version, CHANGELOG.md additions) — testing it is redundant.
 #   - After PR merge, the push of "chore: release vX.Y.Z" to main DOES run CI.
-#     release.yml publishes only after the CI workflow_run succeeds for that
-#     commit.
+#     release.yml waits for that commit's CI run and publishes only after
+#     it succeeds.
 #
 # Applied as a per-job `if:` because GitHub Actions doesn't support workflow-
 # level conditional triggering by author. The expression below excludes ONLY
