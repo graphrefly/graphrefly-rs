@@ -20,8 +20,9 @@ use graphrefly::modules::history::HistoryRestoreDescriptor;
 use graphrefly::modules::pause::PausableRestoreDescriptor;
 use graphrefly::modules::restart::OwnerRestoreDescriptor;
 use graphrefly::{
-    concat, history, pausable, pullable, restartable, restore_graph, Ctx, GraphCheckpoint,
-    GraphNodeOpts, HistoryOpts, PausableOpts, PullableOpts, RestartableOpts, RestoreGraphOptions,
+    concat, history, pausable, pausable_of, pause_locks, pullable, restartable, restore_graph, Ctx,
+    GraphCheckpoint, GraphNodeOpts, HistoryOpts, PausableOpts, PullableOpts, RestartableOpts,
+    RestoreGraphOptions,
 };
 use serde_json::{json, Value};
 
@@ -97,16 +98,26 @@ fn restored(cp: GraphCheckpoint) -> Result<graphrefly::Graph, String> {
 
 /// The refusal of a restore whose checkpoint gives the node `id` the dependencies `deps`.
 fn refused_over(id: &str, deps: &[&str]) -> String {
-    let mut cp = checkpoint();
+    refused_in(checkpoint(), registry(), id, deps)
+}
+
+/// The refusal of a restore of `cp`, edited to give the node `id` the dependencies `deps`.
+fn refused_in(
+    mut cp: GraphCheckpoint,
+    registry: GraphRestoreRegistry,
+    id: &str,
+    deps: &[&str],
+) -> String {
     let node = cp
         .nodes
         .iter_mut()
         .find(|n| n.id == id)
         .expect("the node is captured");
     node.deps = deps.iter().map(|&dep| dep.to_owned()).collect();
-    match restored(cp) {
+    match restore_graph(cp, RestoreGraphOptions::new(registry)) {
         Ok(_) => panic!("{id} over {deps:?} is refused"),
         Err(err) => {
+            let err = err.to_string();
             assert_eq!(
                 err,
                 format!("not restorable: {id}: {UNBUILT_DEPENDENCIES}"),
@@ -130,8 +141,36 @@ fn a_pausable_is_refused_over_anything_but_an_input_and_a_lock_state() {
         &["a", "a"],
         &["p/locks", "p/locks"],
         &["a", "p/locks", "b"],
+        // The right count, the wrong role: its lock is a concat, not a plain state
+        // (R-pause@2).
+        &["a", "c"],
     ] {
         refused_over("p", deps);
+    }
+}
+
+#[test]
+fn two_pausables_sharing_one_lock_state_restore() {
+    let g = graphrefly::graph();
+    let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+    let x = g.state_opts(json!(9), GraphNodeOpts::named("x"));
+    let locks = pause_locks(&g, "shared");
+    for (id, input) in [("p", &a), ("p2", &x)] {
+        pausable(
+            &g,
+            input,
+            PausableOpts {
+                name: Some(id.into()),
+                locks: Some(locks.clone()),
+            },
+        );
+    }
+    let restored = restored(g.checkpoint().expect("captured")).expect("restores");
+    let saved = restored.checkpoint().expect("captured again");
+    for id in ["p", "p2"] {
+        pausable_of::<Value>(&restored, id);
+        let node = saved.nodes.iter().find(|n| n.id == id).expect("restored");
+        assert_eq!(node.deps[1], "shared/locks");
     }
 }
 

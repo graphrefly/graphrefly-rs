@@ -346,9 +346,11 @@ impl GraphRestoreDescriptor for PausableRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
-        // Built over an input and a lock state, distinct; a checkpoint that gives it others
-        // is refused (R-checkpoint@4, graphrefly:D836).
-        if ctx.deps.len() != 2 || ctx.deps[0] == ctx.deps[1] {
+        // Built over an input and a lock state, distinct, the lock state a plain state
+        // (R-pause@2), which a restore builds before the pausable; a checkpoint that gives
+        // it others is refused (R-checkpoint@4, graphrefly:D836).
+        let lock_state = |id: &String| ctx.graph.find(id).is_some_and(|n| n.core().is_state());
+        if ctx.deps.len() != 2 || ctx.deps[0] == ctx.deps[1] || !lock_state(&ctx.deps[1]) {
             return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         register_encoders();
