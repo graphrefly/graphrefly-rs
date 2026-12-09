@@ -166,7 +166,9 @@ pub struct PullableOpts {
     /// A recipe `{ "ref": ..., "config": ... }` that builds the service, registered in
     /// the restore's registry; with it the holder carries the recipe
     /// `{ ref: "demand.holder", config: { serve } }` and a checkpoint can save it
-    /// (R-checkpoint@3). Without it the holder is local-only.
+    /// (R-checkpoint@3). Without it the holder is local-only. The recipe is built over the
+    /// holder's input and demand state, so it names a descriptor that takes them (see
+    /// [`HolderRestoreDescriptor`]).
     pub recipe: Option<Value>,
 }
 
@@ -261,6 +263,68 @@ pub fn pullable_of<O: 'static>(g: &Graph, name: &str) -> Pullable<O> {
 /// `serve` recipe is built by the registry through [`RestoreDefineCtx::make`]
 /// (graphrefly-rs:D17 (10)), and the service is that function, reading the params from
 /// `dep(1)`.
+///
+/// # A service recipe takes the holder's two dependencies
+///
+/// `make` gives the `serve` recipe the holder's own dependencies, its input and
+/// `<name>/demand` (R-checkpoint@4), as the service reads both when it runs. A recipe
+/// registered for a node with no input, such as the source `{ "ref": "never" }`, refuses
+/// them, so a holder whose `serve` reuses one is refused with the shared reason. Before
+/// 0.0.2 `make` gave it no dependencies, and such a checkpoint restored. Register a
+/// descriptor of its own for the service instead:
+///
+/// ```
+/// use std::rc::Rc;
+///
+/// use graphrefly::checkpoint::{
+///     restored_opts, GraphRestoreDescriptor, GraphRestoreEntry, GraphRestoreRegistry,
+///     GraphRestoreResult, OperatorRestoreDescriptor, RestoreDefineCtx, RestoreNodeDefinition,
+///     RestoreNodeKind, StateRestoreDescriptor, UNBUILT_DEPENDENCIES,
+/// };
+/// use graphrefly::modules::demand::HolderRestoreDescriptor;
+/// use graphrefly::{pullable, restore_graph, Ctx, GraphNodeOpts, PullableOpts, RestoreGraphOptions};
+/// use serde_json::{json, Value};
+///
+/// /// The service of the holder q: it serves nothing, over the holder's input and demand.
+/// struct ServeNothing;
+///
+/// impl GraphRestoreDescriptor for ServeNothing {
+///     fn ref_(&self) -> &str {
+///         "app.serveNothing"
+///     }
+///
+///     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+///         Ok(RestoreNodeDefinition {
+///             factory: "serveNothing".to_owned(),
+///             kind: RestoreNodeKind::NodeJson(Rc::new(|_ctx: &Ctx| {})),
+///             opts: restored_opts(ctx.checkpoint)?,
+///         })
+///     }
+/// }
+///
+/// let captured = |serve: Value| {
+///     let g = graphrefly::graph();
+///     let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+///     let opts = PullableOpts { name: Some("q".into()), recipe: Some(serve) };
+///     pullable::<Value, Value>(&g, &a, |_ctx, _params| {}, opts);
+///     g.checkpoint().expect("captured")
+/// };
+/// let registry = || {
+///     GraphRestoreRegistry::new([
+///         GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+///         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("never")),
+///         GraphRestoreEntry::descriptor(HolderRestoreDescriptor),
+///         GraphRestoreEntry::descriptor(ServeNothing),
+///     ])
+/// };
+///
+/// let reused = restore_graph(captured(json!({ "ref": "never" })), RestoreGraphOptions::new(registry()));
+/// let refused = reused.err().expect("never takes no input").to_string();
+/// assert_eq!(refused, format!("not restorable: q: {UNBUILT_DEPENDENCIES}"));
+///
+/// let own = captured(json!({ "ref": "app.serveNothing" }));
+/// restore_graph(own, RestoreGraphOptions::new(registry())).expect("restores");
+/// ```
 pub struct HolderRestoreDescriptor;
 
 impl GraphRestoreDescriptor for HolderRestoreDescriptor {
