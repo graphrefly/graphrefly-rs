@@ -4,24 +4,26 @@
 //! Every such refusal gives one reason, the same in every package (graphrefly:D836):
 //! `checkpoint::UNBUILT_DEPENDENCIES`. The built-in operators and derived were checked
 //! since graphrefly-rs:D29 (3) and D31; these are the module nodes (pause.pausable, history, demand.holder), the restart
-//! owner's inner and restart state, and a concat whose one dependency is not its first
-//! source. Each node's saved dependencies are edited, one edit per restore, as a
-//! checkpoint edited by hand would have them.
+//! owner's inner and restart state, a concat whose one dependency is not its first
+//! source, a state, a source and a JSON map. Each node's saved dependencies are edited,
+//! one edit per restore, as a checkpoint edited by hand would have them.
 
 use std::rc::Rc;
 
 use graphrefly::checkpoint::{
-    restored_opts, GraphRestoreDescriptor, GraphRestoreEntry, GraphRestoreRegistry,
-    GraphRestoreResult, OperatorRestoreDescriptor, RestoreDefineCtx, RestoreNodeDefinition,
-    RestoreNodeKind, StateRestoreDescriptor, UNBUILT_DEPENDENCIES,
+    restored_opts, GraphRestoreDefinition, GraphRestoreDescriptor, GraphRestoreEntry,
+    GraphRestoreRegistry, GraphRestoreResult, MapJsonRestoreDescriptor, OperatorRestoreDescriptor,
+    RestoreDefineCtx, RestoreNodeDefinition, RestoreNodeKind, StateRestoreDescriptor,
+    UNBUILT_DEPENDENCIES,
 };
 use graphrefly::modules::demand::HolderRestoreDescriptor;
 use graphrefly::modules::history::HistoryRestoreDescriptor;
 use graphrefly::modules::pause::PausableRestoreDescriptor;
 use graphrefly::modules::restart::OwnerRestoreDescriptor;
 use graphrefly::{
-    concat, history, pausable, pausable_of, pause_locks, pullable, restartable, restore_graph, Ctx,
-    GraphCheckpoint, GraphNodeOpts, HistoryOpts, PausableOpts, PullableOpts, RestartableOpts,
+    concat, default_restore_registry, history, never, pausable, pausable_of, pause_locks, pullable,
+    reactive_list, restartable, restore_graph, Ctx, GraphCheckpoint, GraphNodeOpts, HistoryOpts,
+    PausableOpts, PullableOpts, ReactiveListOptions, RestartableOpts, RestoreFactoryMeta,
     RestoreGraphOptions,
 };
 use serde_json::{json, Value};
@@ -172,6 +174,72 @@ fn two_pausables_sharing_one_lock_state_restore() {
         let node = saved.nodes.iter().find(|n| n.id == id).expect("restored");
         assert_eq!(node.deps[1], "shared/locks");
     }
+}
+
+#[test]
+fn a_state_is_refused_over_any_dependency() {
+    refused_over("b", &["a"]);
+}
+
+/// States a and b, a JSON map m over a and a never source n; all cold.
+fn sources_checkpoint() -> GraphCheckpoint {
+    let g = graphrefly::graph();
+    let a = g.state_opts(json!(3), GraphNodeOpts::named("a"));
+    g.state_opts(json!(4), GraphNodeOpts::named("b"));
+    let mut opts = GraphNodeOpts::named("m");
+    opts.restore =
+        Some(RestoreFactoryMeta::registry_ref("map").with_config(json!({ "fn": "double" })));
+    g.node_opts::<Value, _>(vec![a.erased()], |_ctx| {}, opts);
+    g.init_node(never::<Value>(), vec![], GraphNodeOpts::named("n"));
+    g.checkpoint().expect("the nodes are captured")
+}
+
+fn sources_registry() -> GraphRestoreRegistry {
+    GraphRestoreRegistry::new([
+        GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+        GraphRestoreEntry::descriptor(MapJsonRestoreDescriptor),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("never")),
+        GraphRestoreEntry::definition(GraphRestoreDefinition::json("double", |v| Ok(v.clone()))),
+    ])
+}
+
+/// A state a and a reactive list l; cold.
+fn list_checkpoint() -> GraphCheckpoint {
+    let g = graphrefly::graph();
+    g.state_opts(json!(3), GraphNodeOpts::named("a"));
+    reactive_list(
+        &g,
+        vec![json!(1)],
+        ReactiveListOptions {
+            name: Some("l".into()),
+            ..ReactiveListOptions::default()
+        },
+    );
+    g.checkpoint().expect("the nodes are captured")
+}
+
+#[test]
+fn a_source_or_a_json_map_is_refused_over_dependencies_building_it_would_not_give() {
+    restore_graph(
+        sources_checkpoint(),
+        RestoreGraphOptions::new(sources_registry()),
+    )
+    .expect("unedited, it restores");
+    for (id, deps) in [("n", &["a"][..]), ("m", &[]), ("m", &["a", "b"])] {
+        refused_in(sources_checkpoint(), sources_registry(), id, deps);
+    }
+    // A collection's delta is a source too: a state the collection writes.
+    restore_graph(
+        list_checkpoint(),
+        RestoreGraphOptions::new(default_restore_registry()),
+    )
+    .expect("unedited, it restores");
+    refused_in(
+        list_checkpoint(),
+        default_restore_registry(),
+        "l/delta",
+        &["a"],
+    );
 }
 
 #[test]

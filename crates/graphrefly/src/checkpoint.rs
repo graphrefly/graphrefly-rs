@@ -591,11 +591,9 @@ impl GraphRestoreDescriptor for StateRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
+        // A state is built over no dependency (R-checkpoint@4, graphrefly:D836).
         if !ctx.deps.is_empty() {
-            return Err(GraphRestoreError::new(format!(
-                "restore_graph: state node '{}' cannot restore deps",
-                ctx.id
-            )));
+            return Err(unbuilt_dependencies(ctx.id));
         }
         if ctx.config.is_some() {
             return Err(GraphRestoreError::new(
@@ -750,11 +748,9 @@ impl GraphRestoreDescriptor for MapJsonRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
+        // A map is built over one dependency (R-checkpoint@4, graphrefly:D836).
         if ctx.deps.len() != 1 {
-            return Err(GraphRestoreError::new(format!(
-                "restore_graph: map node '{}' requires exactly one dep",
-                ctx.id
-            )));
+            return Err(unbuilt_dependencies(ctx.id));
         }
         let config = ctx.config.and_then(Value::as_object).ok_or_else(|| {
             GraphRestoreError::new("restore_graph: 'map' descriptor requires object config")
@@ -1144,11 +1140,9 @@ fn collection_delta_definition(
     allow_config: bool,
     restore: impl Fn(&Graph, String, &GraphCheckpointNode) -> RestoreResult<Core> + 'static,
 ) -> RestoreResult<RestoreNodeDefinition> {
+    // A collection's delta is built over no dependency (R-checkpoint@4, graphrefly:D836).
     if !ctx.deps.is_empty() {
-        return Err(GraphRestoreError::new(format!(
-            "restore_graph: '{ref_}' node '{}' cannot restore deps",
-            ctx.id
-        )));
+        return Err(unbuilt_dependencies(ctx.id));
     }
     if !allow_config {
         reject_collection_config(ctx.config, ref_)?;
@@ -1774,11 +1768,9 @@ fn prepare_checkpoint(
                 return Err(not_restorable(&node.id, "missing received records"));
             }
         }
+        // A state is built over no dependency (R-checkpoint@4, graphrefly:D836).
         if node.kind == GraphCheckpointNodeKind::State && !node.deps.is_empty() {
-            return Err(not_restorable(
-                &node.id,
-                "a state cannot have dependency records",
-            ));
+            return Err(unbuilt_dependencies(&node.id));
         }
         nodes.insert(
             node.id.clone(),
