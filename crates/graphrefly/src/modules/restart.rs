@@ -680,7 +680,7 @@ impl GraphRestoreDescriptor for OwnerRestoreDescriptor {
             || ctx.deps[n] != inner_id
             || ctx.deps[n + 1] != restart_id
         {
-            return Err(refuse("its dependencies are not its recipe's"));
+            return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         let core = |id: &str| {
             ctx.graph

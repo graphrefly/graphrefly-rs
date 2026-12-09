@@ -612,9 +612,9 @@ impl GraphRestoreDescriptor for StateRestoreDescriptor {
 
 /// A built-in operator or source, rebuilt over JSON values from its recipe config
 /// (R-checkpoint@1): the operator supplies its function/setup; saved node policies win.
-/// It refuses the dependencies building the operator refuses, with the builder's
-/// words: a number of inputs it does not take, or one given twice (O-common@2,
-/// graphrefly-rs:D31).
+/// It refuses the dependencies building the operator refuses: a number of inputs it
+/// does not take, or one given twice (O-common@2, graphrefly-rs:D31), with the reason
+/// every package gives (graphrefly:D836, graphrefly-rs:D34).
 pub struct OperatorRestoreDescriptor(pub &'static str);
 
 impl OperatorRestoreDescriptor {
@@ -684,11 +684,8 @@ impl OperatorRestoreDescriptor {
                 }
                 // It depends on its first source, as building it gives it (R-checkpoint@4,
                 // graphrefly:D836); a saved position past it is in its private state.
-                if ctx.deps.first() != Some(&sources[0]) {
-                    return Err(not_restorable(
-                        ctx.id,
-                        "concat: it depends on the first of its sources",
-                    ));
+                if ctx.deps != [sources[0].clone()] {
+                    return Err(unbuilt_dependencies(ctx.id));
                 }
                 crate::combinators::concat_of(sources)
             }
@@ -732,8 +729,8 @@ impl GraphRestoreDescriptor for OperatorRestoreDescriptor {
         let op = self.operator(&ctx)?;
         // A restore builds the operator, so it refuses the inputs building it refuses
         // (O-common@2, graphrefly-rs:D31); only an edited checkpoint holds such a one.
-        if let Some(reason) = op.refuses_inputs(ctx.deps, |a, b| a == b) {
-            return Err(not_restorable(ctx.id, &reason));
+        if op.refuses_inputs(ctx.deps, |a, b| a == b).is_some() {
+            return Err(unbuilt_dependencies(ctx.id));
         }
         let mut opts = restored_opts(ctx.checkpoint)?;
         opts.node.setup = op.opts.setup.clone();
@@ -1472,6 +1469,17 @@ fn not_restorable(id: &str, reason: &str) -> GraphRestoreError {
     GraphRestoreError::new(format!("not restorable: {id}: {reason}"))
 }
 
+/// The reason a restore refuses a node over dependencies building it would not give it,
+/// the same in every package (R-checkpoint@4, graphrefly:D836; the root's
+/// `spec/fixtures/d797-rereview.v1.json`, `checkpointReasons.unbuiltDependencies`).
+/// Building an operator over them says so in the builder's own words.
+pub const UNBUILT_DEPENDENCIES: &str = "its dependencies are not those building it would give";
+
+/// The refusal of the node `id` over dependencies building it would not give it.
+pub fn unbuilt_dependencies(id: &str) -> GraphRestoreError {
+    not_restorable(id, UNBUILT_DEPENDENCIES)
+}
+
 fn node_restore_error(id: &str, error: GraphRestoreError) -> GraphRestoreError {
     if error.0.starts_with("not restorable: ") {
         error
@@ -2047,14 +2055,10 @@ fn build_node(
             }
             // A restore builds the derived, so it refuses what `Graph::derived` refuses
             // (graphrefly:D835, O-common@2); only an edited checkpoint holds such a one.
-            if item.deps.is_empty() {
-                return Err(not_restorable(
-                    id,
-                    "a derived takes at least one dependency",
-                ));
-            }
-            if (1..item.deps.len()).any(|i| item.deps[..i].contains(&item.deps[i])) {
-                return Err(not_restorable(id, "a derived's inputs are distinct nodes"));
+            if item.deps.is_empty()
+                || (1..item.deps.len()).any(|i| item.deps[..i].contains(&item.deps[i]))
+            {
+                return Err(unbuilt_dependencies(id));
             }
             let body: NodeFn = Rc::new(move |ctx: &Ctx| crate::graph::run_derived(ctx, &*callback));
             graph

@@ -283,7 +283,17 @@ fn main() {
     .unwrap();
     let result = Value::Object(result);
     assert_eq!(result, fixture["probeExpected"]);
-    let reasons = checkpoint_reasons();
+    // Every reason the fixture gives is compared; one a pinned fixture does not give yet,
+    // as a root before graphrefly:D836 lacks unbuiltDependencies, is not.
+    let all = checkpoint_reasons();
+    let reasons = Value::Object(
+        fixture["checkpointReasons"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|key| (key.clone(), all[key].clone()))
+            .collect(),
+    );
     let expected: serde_json::Map<String, Value> = fixture["checkpointReasons"]
         .as_object()
         .unwrap()
@@ -297,7 +307,7 @@ fn main() {
         .collect();
     assert_eq!(reasons, Value::Object(expected));
     let output = if std::env::args().any(|a| a == "--reasons") {
-        reasons
+        all
     } else {
         result
     };
@@ -375,5 +385,20 @@ fn checkpoint_reasons() -> Value {
             .expect("refusal");
         reasons.insert(reason.into(), json!(error.to_string()));
     }
+    // A take restored over one dependency twice (R-checkpoint@4, graphrefly:D836).
+    let g = graph();
+    let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+    g.init_node(
+        graphrefly::take::<Value>(2),
+        vec![a.erased()],
+        GraphNodeOpts::named("n"),
+    );
+    let mut cp = g.checkpoint().unwrap();
+    let node = cp.nodes.iter_mut().find(|n| n.id == "n").unwrap();
+    node.deps = vec!["a".into(), "a".into()];
+    let error = restore_graph(cp, RestoreGraphOptions::new(default_restore_registry()))
+        .err()
+        .expect("refusal");
+    reasons.insert("unbuiltDependencies".into(), json!(error.to_string()));
     Value::Object(reasons)
 }

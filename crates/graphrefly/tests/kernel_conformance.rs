@@ -4335,12 +4335,13 @@ mod restored_derived {
     }
 
     /// O-derived@2 — a restore builds the derived, so it refuses one with no
-    /// dependency, as `Graph::derived` does.
+    /// dependency, as `Graph::derived` does, with the reason every package gives
+    /// (graphrefly:D836).
     #[test]
     fn a_restored_derived_with_no_dependency_is_refused() {
         assert_eq!(
             refused_over(&[]),
-            "not restorable: d: a derived takes at least one dependency"
+            "not restorable: d: its dependencies are not those building it would give"
         );
     }
 
@@ -4349,7 +4350,7 @@ mod restored_derived {
     fn a_restored_derived_with_a_repeated_dependency_is_refused() {
         assert_eq!(
             refused_over(&["s", "s"]),
-            "not restorable: d: a derived's inputs are distinct nodes"
+            "not restorable: d: its dependencies are not those building it would give"
         );
     }
 
@@ -4582,18 +4583,16 @@ mod a_restored_built_in_operator_checks_its_inputs {
     }
 
     /// "Its inputs are distinct nodes: one given twice is refused when the operator is
-    /// built."
+    /// built." Building it says so in its own words; a restore gives the reason every
+    /// package gives (graphrefly:D836).
     #[test]
     fn one_over_a_dependency_given_twice_is_refused() {
-        for (id, factory) in [
-            ("z", "zip"),
-            ("m", "merge"),
-            ("w", "withLatestFrom"),
-            ("s", "sample"),
-        ] {
+        for id in ["z", "m", "w", "s"] {
             assert_eq!(
                 refused_over(id, &["a", "a"]),
-                format!("not restorable: {id}: {factory}: its inputs are distinct nodes")
+                format!(
+                    "not restorable: {id}: its dependencies are not those building it would give"
+                )
             );
         }
         let (g, a, _) = build();
@@ -4603,26 +4602,25 @@ mod a_restored_built_in_operator_checks_its_inputs {
         );
     }
 
-    /// One over fewer inputs than it takes, or more, is refused as building it is.
+    /// One over fewer inputs than it takes, or more, is refused as building it is, with
+    /// the reason every package gives (graphrefly:D836).
     #[test]
     fn one_over_a_number_of_inputs_it_does_not_take_is_refused() {
-        let cases: [(&str, &[&str], &str); 7] = [
-            ("z", &[], "zip: expected at least 1 dependencies"),
-            ("m", &[], "merge: expected at least 1 dependencies"),
-            (
-                "w",
-                &["a"],
-                "withLatestFrom: expected at least 2 dependencies",
-            ),
-            ("s", &["a"], "sample: expected 2 dependencies"),
-            ("t", &[], "take: expected 1 dependencies"),
-            ("t", &["a", "b"], "take: expected 1 dependencies"),
-            ("one", &["a"], "of: expected 0 dependencies"),
+        let cases: [(&str, &[&str]); 7] = [
+            ("z", &[]),
+            ("m", &[]),
+            ("w", &["a"]),
+            ("s", &["a"]),
+            ("t", &[]),
+            ("t", &["a", "b"]),
+            ("one", &["a"]),
         ];
-        for (id, deps, reason) in cases {
+        for (id, deps) in cases {
             assert_eq!(
                 refused_over(id, deps),
-                format!("not restorable: {id}: {reason}"),
+                format!(
+                    "not restorable: {id}: its dependencies are not those building it would give"
+                ),
                 "{id} over {deps:?}"
             );
         }

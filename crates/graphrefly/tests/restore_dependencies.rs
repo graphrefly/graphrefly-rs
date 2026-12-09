@@ -1,8 +1,9 @@
 //! C-61, R-checkpoint@4 (graphrefly:D836): a restore refuses a node over dependencies
 //! building it would not give it, such as a number it does not take or one twice.
 //!
-//! The built-in operators and derived were checked since graphrefly-rs:D29 (3) and D31;
-//! these are the module nodes (pause.pausable, history, demand.holder), the restart
+//! Every such refusal gives one reason, the same in every package (graphrefly:D836):
+//! `checkpoint::UNBUILT_DEPENDENCIES`. The built-in operators and derived were checked
+//! since graphrefly-rs:D29 (3) and D31; these are the module nodes (pause.pausable, history, demand.holder), the restart
 //! owner's inner and restart state, and a concat whose one dependency is not its first
 //! source. Each node's saved dependencies are edited, one edit per restore, as a
 //! checkpoint edited by hand would have them.
@@ -12,7 +13,7 @@ use std::rc::Rc;
 use graphrefly::checkpoint::{
     restored_opts, GraphRestoreDescriptor, GraphRestoreEntry, GraphRestoreRegistry,
     GraphRestoreResult, OperatorRestoreDescriptor, RestoreDefineCtx, RestoreNodeDefinition,
-    RestoreNodeKind, StateRestoreDescriptor,
+    RestoreNodeKind, StateRestoreDescriptor, UNBUILT_DEPENDENCIES,
 };
 use graphrefly::modules::demand::HolderRestoreDescriptor;
 use graphrefly::modules::history::HistoryRestoreDescriptor;
@@ -106,9 +107,10 @@ fn refused_over(id: &str, deps: &[&str]) -> String {
     match restored(cp) {
         Ok(_) => panic!("{id} over {deps:?} is refused"),
         Err(err) => {
-            assert!(
-                err.starts_with(&format!("not restorable: {id}: ")),
-                "{id} over {deps:?}: {err}"
+            assert_eq!(
+                err,
+                format!("not restorable: {id}: {UNBUILT_DEPENDENCIES}"),
+                "{id} over {deps:?}"
             );
             err
         }
@@ -163,7 +165,6 @@ fn a_restart_owner_is_refused_over_another_inner_or_restart_state() {
 #[test]
 fn a_concat_is_refused_over_a_source_that_is_not_its_first() {
     for deps in [&["b"][..], &["x"]] {
-        let err = refused_over("c", deps);
-        assert!(err.contains("concat"), "{err}");
+        refused_over("c", deps);
     }
 }

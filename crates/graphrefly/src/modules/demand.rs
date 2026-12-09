@@ -273,10 +273,7 @@ impl GraphRestoreDescriptor for HolderRestoreDescriptor {
         // is refused (R-checkpoint@4, graphrefly:D836).
         let demand = format!("{}/demand", ctx.id);
         if ctx.deps.len() != 2 || ctx.deps[1] != demand || ctx.deps[0] == demand {
-            return Err(GraphRestoreError::new(format!(
-                "not restorable: {}: pullable: its dependencies are an input and {demand}",
-                ctx.id
-            )));
+            return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         let serve = ctx.config.and_then(|config| config.get("serve"));
         let serve_ref = serve

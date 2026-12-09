@@ -194,11 +194,7 @@ impl GraphRestoreDescriptor for HistoryRestoreDescriptor {
         // Built over one source; a checkpoint that gives it another number is refused
         // (R-checkpoint@4, graphrefly:D836).
         if ctx.deps.len() != 1 {
-            return Err(GraphRestoreError::new(format!(
-                "not restorable: {}: history: it takes 1 source, got {}",
-                ctx.id,
-                ctx.deps.len()
-            )));
+            return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         let n = ctx
             .config
