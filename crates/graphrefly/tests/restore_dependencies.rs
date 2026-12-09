@@ -253,6 +253,20 @@ fn a_source_or_a_json_map_is_refused_over_dependencies_building_it_would_not_giv
     );
 }
 
+// Codex's second re-review of 2026-12-09, item 5: a collection's snapshot is refused with the
+// shared reason, as its delta is.
+#[test]
+fn a_collection_snapshot_is_refused_over_dependencies_building_it_would_not_give() {
+    for deps in [&[][..], &["a"], &["l/delta"]] {
+        refused_in(
+            list_checkpoint(),
+            default_restore_registry(),
+            "l/snapshot",
+            deps,
+        );
+    }
+}
+
 #[test]
 fn a_holder_gives_its_serve_factory_its_own_dependencies() {
     // As the reference's make(ref, config) gives the made recipe the node's dependencies.

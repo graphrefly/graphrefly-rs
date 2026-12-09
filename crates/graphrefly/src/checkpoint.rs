@@ -522,7 +522,7 @@ impl RestoreDefineCtx<'_> {
     }
 
     /// Builds another registered recipe, for a recipe that takes one by reference
-    /// (R-checkpoint@3, graphrefly-rs:D17 (10)), as the reference's registry call
+    /// (R-checkpoint@4, graphrefly-rs:D17 (10)), as the reference's registry call
     /// `registry[ref](config, { g, id, deps, make })` does: the descriptor registered
     /// under `ref_` defines the node `self.id` over its dependencies with `config`, and
     /// its function and setup are returned. A reference the registry lacks is refused as
@@ -2077,13 +2077,8 @@ fn build_node(
             .zip(deps.iter())
             .any(|(restored, expected)| !restored.ptr_eq(expected))
     {
-        return Err(not_restorable(
-            id,
-            &format!(
-                "descriptor '{}' registered dependencies that do not match the checkpoint",
-                item.descriptor.ref_()
-            ),
-        ));
+        // R-checkpoint@4: the shared reason, as for every other node so refused.
+        return Err(unbuilt_dependencies(id));
     }
     built.insert(id.to_owned(), core.clone());
     Ok(core)
