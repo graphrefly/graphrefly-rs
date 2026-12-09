@@ -23,8 +23,8 @@ use serde_json::Value;
 
 use super::{arrays_from_json, arrays_json, core_named, data_of, recipe, terminal_msg};
 use crate::checkpoint::{
-    register_checkpoint_json_encoder, restored_opts, GraphRestoreDescriptor, GraphRestoreResult,
-    RestoreDefineCtx, RestoreNodeDefinition, RestoreNodeKind,
+    register_checkpoint_json_encoder, restored_opts, GraphRestoreDescriptor, GraphRestoreError,
+    GraphRestoreResult, RestoreDefineCtx, RestoreNodeDefinition, RestoreNodeKind,
 };
 use crate::ctx::{Ctx, DepTerminal, DepView};
 use crate::graph::{Graph, GraphNodeOpts};
@@ -346,6 +346,14 @@ impl GraphRestoreDescriptor for PausableRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+        // Built over an input and a lock state, distinct; a checkpoint that gives it others
+        // is refused (R-checkpoint@4, graphrefly:D836).
+        if ctx.deps.len() != 2 || ctx.deps[0] == ctx.deps[1] {
+            return Err(GraphRestoreError::new(format!(
+                "not restorable: {}: pausable: an input and a lock state, distinct",
+                ctx.id
+            )));
+        }
         register_encoders();
         Ok(RestoreNodeDefinition {
             factory: "pausable".to_owned(),

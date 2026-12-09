@@ -682,6 +682,14 @@ impl OperatorRestoreDescriptor {
                         "concat: its inputs are distinct nodes",
                     ));
                 }
+                // It depends on its first source, as building it gives it (R-checkpoint@4,
+                // graphrefly:D836); a saved position past it is in its private state.
+                if ctx.deps.first() != Some(&sources[0]) {
+                    return Err(not_restorable(
+                        ctx.id,
+                        "concat: it depends on the first of its sources",
+                    ));
+                }
                 crate::combinators::concat_of(sources)
             }
             "race" => crate::combinators::race(),

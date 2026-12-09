@@ -673,7 +673,13 @@ impl GraphRestoreDescriptor for OwnerRestoreDescriptor {
             .map_or(Some(RestartRetry::default()), RestartRetry::from_json)
             .ok_or_else(|| refuse("its recipe's retry policy is refused"))?;
         let n = dep_ids.len();
-        if ctx.deps.len() != n + 2 || ctx.deps[..n].iter().zip(&dep_ids).any(|(a, b)| a != b) {
+        // Then its inner and its restart state, as building it gives them (R-checkpoint@4).
+        let (inner_id, restart_id) = (format!("{}/inner", ctx.id), format!("{}/restart", ctx.id));
+        if ctx.deps.len() != n + 2
+            || ctx.deps[..n].iter().zip(&dep_ids).any(|(a, b)| a != b)
+            || ctx.deps[n] != inner_id
+            || ctx.deps[n + 1] != restart_id
+        {
             return Err(refuse("its dependencies are not its recipe's"));
         }
         let core = |id: &str| {

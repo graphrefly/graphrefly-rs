@@ -191,6 +191,15 @@ impl GraphRestoreDescriptor for HistoryRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+        // Built over one source; a checkpoint that gives it another number is refused
+        // (R-checkpoint@4, graphrefly:D836).
+        if ctx.deps.len() != 1 {
+            return Err(GraphRestoreError::new(format!(
+                "not restorable: {}: history: it takes 1 source, got {}",
+                ctx.id,
+                ctx.deps.len()
+            )));
+        }
         let n = ctx
             .config
             .and_then(|config| config.get("n"))

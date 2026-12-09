@@ -269,6 +269,15 @@ impl GraphRestoreDescriptor for HolderRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+        // Built over its input and its own demand state; a checkpoint that gives it others
+        // is refused (R-checkpoint@4, graphrefly:D836).
+        let demand = format!("{}/demand", ctx.id);
+        if ctx.deps.len() != 2 || ctx.deps[1] != demand || ctx.deps[0] == demand {
+            return Err(GraphRestoreError::new(format!(
+                "not restorable: {}: pullable: its dependencies are an input and {demand}",
+                ctx.id
+            )));
+        }
         let serve = ctx.config.and_then(|config| config.get("serve"));
         let serve_ref = serve
             .and_then(|s| s.get("ref"))

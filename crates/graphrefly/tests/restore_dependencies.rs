@@ -1,0 +1,169 @@
+//! C-61, R-checkpoint@4 (graphrefly:D836): a restore refuses a node over dependencies
+//! building it would not give it, such as a number it does not take or one twice.
+//!
+//! The built-in operators and derived were checked since graphrefly-rs:D29 (3) and D31;
+//! these are the module nodes (pause.pausable, history, demand.holder), the restart
+//! owner's inner and restart state, and a concat whose one dependency is not its first
+//! source. Each node's saved dependencies are edited, one edit per restore, as a
+//! checkpoint edited by hand would have them.
+
+use std::rc::Rc;
+
+use graphrefly::checkpoint::{
+    restored_opts, GraphRestoreDescriptor, GraphRestoreEntry, GraphRestoreRegistry,
+    GraphRestoreResult, OperatorRestoreDescriptor, RestoreDefineCtx, RestoreNodeDefinition,
+    RestoreNodeKind, StateRestoreDescriptor,
+};
+use graphrefly::modules::demand::HolderRestoreDescriptor;
+use graphrefly::modules::history::HistoryRestoreDescriptor;
+use graphrefly::modules::pause::PausableRestoreDescriptor;
+use graphrefly::modules::restart::OwnerRestoreDescriptor;
+use graphrefly::{
+    concat, history, pausable, pullable, restartable, restore_graph, Ctx, GraphCheckpoint,
+    GraphNodeOpts, HistoryOpts, PausableOpts, PullableOpts, RestartableOpts, RestoreGraphOptions,
+};
+use serde_json::{json, Value};
+
+/// The page a holder serves, restored from its recipe; it serves nothing.
+struct Serve;
+
+impl GraphRestoreDescriptor for Serve {
+    fn ref_(&self) -> &str {
+        "serve"
+    }
+
+    fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+        Ok(RestoreNodeDefinition {
+            factory: "serve".to_owned(),
+            kind: RestoreNodeKind::NodeJson(Rc::new(|_ctx: &Ctx| {})),
+            opts: restored_opts(ctx.checkpoint)?,
+        })
+    }
+}
+
+fn registry() -> GraphRestoreRegistry {
+    GraphRestoreRegistry::new([
+        GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("concat")),
+        GraphRestoreEntry::descriptor(PausableRestoreDescriptor),
+        GraphRestoreEntry::descriptor(HistoryRestoreDescriptor),
+        GraphRestoreEntry::descriptor(HolderRestoreDescriptor),
+        GraphRestoreEntry::descriptor(OwnerRestoreDescriptor),
+        GraphRestoreEntry::descriptor(Serve),
+    ])
+}
+
+/// States a, b and x; a concat c over a then b, a pausable p, a history h and a holder q
+/// over a, and a restartable r over a; all cold.
+fn checkpoint() -> GraphCheckpoint {
+    let g = graphrefly::graph();
+    let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+    let b = g.state_opts(json!(2), GraphNodeOpts::named("b"));
+    g.state_opts(json!(9), GraphNodeOpts::named("x"));
+    g.init_node(
+        concat::<Value>(),
+        vec![a.erased(), b.erased()],
+        GraphNodeOpts::named("c"),
+    );
+    pausable(&g, &a, PausableOpts::named("p"));
+    history(
+        &g,
+        &a,
+        3,
+        HistoryOpts {
+            name: Some("h".into()),
+        },
+    );
+    let _q = pullable::<Value, Value>(
+        &g,
+        &a,
+        |_ctx, _p| {},
+        PullableOpts {
+            name: Some("q".into()),
+            recipe: Some(json!({ "ref": "serve" })),
+        },
+    );
+    let mut owner = RestartableOpts::new(vec![a.erased()], |_ctx: &Ctx| {});
+    owner.recipe = Some(json!({ "ref": "serve" }));
+    owner.name = Some("r".into());
+    restartable::<Value>(&g, owner);
+    g.checkpoint().expect("the nodes are captured")
+}
+
+fn restored(cp: GraphCheckpoint) -> Result<graphrefly::Graph, String> {
+    restore_graph(cp, RestoreGraphOptions::new(registry())).map_err(|err| err.to_string())
+}
+
+/// The refusal of a restore whose checkpoint gives the node `id` the dependencies `deps`.
+fn refused_over(id: &str, deps: &[&str]) -> String {
+    let mut cp = checkpoint();
+    let node = cp
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == id)
+        .expect("the node is captured");
+    node.deps = deps.iter().map(|&dep| dep.to_owned()).collect();
+    match restored(cp) {
+        Ok(_) => panic!("{id} over {deps:?} is refused"),
+        Err(err) => {
+            assert!(
+                err.starts_with(&format!("not restorable: {id}: ")),
+                "{id} over {deps:?}: {err}"
+            );
+            err
+        }
+    }
+}
+
+#[test]
+fn unedited_the_checkpoint_restores() {
+    restored(checkpoint()).expect("restores");
+}
+
+#[test]
+fn a_pausable_is_refused_over_anything_but_an_input_and_a_lock_state() {
+    for deps in [
+        &[][..],
+        &["a"],
+        &["a", "a"],
+        &["p/locks", "p/locks"],
+        &["a", "p/locks", "b"],
+    ] {
+        refused_over("p", deps);
+    }
+}
+
+#[test]
+fn a_history_is_refused_over_anything_but_one_source() {
+    for deps in [&[][..], &["a", "b"], &["a", "a"]] {
+        refused_over("h", deps);
+    }
+}
+
+#[test]
+fn a_holder_is_refused_over_anything_but_an_input_and_its_own_demand_state() {
+    for deps in [
+        &[][..],
+        &["a"],
+        &["a", "a"],
+        &["a", "b"],
+        &["q/demand", "q/demand"],
+    ] {
+        refused_over("q", deps);
+    }
+}
+
+#[test]
+fn a_restart_owner_is_refused_over_another_inner_or_restart_state() {
+    refused_over("r", &["a", "x", "r/restart"]);
+    refused_over("r", &["a", "r/inner", "x"]);
+    refused_over("r", &["a", "r/restart", "r/inner"]);
+}
+
+#[test]
+fn a_concat_is_refused_over_a_source_that_is_not_its_first() {
+    for deps in [&["b"][..], &["x"]] {
+        let err = refused_over("c", deps);
+        assert!(err.contains("concat"), "{err}");
+    }
+}
