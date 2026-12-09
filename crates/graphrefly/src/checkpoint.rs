@@ -523,10 +523,11 @@ impl RestoreDefineCtx<'_> {
 
     /// Builds another registered recipe, for a recipe that takes one by reference
     /// (R-checkpoint@3, graphrefly-rs:D17 (10)), as the reference's registry call
-    /// `registry[ref](config, { g, id, make })` does: the descriptor registered under
-    /// `ref_` defines the node `self.id` with `config`, and its function and setup are
-    /// returned. A reference the registry lacks is refused as `missing recipe <ref>`; one
-    /// that builds a state or a custom node gives no function and is refused.
+    /// `registry[ref](config, { g, id, deps, make })` does: the descriptor registered
+    /// under `ref_` defines the node `self.id` over its dependencies with `config`, and
+    /// its function and setup are returned. A reference the registry lacks is refused as
+    /// `missing recipe <ref>`; one that builds a state or a custom node gives no function
+    /// and is refused.
     pub fn make(
         &self,
         ref_: &str,
@@ -536,11 +537,11 @@ impl RestoreDefineCtx<'_> {
             .registry
             .descriptor(ref_)
             .ok_or_else(|| not_restorable(self.id, &format!("missing recipe {ref_}")))?;
-        // As the reference's make(ref, config): the made recipe gets the graph, the id
-        // and make, not the holder's dependencies.
+        // As the reference's make(ref, config): the made recipe gets the graph, the id,
+        // the node's own dependencies and make.
         let definition = descriptor.define(RestoreDefineCtx {
             id: self.id,
-            deps: &[],
+            deps: self.deps,
             config,
             checkpoint: self.checkpoint,
             graph: self.graph,

@@ -8,6 +8,7 @@
 //! source, a state, a source and a JSON map. Each node's saved dependencies are edited,
 //! one edit per restore, as a checkpoint edited by hand would have them.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use graphrefly::checkpoint::{
@@ -28,6 +29,11 @@ use graphrefly::{
 };
 use serde_json::{json, Value};
 
+thread_local! {
+    /// The dependencies each `serve` factory was given, by the id of the node it built.
+    static SERVED: RefCell<Vec<(String, Vec<String>)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// The page a holder serves, restored from its recipe; it serves nothing.
 struct Serve;
 
@@ -37,6 +43,11 @@ impl GraphRestoreDescriptor for Serve {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+        SERVED.with(|served| {
+            served
+                .borrow_mut()
+                .push((ctx.id.to_owned(), ctx.deps.to_vec()));
+        });
         Ok(RestoreNodeDefinition {
             factory: "serve".to_owned(),
             kind: RestoreNodeKind::NodeJson(Rc::new(|_ctx: &Ctx| {})),
@@ -239,6 +250,19 @@ fn a_source_or_a_json_map_is_refused_over_dependencies_building_it_would_not_giv
         default_restore_registry(),
         "l/delta",
         &["a"],
+    );
+}
+
+#[test]
+fn a_holder_gives_its_serve_factory_its_own_dependencies() {
+    // As the reference's make(ref, config) gives the made recipe the node's dependencies.
+    SERVED.with(|served| served.borrow_mut().clear());
+    restored(checkpoint()).expect("restores");
+    let served = SERVED.with(|served| served.borrow().clone());
+    let q: Vec<_> = served.iter().filter(|(id, _)| id == "q").collect();
+    assert_eq!(
+        q,
+        [&("q".to_owned(), vec!["a".to_owned(), "q/demand".to_owned()])]
     );
 }
 
