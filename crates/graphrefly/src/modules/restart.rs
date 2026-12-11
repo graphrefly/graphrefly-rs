@@ -673,12 +673,15 @@ impl GraphRestoreDescriptor for OwnerRestoreDescriptor {
             .map_or(Some(RestartRetry::default()), RestartRetry::from_json)
             .ok_or_else(|| refuse("its recipe's retry policy is refused"))?;
         let n = dep_ids.len();
-        // Then its inner and its restart state, as building it gives them (R-checkpoint@4).
+        // Then its inner and its restart state, as building it gives them (R-checkpoint@4);
+        // the restart state a plain state (R-restart@3), which a restore builds first.
         let (inner_id, restart_id) = (format!("{}/inner", ctx.id), format!("{}/restart", ctx.id));
+        let is_state = |id: &str| ctx.graph.find(id).is_some_and(|n| n.core().is_state());
         if ctx.deps.len() != n + 2
             || ctx.deps[..n].iter().zip(&dep_ids).any(|(a, b)| a != b)
             || ctx.deps[n] != inner_id
             || ctx.deps[n + 1] != restart_id
+            || !is_state(&restart_id)
         {
             return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }

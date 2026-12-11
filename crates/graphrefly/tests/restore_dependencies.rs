@@ -313,3 +313,42 @@ fn a_concat_is_refused_over_a_source_that_is_not_its_first() {
         refused_over("c", deps);
     }
 }
+
+/// The refusal of a restore whose checkpoint gives the control node `control` the record
+/// of the history h, with `control`'s own id and name, as a checkpoint edited by hand
+/// would.
+fn refused_with_a_history_as(control: &str, owner: &str) -> String {
+    let mut cp = checkpoint();
+    let mut record = cp
+        .nodes
+        .iter()
+        .find(|n| n.id == "h")
+        .expect("h is captured")
+        .clone();
+    let slot = cp
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == control)
+        .expect("the control node is captured");
+    record.id = slot.id.clone();
+    record.name = slot.name.clone();
+    *slot = record;
+    let err = restored(cp).err().expect("refused");
+    assert_eq!(
+        err,
+        format!("not restorable: {owner}: {UNBUILT_DEPENDENCIES}")
+    );
+    err
+}
+
+#[test]
+fn a_holder_is_refused_when_its_demand_node_is_not_a_state() {
+    // R-demand@1: its demand is a writable state; else pullable_of would panic.
+    refused_with_a_history_as("q/demand", "q");
+}
+
+#[test]
+fn a_restart_owner_is_refused_when_its_restart_node_is_not_a_state() {
+    // R-restart@3: its restart is a writable state; else restartable_of would panic.
+    refused_with_a_history_as("r/restart", "r");
+}

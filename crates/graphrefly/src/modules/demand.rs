@@ -333,10 +333,12 @@ impl GraphRestoreDescriptor for HolderRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
-        // Built over its input and its own demand state; a checkpoint that gives it others
-        // is refused (R-checkpoint@4, graphrefly:D836).
+        // Built over its input and its own demand state, a plain state (R-demand@1), which a
+        // restore builds before the holder; a checkpoint that gives it others is refused
+        // (R-checkpoint@4, graphrefly:D836).
         let demand = format!("{}/demand", ctx.id);
-        if ctx.deps.len() != 2 || ctx.deps[1] != demand || ctx.deps[0] == demand {
+        let is_state = ctx.graph.find(&demand).is_some_and(|n| n.core().is_state());
+        if ctx.deps.len() != 2 || ctx.deps[1] != demand || ctx.deps[0] == demand || !is_state {
             return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         let serve = ctx.config.and_then(|config| config.get("serve"));
