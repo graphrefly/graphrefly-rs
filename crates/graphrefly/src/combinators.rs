@@ -244,14 +244,15 @@ pub fn concat<T: Clone + 'static>() -> Operator<T> {
 }
 
 /// A concat over the sources named by their graph ids, as a restore builds it from the
-/// recipe of [`concat()`]: given its current source as its one dependency, it finds the
+/// recipe of [`concat()`]: given its first source as its one dependency, it finds the
 /// next source by id when it moves on.
 ///
 /// Contract: O-concat@1.
 ///
 /// # Panics
 ///
-/// Panics when `sources` is empty or names a node twice.
+/// Panics when `sources` is empty or names a node twice, and when it is built over a
+/// node that is not its first source.
 pub fn concat_of<T: Clone + 'static>(sources: Vec<String>) -> Operator<T> {
     assert!(!sources.is_empty(), "concat: a list of at least one source");
     for (i, id) in sources.iter().enumerate() {
@@ -260,9 +261,23 @@ pub fn concat_of<T: Clone + 'static>(sources: Vec<String>) -> Operator<T> {
             "concat: its inputs are distinct nodes"
         );
     }
-    concat_op::<T>(concat_body::<T>(sources.clone().into()))
+    let first = sources[0].clone();
+    let body = concat_body::<T>(sources.clone().into());
+    concat_op::<T>(body.clone())
         .with_arity(1)
         .with_recipe("concat", Some(json!({ "sources": sources })))
+        .with_declare(move |inputs: &[Core]| {
+            // Built over its first source, as `concat` declares it (R-checkpoint@4).
+            assert!(
+                inputs[0].graph_id() == first,
+                "concat: it is built over its first source, {first}"
+            );
+            Declared {
+                deps: inputs.to_vec(),
+                body: body.clone(),
+                recipe: None,
+            }
+        })
 }
 
 /// race: select the first input, in declared order, to deliver DATA or a terminal,
@@ -665,6 +680,29 @@ mod tests {
             );
         }));
         assert!(g.describe().len() == 1, "nothing refused was registered");
+    }
+
+    /// O-concat@1: a concat of its sources by id depends on the first, refused when it is
+    /// built over another, not when it is activated or restored (R-checkpoint@4).
+    #[test]
+    fn a_concat_of_built_over_a_source_that_is_not_its_first_is_refused() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let g = crate::graph();
+        let a = g.state_opts(json!(1), named("a"));
+        let b = g.state_opts(json!(2), named("b"));
+        let sources = || vec!["a".to_owned(), "b".to_owned()];
+        let built = catch_unwind(AssertUnwindSafe(|| {
+            g.init_node(concat_of::<Value>(sources()), vec![b.erased()], named("c"));
+        }));
+        assert!(built.is_err(), "c over b is refused when it is built");
+        assert!(g.describe().len() == 2, "nothing refused was registered");
+        g.init_node(concat_of::<Value>(sources()), vec![a.erased()], named("c"));
+        let checkpoint = g.checkpoint().expect("captured");
+        restore_graph(
+            checkpoint,
+            RestoreGraphOptions::new(default_restore_registry()),
+        )
+        .expect("c over a restores");
     }
 
     /// O-race@1: once race has selected an input it depends on that one alone, so a
