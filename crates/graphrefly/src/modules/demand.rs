@@ -259,7 +259,7 @@ pub fn pullable_of<O: 'static>(g: &Graph, name: &str) -> Pullable<O> {
     Pullable { node, demand }
 }
 
-/// Restores a demand holder (`demand.holder`, R-demand@1, R-checkpoint@3): its config's
+/// Restores a demand holder (`demand.holder`, R-demand@1, R-checkpoint@4): its config's
 /// `serve` recipe is built by the registry through [`RestoreDefineCtx::make`]
 /// (graphrefly-rs:D17 (10)), and the service is that function, reading the params from
 /// `dep(1)`.
