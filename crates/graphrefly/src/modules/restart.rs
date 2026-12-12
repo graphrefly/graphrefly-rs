@@ -232,7 +232,7 @@ fn renew(inner: &Core) {
         return;
     };
     let definition = Node::<()>::from_core(inner.clone()).definition();
-    let Some(function) = definition.function else {
+    let Some(function) = inner.knode().d.borrow().fn_.clone() else {
         return;
     };
     let key = inner.identity_key();

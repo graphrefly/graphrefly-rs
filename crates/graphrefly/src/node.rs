@@ -11,8 +11,7 @@ use std::rc::Rc;
 use crate::ctx::{Ctx, DepTerminal};
 use crate::environment::EnvironmentDrivers;
 pub use crate::kernel::NodeFn;
-use crate::kernel::{Kernel, Kind, Lifetime, Make, Msg, Seed, WriteFn};
-use crate::modules::pause::{is_pausable_fn, mark_pausable_fn};
+use crate::kernel::{Kernel, Kind, Lifetime, Make, Msg, NodeBody, Seed, WriteFn};
 use crate::protocol::{AnyValue, ErrorPayload, Message, Wave};
 
 /// A node's cache status (R-node): no retained value, a pending mark it received or
@@ -324,7 +323,7 @@ impl Core {
         self.k.upgrade()
     }
 
-    fn knode(&self) -> Rc<crate::kernel::KNode> {
+    pub(crate) fn knode(&self) -> Rc<crate::kernel::KNode> {
         self.kernel().node(self.idx)
     }
 
@@ -594,18 +593,21 @@ impl Core {
     }
 
     /// Replaces the node's function with `wrap` of it (a restore wraps a restored
-    /// node's function, R-checkpoint). What wraps a pausable's function is still known as one.
+    /// node's function, R-checkpoint); the function its definition was given stays.
     pub(crate) fn wrap_fn(&self, wrap: impl FnOnce(NodeFn) -> NodeFn) {
         let n = self.knode();
         let current = n.d.borrow().fn_.clone();
-        if let Some(current) = current {
-            let pausable = is_pausable_fn(&current);
-            let wrapped = wrap(current);
-            if pausable {
-                mark_pausable_fn(&wrapped);
-            }
-            n.d.borrow_mut().fn_ = Some(wrapped);
+        if let Some(NodeBody { given, run }) = current {
+            let run = wrap(run);
+            n.d.borrow_mut().fn_ = Some(NodeBody { given, run });
         }
+    }
+
+    /// Whether the current instance was given `f` itself as its function.
+    pub(crate) fn is_given(&self, f: &NodeFn) -> bool {
+        let n = self.knode();
+        let d = n.d.borrow();
+        d.fn_.as_ref().is_some_and(|fn_| Rc::ptr_eq(&fn_.given, f))
     }
 
     pub(crate) fn is_quiet(&self) -> bool {
@@ -796,7 +798,7 @@ impl<T: 'static> Node<T> {
         self.core.kernel().replace(
             self.core.idx,
             deps,
-            Rc::new(f),
+            NodeBody::new(Rc::new(f)),
             opts.setup,
             opts.recipe,
             Box::new(move || crate::checkpoint::unregister_backend_state_contributor_key(key)),
@@ -814,7 +816,7 @@ impl<T: 'static> Node<T> {
                 .iter()
                 .map(|&i| self.core.kernel().core(i))
                 .collect(),
-            function: d.fn_.clone(),
+            function: d.fn_.as_ref().map(|fn_| fn_.run.clone()),
             setup: d.setup.clone(),
             recipe: d.recipe.clone(),
             complete: d.complete,

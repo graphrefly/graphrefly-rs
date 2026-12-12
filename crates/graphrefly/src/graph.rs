@@ -534,8 +534,18 @@ impl Graph {
         opts: GraphNodeOpts,
         initial: Option<T>,
     ) -> Node<T> {
+        self.node_with_fn(deps, Rc::new(f), opts, initial)
+    }
+
+    /// A computed node given `f` itself as its function.
+    pub(crate) fn node_with_fn<T: 'static>(
+        &self,
+        deps: Vec<Core>,
+        f: NodeFn,
+        opts: GraphNodeOpts,
+        initial: Option<T>,
+    ) -> Node<T> {
         self.assert_graph_local_deps(&deps, opts.name.as_deref().unwrap_or("node"));
-        let f: NodeFn = Rc::new(f);
         self.add("node", opts, move |kernel, id, node, seed| {
             kernel.node(Some(id), deps, node, f, initial, seed)
         })

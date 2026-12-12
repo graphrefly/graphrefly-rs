@@ -115,13 +115,30 @@ pub(crate) struct Make {
     pub(crate) seed: Option<Seed>,
 }
 
+/// A computed node's function: as its definition was given it (the reference's `realFn`),
+/// and as it runs, which a restore or a profile wraps round it.
+#[derive(Clone)]
+pub(crate) struct NodeBody {
+    pub(crate) given: NodeFn,
+    pub(crate) run: NodeFn,
+}
+
+impl NodeBody {
+    pub(crate) fn new(f: NodeFn) -> Self {
+        Self {
+            given: f.clone(),
+            run: f,
+        }
+    }
+}
+
 pub(crate) struct NodeData {
     pub(crate) deps: Vec<usize>,
     /// The definition's dependencies (F7); `deps` is the current lifetime's.
     pub(crate) declared: Vec<usize>,
     /// The first lifetime's, from a restore, by id.
     seed_deps: Option<Vec<String>>,
-    pub(crate) fn_: Option<NodeFn>,
+    pub(crate) fn_: Option<NodeBody>,
     pub(crate) setup: Option<Setup>,
     pub(crate) recipe: Option<serde_json::Value>,
     pub(crate) factory: Option<String>,
@@ -501,7 +518,7 @@ impl Kernel {
                 declared: deps.clone(),
                 deps,
                 seed_deps: seed_dep_ids,
-                fn_: make.fn_,
+                fn_: make.fn_.map(NodeBody::new),
                 setup: make.setup,
                 recipe: make.recipe,
                 factory: make.factory,
@@ -1063,7 +1080,7 @@ impl Kernel {
                     *lifetime.cleanup.borrow_mut() = Some(cleanup);
                 }
             }
-            if let Some(f) = fn_ {
+            if let Some(NodeBody { run: f, .. }) = fn_ {
                 f(&ctx);
             }
         });
@@ -1467,7 +1484,7 @@ impl Kernel {
         &self,
         idx: usize,
         deps: Vec<usize>,
-        fn_: NodeFn,
+        fn_: NodeBody,
         setup: Option<Setup>,
         recipe: Option<serde_json::Value>,
     ) {
@@ -1492,7 +1509,7 @@ impl Kernel {
         &self,
         idx: usize,
         deps: Vec<usize>,
-        fn_: NodeFn,
+        fn_: NodeBody,
         setup: Option<Setup>,
         recipe: Option<serde_json::Value>,
         old: Option<Rc<Lifetime>>,
@@ -1779,7 +1796,7 @@ impl Kernel {
         &self,
         idx: usize,
         deps: Vec<usize>,
-        fn_: NodeFn,
+        fn_: NodeBody,
         setup: Option<Setup>,
         recipe: Option<serde_json::Value>,
         on_run: Box<dyn FnOnce()>,
@@ -2360,7 +2377,7 @@ mod tests {
             g.0.replace(
                 y.erased().idx,
                 vec![y.erased().idx],
-                Rc::new(plus_one),
+                super::NodeBody::new(Rc::new(plus_one)),
                 None,
                 None,
                 on_run(&ran),
@@ -2371,7 +2388,7 @@ mod tests {
             g.0.replace(
                 y.erased().idx,
                 vec![x.erased().idx],
-                Rc::new(plus_one),
+                super::NodeBody::new(Rc::new(plus_one)),
                 None,
                 None,
                 on_run(&ran),
@@ -2381,7 +2398,7 @@ mod tests {
         g.0.replace(
             y.erased().idx,
             vec![a.erased().idx],
-            Rc::new(plus_one),
+            super::NodeBody::new(Rc::new(plus_one)),
             None,
             None,
             on_run(&ran),

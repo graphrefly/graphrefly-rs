@@ -22,10 +22,11 @@ use graphrefly::modules::history::HistoryRestoreDescriptor;
 use graphrefly::modules::pause::PausableRestoreDescriptor;
 use graphrefly::modules::restart::OwnerRestoreDescriptor;
 use graphrefly::{
-    concat, default_restore_registry, history, never, pausable, pausable_of, pause, pause_locks,
-    pullable, reactive_list, restartable, restartable_of, restore_graph, retry, AnyValue, Ctx,
-    Graph, GraphCheckpoint, GraphNodeOpts, HistoryOpts, Message, PausableOpts, PullableOpts,
-    ReactiveListOptions, RestartableOpts, RestoreFactoryMeta, RestoreGraphOptions, RetryOpts,
+    concat, default_restore_registry, distinct_until_changed, history, never, pausable,
+    pausable_of, pause, pause_locks, pullable, reactive_list, restartable, restartable_of,
+    restore_graph, retry, AnyValue, Ctx, Graph, GraphCheckpoint, GraphNodeOpts, HistoryOpts,
+    Message, Operator, PausableOpts, PullableOpts, ReactiveListOptions, ReplaceOpts,
+    RestartableOpts, RestoreFactoryMeta, RestoreGraphOptions, RetryOpts,
 };
 use serde_json::{json, Value};
 
@@ -525,9 +526,11 @@ fn pausable_of_is_refused_over_one_state_twice_and_over_a_computed_lock() {
             name: Some("c".into()),
         },
     );
-    // `pause` builds over one node twice in this package today.
+    // `pause` is not built over one node twice (O-common@2); another operator with its function is.
+    let mut same_function = Operator::<Value>::new("sameFunction", |_: &Ctx| {});
+    same_function.body = pause::<Value>().body;
     let twice = vec![b.erased(), b.erased()];
-    g.init_node(pause::<Value>(), twice, GraphNodeOpts::named("twice"));
+    g.init_node(same_function, twice, GraphNodeOpts::named("twice"));
     g.init_node(
         pause::<Value>(),
         vec![b.erased(), c.erased()],
@@ -550,4 +553,212 @@ fn a_restarted_pausable_inner_keeps_its_handle() {
     assert_eq!(paused(&g, "r/inner", "own/locks"), Ok(json!(["one"])));
     r.restart();
     assert_eq!(paused(&g, "r/inner", "own/locks"), Ok(json!(["one"])));
+}
+
+// Codex's fifth re-review, 2026-12-12, F4: whether a node is a pausable goes with the function
+// its definition was given, so a function put in its place, even before `pausable` returns, is none.
+
+#[test]
+fn a_pausable_replaced_as_it_is_registered_gives_no_handle_and_writes_nothing() {
+    for operator in [false, true] {
+        for by in ["its registration", "a later call"] {
+            let g = graphrefly::graph();
+            let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+            let b = g.state_opts(json!(["user"]), GraphNodeOpts::named("b"));
+            let own = pause_locks(&g, "own");
+            let replace = {
+                let (a, b) = (a.clone(), b.clone());
+                move |g: &Graph| {
+                    // Before the replace it is a pausable, with its handle.
+                    assert_eq!(paused(g, "p", "own/locks"), Ok(json!(["one"])));
+                    g.find("p").expect("registered").as_node::<Value>().replace(
+                        vec![a.erased(), b.erased()],
+                        |_: &Ctx| {},
+                        ReplaceOpts::default(),
+                    );
+                }
+            };
+            let seen = Rc::new(std::cell::Cell::new(0));
+            let (events, count, in_event) = (g.clone(), seen.clone(), replace.clone());
+            let _stop = graphrefly::topology::observe(&g).subscribe(move |event| {
+                if event.kind == graphrefly::TopologyEventKind::NodeRegistered
+                    && event.path == "p"
+                    && by == "its registration"
+                {
+                    count.set(count.get() + 1);
+                    in_event(&events);
+                }
+            });
+            if operator {
+                let inputs = vec![a.erased(), own.locks.erased()];
+                g.init_node(pause::<Value>(), inputs, GraphNodeOpts::named("p"));
+            } else {
+                let mut opts = PausableOpts::named("p");
+                opts.locks = Some(own);
+                pausable(&g, &a, opts);
+            }
+            if by == "a later call" {
+                replace(&g);
+            } else {
+                assert_eq!(seen.get(), 1);
+            }
+            assert_eq!(
+                paused(&g, "p", "b"),
+                Err(json!(["user"])),
+                "{operator}, {by}"
+            );
+        }
+    }
+}
+
+// F6: `pause` takes any lock list it can read (OT-183, OT-185), so it is restored over any two
+// nodes; only a pausable's lock state, which it writes, is a state.
+
+/// A lock list computed from the state `raw`: `distinct_until_changed`, or the last one of `history`.
+fn computed_locks(g: &Graph, raw: &graphrefly::State<Value>, by: &str) -> graphrefly::Core {
+    let named = GraphNodeOpts::named("l");
+    if by == "history" {
+        let opts = HistoryOpts {
+            name: Some("l".into()),
+        };
+        return history(g, raw, 1, opts).erased();
+    }
+    g.init_node(
+        distinct_until_changed::<Value>(None),
+        vec![raw.erased()],
+        named,
+    )
+    .erased()
+}
+
+#[test]
+fn a_pause_over_a_computed_lock_list_is_restored_and_goes_on_cold_and_live() {
+    for by in ["distinctUntilChanged", "history"] {
+        for live in [false, true] {
+            let g = graphrefly::graph();
+            let raw = g.state_opts(json!(["A"]), GraphNodeOpts::named("raw"));
+            let locks = computed_locks(&g, &raw, by);
+            let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+            let inputs = vec![a.erased(), locks];
+            g.init_node(pause::<Value>(), inputs, GraphNodeOpts::named("gate"));
+            over_restores(g, default_restore_registry, live, &["gate"], |g, times| {
+                let state = |id: &str| g.find(id).expect("built").as_state::<Value>().unwrap();
+                let got = Rc::new(RefCell::new(Vec::new()));
+                let sink = got.clone();
+                let stop = g
+                    .find("gate")
+                    .unwrap()
+                    .as_node::<Value>()
+                    .subscribe(move |msgs| {
+                        sink.borrow_mut()
+                            .extend(msgs.iter().filter_map(|m| match m {
+                                Message::Data(v) => v.downcast_ref::<Value>().cloned(),
+                                _ => None,
+                            }));
+                    });
+                // What a live one had sent before its locks were taken again is retained.
+                got.borrow_mut().clear();
+                // `history` gives a list of lists, which holds a lock whatever is in it.
+                state("a").set(json!(2));
+                assert_eq!(*got.borrow(), Vec::<Value>::new(), "{by}, {live}, {times}");
+                if by != "history" {
+                    state("raw").set(json!([]));
+                    assert_eq!(got.borrow().last(), Some(&json!(2)), "{live}, {times}");
+                    state("raw").set(json!(["A"]));
+                }
+                stop();
+            });
+        }
+    }
+}
+
+/// A pause `gate` over the state `a` and a lock list, computed or a state, as a checkpoint holds it.
+fn gate(computed: bool, live: bool) -> GraphCheckpoint {
+    let g = graphrefly::graph();
+    let raw = g.state_opts(json!(["A"]), GraphNodeOpts::named("raw"));
+    let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+    let locks = computed_locks(&g, &raw, "distinctUntilChanged");
+    let locks = if computed { locks } else { raw.erased() };
+    let inputs = vec![a.erased(), locks];
+    g.init_node(pause::<Value>(), inputs, GraphNodeOpts::named("gate"));
+    let node = g.find("gate").unwrap().as_node::<Value>();
+    let _stop = live.then(|| node.subscribe(|_| {}));
+    g.checkpoint().expect("captured")
+}
+
+/// `cp` with the record of `gate` edited.
+fn edited_gate(cp: &GraphCheckpoint, edit: impl Fn(&mut Value)) -> GraphCheckpoint {
+    let mut json = serde_json::to_value(cp).expect("a checkpoint is JSON");
+    let nodes = json["nodes"].as_array_mut().expect("its nodes");
+    edit(nodes.iter_mut().find(|n| n["id"] == "gate").expect("gate"));
+    serde_json::from_value(json).expect("still a checkpoint")
+}
+
+#[test]
+fn a_pause_is_refused_over_dependencies_building_it_would_not_give() {
+    let cp = gate(true, false);
+    let restore = |cp| restore_graph(cp, RestoreGraphOptions::new(default_restore_registry()));
+    assert!(restore(cp.clone()).is_ok());
+    for deps in [
+        json!([]),
+        json!(["a"]),
+        json!(["a", "a"]),
+        json!(["a", "l", "raw"]),
+    ] {
+        let error = restore(edited_gate(&cp, |n| n["deps"] = deps.clone())).err();
+        let error = error.unwrap_or_else(|| panic!("restored over {deps}"));
+        assert_eq!(
+            error.to_string(),
+            format!("not restorable: gate: {UNBUILT_DEPENDENCIES}"),
+            "{deps}"
+        );
+    }
+}
+
+#[test]
+fn a_pause_saved_with_a_pausables_recipe_is_restored_over_a_state_and_refused_over_a_computed_list()
+{
+    for computed in [false, true] {
+        let old = edited_gate(&gate(computed, true), |n| {
+            let recipe = serde_json::to_string(&n["factory"]).unwrap();
+            assert!(recipe.contains("\"pause\""), "{recipe}");
+            n["factory"] =
+                serde_json::from_str(&recipe.replace("\"pause\"", "\"pause.pausable\"")).unwrap();
+        });
+        let restored = restore_graph(old, RestoreGraphOptions::new(default_restore_registry()));
+        if computed {
+            assert_eq!(
+                restored.err().expect("refused").to_string(),
+                format!("not restorable: gate: {UNBUILT_DEPENDENCIES}")
+            );
+        } else {
+            let g = restored.expect("restores");
+            let handle = pausable_of::<Value>(&g, "gate");
+            let _stop = handle.node.subscribe(|_| {});
+            assert_eq!(handle.node.cache(), None);
+            handle.resume("A");
+            assert_eq!(handle.node.cache(), Some(json!(1)));
+        }
+    }
+}
+
+#[test]
+fn a_retried_pause_over_a_computed_lock_list_is_restored() {
+    let g = graphrefly::graph();
+    let raw = g.state_opts(json!(["A"]), GraphNodeOpts::named("raw"));
+    let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
+    let locks = computed_locks(&g, &raw, "distinctUntilChanged");
+    let mut opts = RetryOpts::new(pause::<Value>(), vec![a.erased(), locks]);
+    opts.name = Some("r".into());
+    let r = retry(&g, opts);
+    let _stop = r.node.subscribe(|_| {});
+    let cp = g.checkpoint().expect("captured");
+    let restored =
+        restore_graph(cp, RestoreGraphOptions::new(default_restore_registry())).expect("restores");
+    let node = restored.find("r").unwrap().as_node::<Value>();
+    let _stop = node.subscribe(|_| {});
+    let raw = restored.find("raw").unwrap().as_state::<Value>().unwrap();
+    assert_eq!(node.cache(), None);
+    raw.set(json!([]));
+    assert_eq!(node.cache(), Some(json!(1)));
 }

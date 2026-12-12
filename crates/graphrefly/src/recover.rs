@@ -350,19 +350,21 @@ pub fn repeat<T: 'static>(g: &Graph, opts: RepeatOpts<T>) -> Restartable<T> {
 /// array of that run, after its DATA, paused alone, what was held dropped. The lock
 /// state's COMPLETE alone does not end it; its ERROR does. What was held is private
 /// state a checkpoint saves; a restored pause whose source no longer holds a value
-/// discards it. It carries the recipe `pause.pausable`, which the default restore
-/// registry holds.
+/// discards it. It carries the recipe `pause`, which the default restore registry holds;
+/// a checkpoint saved when it carried a [`pausable`](crate::pausable())'s, `pause.pausable`,
+/// is restored as one, over a lock state that is a state.
 #[must_use]
 pub fn pause<T: 'static>() -> Operator<T> {
     crate::modules::pause::register_encoders();
-    let op = Operator::fixed(
+    let mut op = Operator::fixed(
         "pause",
         2,
-        crate::modules::pause::pausable_node_opts(),
-        crate::modules::pause::pausable_fn,
+        crate::modules::pause::pausable_policies(),
+        |_: &Ctx| {},
     );
-    crate::modules::pause::mark_pausable_fn(&op.body);
-    op
+    // The pausables' own function, not one that calls it, so `pausable_of` knows the node.
+    op.body = crate::modules::pause::pausable_fn();
+    op.over_distinct(2).with_recipe("pause", None)
 }
 
 // ---------------------------------------------------------------------------
@@ -990,10 +992,7 @@ mod tests {
         let t = Trace::new();
         let _k = t.sub("k", "p", &p);
         s.set(json!(2));
-        assert_eq!(
-            p.definition().recipe,
-            Some(json!({ "ref": "pause.pausable", "config": null }))
-        );
+        assert_eq!(p.definition().recipe, Some(json!({ "ref": "pause" })));
         let cp = g.checkpoint().unwrap();
         let r = restore_graph(cp, RestoreGraphOptions::new(default_restore_registry())).unwrap();
         let rp = r.find("p").unwrap().as_node::<Value>();
@@ -1014,5 +1013,17 @@ mod tests {
             g.init_node(pause::<i32>(), vec![s.erased()], GraphNodeOpts::default());
         });
         assert!(one.contains("expected 2 dependencies"), "{one}");
+        let twice = refusal(|| {
+            g.init_node(
+                pause::<i32>(),
+                vec![s.erased(), s.erased()],
+                GraphNodeOpts::default(),
+            );
+        });
+        assert!(
+            twice.contains("pause: its inputs are distinct nodes"),
+            "{twice}"
+        );
+        assert_eq!(g.describe().len(), 1, "no node is left behind");
     }
 }

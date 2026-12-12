@@ -13,11 +13,9 @@
 //! the locks after its wave are none, and then what was held goes out first. The held
 //! arrays are the node's private state, saved by a checkpoint.
 
-use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::rc::{Rc, Weak};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 
@@ -25,8 +23,8 @@ use serde_json::Value;
 
 use super::{arrays_from_json, arrays_json, core_named, data_of, recipe, terminal_msg};
 use crate::checkpoint::{
-    register_checkpoint_json_encoder, restored_opts, GraphRestoreDescriptor, GraphRestoreResult,
-    RestoreDefineCtx, RestoreNodeDefinition, RestoreNodeKind,
+    register_checkpoint_json_encoder, restored_opts, value_json, GraphRestoreDescriptor,
+    GraphRestoreResult, RestoreDefineCtx, RestoreNodeDefinition, RestoreNodeKind,
 };
 use crate::ctx::{Ctx, DepTerminal, DepView};
 use crate::graph::{Graph, GraphNodeOpts};
@@ -57,23 +55,30 @@ fn held_of(ctx: &Ctx) -> Vec<Vec<AnyValue>> {
 }
 
 /// Whether a lock state, as `locks` shows it to a function, holds a lock (R-pause@2):
-/// only a non-empty list does. A lock state without a value, or whose value is no list
-/// (a JSON array or a `Vec<String>`), holds none. A source that must stop working
-/// declares the lock state as a dependency and reads it with this.
+/// only a non-empty list does. A lock state without a value, or whose value is no list,
+/// holds none. A list is a JSON array, a `Vec<String>`, or what a checkpoint saves as an
+/// array (as the list `history` sends), so a restored one reads the same. A source that
+/// must stop working declares the lock state as a dependency and reads it with this.
 #[must_use]
 pub fn is_paused(locks: &DepView<'_>) -> bool {
     if let Some(list) = locks.value::<Value>() {
         return list.as_array().is_some_and(|l| !l.is_empty());
     }
-    locks.value::<Vec<String>>().is_some_and(|l| !l.is_empty())
+    if let Some(list) = locks.value::<Vec<String>>() {
+        return !list.is_empty();
+    }
+    locks
+        .latest()
+        .and_then(|value| value_json(value.as_ref(), "locks").ok())
+        .is_some_and(|json| json.as_array().is_some_and(|l| !l.is_empty()))
 }
 
 fn errored(dep: &DepView<'_>) -> bool {
     matches!(dep.terminal(), Some(DepTerminal::Error(_)))
 }
 
-/// The pausable's function (R-pause@2; the reference's `pausableFn`).
-pub(crate) fn pausable_fn(ctx: &Ctx) {
+/// What a pausable runs (R-pause@2; the reference's `pausableFn`).
+fn pausable_run(ctx: &Ctx) {
     let input = ctx.dep(0);
     let control = ctx.dep(1);
     let mut held = held_of(ctx);
@@ -120,39 +125,24 @@ pub(crate) fn pausable_fn(ctx: &Ctx) {
     }
 }
 
-/// Functions by address; a weak reference keeps an address from being used again.
-type Listed = HashMap<*const (), Weak<dyn Fn(&Ctx)>>;
-
 thread_local! {
-    /// The functions of this thread that run [`pausable_fn`], by address: those nodes are
-    /// built with, and what a graph wraps round them (a restored first run, profiling).
-    static PAUSABLE_FNS: RefCell<Listed> = RefCell::default();
+    static PAUSABLE_FN: NodeFn = Rc::new(pausable_run);
 }
 
-/// Whether `f` is the pausable's function (the reference's `realFn(fn) === pausableFn`).
-pub(crate) fn is_pausable_fn(f: &NodeFn) -> bool {
-    PAUSABLE_FNS.with(|fns| fns.borrow().contains_key(&Rc::as_ptr(f).cast()))
-}
-
-pub(crate) fn mark_pausable_fn(f: &NodeFn) {
-    PAUSABLE_FNS.with(|fns| {
-        let mut fns = fns.borrow_mut();
-        if fns.len() == fns.capacity() {
-            fns.retain(|_, listed| listed.strong_count() > 0);
-        }
-        fns.insert(Rc::as_ptr(f).cast(), Rc::downgrade(f));
-    });
+/// The one function every pausable of this thread's graphs is given, so a node is a
+/// pausable when its definition holds it (the reference's `realFn(fn) === pausableFn`).
+pub(crate) fn pausable_fn() -> NodeFn {
+    PAUSABLE_FN.with(Rc::clone)
 }
 
 /// The pausable's policies (R-pause@2): manual COMPLETE and ERROR, so the input's
 /// terminal passes with the array it came in and the lock state's COMPLETE ends
 /// nothing; manual INVALIDATE, so the input's INVALIDATE is the function's input.
-pub(crate) fn pausable_node_opts() -> NodeOpts {
+pub(crate) fn pausable_policies() -> NodeOpts {
     NodeOpts {
         complete: Policy::Manual,
         error: Policy::Manual,
         invalidate: Policy::Manual,
-        recipe: Some(recipe(PAUSABLE_REF, Value::Null)),
         ..NodeOpts::default()
     }
 }
@@ -324,14 +314,15 @@ pub fn pausable<T: 'static>(g: &Graph, input: &Node<T>, opts: PausableOpts) -> P
         "pausable {id}: its inputs are distinct nodes"
     );
     register_encoders();
-    let node = g.node_opts::<T, _>(
+    let node = g.node_with_fn::<T>(
         vec![input.erased(), control.locks.erased()],
-        pausable_fn,
-        GraphNodeOpts::named(id).with_node(pausable_node_opts()),
+        pausable_fn(),
+        GraphNodeOpts::named(id).with_node(NodeOpts {
+            recipe: Some(recipe(PAUSABLE_REF, Value::Null)),
+            ..pausable_policies()
+        }),
+        None,
     );
-    if let Some(function) = &node.definition().function {
-        mark_pausable_fn(function);
-    }
     Pausable {
         node,
         locks: control.locks,
@@ -350,10 +341,9 @@ pub fn pausable<T: 'static>(g: &Graph, input: &Node<T>, opts: PausableOpts) -> P
 /// the pausable's function over an input and another node, a state.
 pub fn pausable_of<T: 'static>(g: &Graph, name: &str) -> Pausable<T> {
     let node = Node::<T>::from_core(core_named(g, name, "pausable_of"));
-    let definition = node.definition();
-    let deps = definition.deps;
+    let deps = node.definition().deps;
     assert!(
-        definition.function.as_ref().is_some_and(is_pausable_fn)
+        node.erased().is_given(&pausable_fn())
             && deps.len() == 2
             && !deps[0].ptr_eq(&deps[1])
             && deps[1].is_state(),
@@ -389,11 +379,9 @@ impl GraphRestoreDescriptor for PausableRestoreDescriptor {
             return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         register_encoders();
-        let function: NodeFn = Rc::new(pausable_fn);
-        mark_pausable_fn(&function);
         Ok(RestoreNodeDefinition {
             factory: "pausable".to_owned(),
-            kind: RestoreNodeKind::NodeJson(function),
+            kind: RestoreNodeKind::NodeJson(pausable_fn()),
             opts: restored_opts(ctx.checkpoint)?,
         })
     }

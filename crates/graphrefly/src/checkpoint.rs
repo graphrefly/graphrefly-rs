@@ -451,6 +451,7 @@ pub fn default_restore_registry() -> GraphRestoreRegistry {
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("pairwise")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("merge")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("valve")),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("pause")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("withLatestFrom")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("zip")),
         GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("concat")),
@@ -666,6 +667,7 @@ impl OperatorRestoreDescriptor {
             "pairwise" => crate::operators::pairwise::<Value>().retype(),
             "merge" => crate::operators::merge(),
             "valve" => crate::operators::valve(),
+            "pause" => crate::recover::pause(),
             "withLatestFrom" => crate::combinators::with_latest_from::<Value>().retype(),
             "zip" => crate::combinators::zip::<Value>().retype(),
             "concat" => {

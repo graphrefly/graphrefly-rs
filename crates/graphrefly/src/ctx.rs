@@ -100,6 +100,11 @@ impl<'a> DepView<'a> {
             .and_then(|a| a.downcast::<U>().ok())
     }
 
+    /// The dependency's latest value as it is held.
+    pub(crate) fn latest(&self) -> Option<&'a AnyValue> {
+        self.record.latest.as_ref()
+    }
+
     /// Whether the dependency holds a value.
     #[must_use]
     pub fn has(&self) -> bool {
