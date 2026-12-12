@@ -12,6 +12,7 @@ use crate::ctx::{Ctx, DepTerminal};
 use crate::environment::EnvironmentDrivers;
 pub use crate::kernel::NodeFn;
 use crate::kernel::{Kernel, Kind, Lifetime, Make, Msg, Seed, WriteFn};
+use crate::modules::pause::{is_pausable_fn, mark_pausable_fn};
 use crate::protocol::{AnyValue, ErrorPayload, Message, Wave};
 
 /// A node's cache status (R-node): no retained value, a pending mark it received or
@@ -593,12 +594,16 @@ impl Core {
     }
 
     /// Replaces the node's function with `wrap` of it (a restore wraps a restored
-    /// node's function, R-checkpoint).
+    /// node's function, R-checkpoint). What wraps a pausable's function is still known as one.
     pub(crate) fn wrap_fn(&self, wrap: impl FnOnce(NodeFn) -> NodeFn) {
         let n = self.knode();
         let current = n.d.borrow().fn_.clone();
         if let Some(current) = current {
+            let pausable = is_pausable_fn(&current);
             let wrapped = wrap(current);
+            if pausable {
+                mark_pausable_fn(&wrapped);
+            }
             n.d.borrow_mut().fn_ = Some(wrapped);
         }
     }

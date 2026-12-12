@@ -13,9 +13,11 @@
 //! the locks after its wave are none, and then what was held goes out first. The held
 //! arrays are the node's private state, saved by a checkpoint.
 
+use std::cell::RefCell;
 use std::collections::hash_map::RandomState;
+use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 
@@ -28,7 +30,7 @@ use crate::checkpoint::{
 };
 use crate::ctx::{Ctx, DepTerminal, DepView};
 use crate::graph::{Graph, GraphNodeOpts};
-use crate::node::{Node, NodeOpts, Policy, State, StateWrite};
+use crate::node::{Node, NodeFn, NodeOpts, Policy, State, StateWrite};
 use crate::protocol::{AnyValue, Message};
 
 /// The recipe reference of a pausable (R-pause@2, R-checkpoint@3).
@@ -116,6 +118,30 @@ pub(crate) fn pausable_fn(ctx: &Ctx) {
     if let (Some(end), None) = (end, last) {
         ctx.down(vec![end]);
     }
+}
+
+/// Functions by address; a weak reference keeps an address from being used again.
+type Listed = HashMap<*const (), Weak<dyn Fn(&Ctx)>>;
+
+thread_local! {
+    /// The functions of this thread that run [`pausable_fn`], by address: those nodes are
+    /// built with, and what a graph wraps round them (a restored first run, profiling).
+    static PAUSABLE_FNS: RefCell<Listed> = RefCell::default();
+}
+
+/// Whether `f` is the pausable's function (the reference's `realFn(fn) === pausableFn`).
+pub(crate) fn is_pausable_fn(f: &NodeFn) -> bool {
+    PAUSABLE_FNS.with(|fns| fns.borrow().contains_key(&Rc::as_ptr(f).cast()))
+}
+
+pub(crate) fn mark_pausable_fn(f: &NodeFn) {
+    PAUSABLE_FNS.with(|fns| {
+        let mut fns = fns.borrow_mut();
+        if fns.len() == fns.capacity() {
+            fns.retain(|_, listed| listed.strong_count() > 0);
+        }
+        fns.insert(Rc::as_ptr(f).cast(), Rc::downgrade(f));
+    });
 }
 
 /// The pausable's policies (R-pause@2): manual COMPLETE and ERROR, so the input's
@@ -303,6 +329,9 @@ pub fn pausable<T: 'static>(g: &Graph, input: &Node<T>, opts: PausableOpts) -> P
         pausable_fn,
         GraphNodeOpts::named(id).with_node(pausable_node_opts()),
     );
+    if let Some(function) = &node.definition().function {
+        mark_pausable_fn(function);
+    }
     Pausable {
         node,
         locks: control.locks,
@@ -312,16 +341,22 @@ pub fn pausable<T: 'static>(g: &Graph, input: &Node<T>, opts: PausableOpts) -> P
 
 /// The handle of the pausable `name`, after a restore (graphrefly-rs:D17 (1)): its
 /// lock state is the second dependency the pausable declares, so the handle changes
-/// the locks that pause it (R-pause@2).
+/// the locks that pause it (R-pause@2). A [`pause`](crate::pause()) node runs the same
+/// function, and this is its handle too.
 ///
 /// # Panics
 ///
-/// Panics when `g` has no node `name`, or when it does not depend on a lock state.
+/// Panics, writing nothing, when `g` has no node `name`, or when that node does not run
+/// the pausable's function over an input and another node, a state.
 pub fn pausable_of<T: 'static>(g: &Graph, name: &str) -> Pausable<T> {
     let node = Node::<T>::from_core(core_named(g, name, "pausable_of"));
-    let deps = node.definition().deps;
+    let definition = node.definition();
+    let deps = definition.deps;
     assert!(
-        deps.len() == 2 && deps[1].is_state(),
+        definition.function.as_ref().is_some_and(is_pausable_fn)
+            && deps.len() == 2
+            && !deps[0].ptr_eq(&deps[1])
+            && deps[1].is_state(),
         "pausable_of: {name} is not a pausable: its second input is not a lock state"
     );
     let locks = State::from_node(Node::from_core(deps[1].clone()));
@@ -354,9 +389,11 @@ impl GraphRestoreDescriptor for PausableRestoreDescriptor {
             return Err(crate::checkpoint::unbuilt_dependencies(ctx.id));
         }
         register_encoders();
+        let function: NodeFn = Rc::new(pausable_fn);
+        mark_pausable_fn(&function);
         Ok(RestoreNodeDefinition {
             factory: "pausable".to_owned(),
-            kind: RestoreNodeKind::NodeJson(Rc::new(pausable_fn)),
+            kind: RestoreNodeKind::NodeJson(function),
             opts: restored_opts(ctx.checkpoint)?,
         })
     }

@@ -355,12 +355,14 @@ pub fn repeat<T: 'static>(g: &Graph, opts: RepeatOpts<T>) -> Restartable<T> {
 #[must_use]
 pub fn pause<T: 'static>() -> Operator<T> {
     crate::modules::pause::register_encoders();
-    Operator::fixed(
+    let op = Operator::fixed(
         "pause",
         2,
         crate::modules::pause::pausable_node_opts(),
         crate::modules::pause::pausable_fn,
-    )
+    );
+    crate::modules::pause::mark_pausable_fn(&op.body);
+    op
 }
 
 // ---------------------------------------------------------------------------
