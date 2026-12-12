@@ -2867,7 +2867,7 @@
     }
   ],
   "root": {
-    "commit": "57d75f42bde67ba91133b16a3146236eb9fb7b76",
+    "commit": "a25eb1a5f08c5d2d3216273ce711ba3b25351ab7",
     "repository": "graphrefly",
     "traces": "operators/traces.jsonl"
   },
@@ -2911,7 +2911,7 @@
     "repeat",
     "latestAsync"
   ],
-  "source_revision": "f12769138fda4bee3453c6a7ab3a20b39c9413b3",
+  "source_revision": "c5fa11e3667df27ef5f9ae2982ed87c830cabe38",
   "totals": {
     "fail": 0,
     "not_run": 7,
