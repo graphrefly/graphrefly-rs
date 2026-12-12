@@ -23,9 +23,9 @@ use graphrefly::modules::pause::PausableRestoreDescriptor;
 use graphrefly::modules::restart::OwnerRestoreDescriptor;
 use graphrefly::{
     concat, default_restore_registry, history, never, pausable, pausable_of, pause_locks, pullable,
-    reactive_list, restartable, restore_graph, Ctx, GraphCheckpoint, GraphNodeOpts, HistoryOpts,
-    PausableOpts, PullableOpts, ReactiveListOptions, RestartableOpts, RestoreFactoryMeta,
-    RestoreGraphOptions,
+    reactive_list, restartable, restartable_of, restore_graph, AnyValue, Ctx, GraphCheckpoint,
+    GraphNodeOpts, HistoryOpts, Message, PausableOpts, PullableOpts, ReactiveListOptions,
+    RestartableOpts, RestoreFactoryMeta, RestoreGraphOptions,
 };
 use serde_json::{json, Value};
 
@@ -314,26 +314,33 @@ fn a_concat_is_refused_over_a_source_that_is_not_its_first() {
     }
 }
 
-/// The refusal of a restore whose checkpoint gives the control node `control` the record
-/// of the history h, with `control`'s own id and name, as a checkpoint edited by hand
-/// would.
-fn refused_with_a_history_as(control: &str, owner: &str) -> String {
+/// The checkpoint with the record of the node `source` in the place of `slot`'s, with
+/// `slot`'s own id and name, as a checkpoint edited by hand would have it.
+fn checkpoint_with(source: &str, slot: &str) -> GraphCheckpoint {
     let mut cp = checkpoint();
     let mut record = cp
         .nodes
         .iter()
-        .find(|n| n.id == "h")
-        .expect("h is captured")
+        .find(|n| n.id == source)
+        .expect("the source is captured")
         .clone();
     let slot = cp
         .nodes
         .iter_mut()
-        .find(|n| n.id == control)
-        .expect("the control node is captured");
+        .find(|n| n.id == slot)
+        .expect("the slot is captured");
     record.id = slot.id.clone();
     record.name = slot.name.clone();
     *slot = record;
-    let err = restored(cp).err().expect("refused");
+    cp
+}
+
+/// The refusal of a restore whose checkpoint gives the control node `control` the record
+/// of the history h.
+fn refused_with_a_history_as(control: &str, owner: &str) -> String {
+    let err = restored(checkpoint_with("h", control))
+        .err()
+        .expect("refused");
     assert_eq!(
         err,
         format!("not restorable: {owner}: {UNBUILT_DEPENDENCIES}")
@@ -351,4 +358,38 @@ fn a_holder_is_refused_when_its_demand_node_is_not_a_state() {
 fn a_restart_owner_is_refused_when_its_restart_node_is_not_a_state() {
     // R-restart@3: its restart is a writable state; else restartable_of would panic.
     refused_with_a_history_as("r/restart", "r");
+}
+
+#[test]
+fn a_restart_owner_is_refused_when_its_inner_is_a_state() {
+    // R-restart@3: each restart replaces the inner, and a state is never replaced
+    // (R-node@4); restored, the owner's restart did nothing (Codex's fourth re-review of
+    // 2026-12-11, finding 1).
+    assert_eq!(
+        restored(checkpoint_with("b", "r/inner")).err(),
+        Some(format!("not restorable: r: {UNBUILT_DEPENDENCIES}"))
+    );
+}
+
+#[test]
+fn a_restart_owner_restores_and_restarts_over_another_computed_inner() {
+    // A replace before the capture can leave the inner another computed node.
+    for source in ["h", "c"] {
+        let g = restored(checkpoint_with(source, "r/inner")).expect("restores");
+        let r = restartable_of::<Value>(&g, "r");
+        let values = Rc::new(RefCell::new(0));
+        let seen = Rc::clone(&values);
+        let _stop = r.node.subscribe(move |msgs: &[Message<AnyValue>]| {
+            let data = msgs.iter().filter(|m| matches!(m, Message::Data(_)));
+            *seen.borrow_mut() += data.count();
+        });
+        let before = *values.borrow();
+        assert_eq!(before, 1, "{source}");
+        r.restart();
+        assert_eq!(
+            *values.borrow(),
+            2,
+            "{source}: the new instance sends again"
+        );
+    }
 }
