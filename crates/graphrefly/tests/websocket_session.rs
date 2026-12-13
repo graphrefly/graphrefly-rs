@@ -166,6 +166,17 @@ fn host(
     send_policy: WebSocketSessionSendPolicy,
     on_open_of: u32,
 ) -> Host {
+    host_acting(connects, sends, send_policy, on_open_of, Vec::new())
+}
+
+/// The same, with commands given once, from the first sending notice.
+fn host_acting(
+    connects: Vec<Connect>,
+    sends: Sends,
+    send_policy: WebSocketSessionSendPolicy,
+    on_open_of: u32,
+    on_sending: Vec<WebSocketSessionCommand>,
+) -> Host {
     let log = Log::default();
     let callbacks = Rc::default();
     let driver = Rc::new(Driver {
@@ -194,16 +205,21 @@ fn host(
         .find("ws/command")
         .and_then(|node| node.as_state::<WebSocketSessionCommand>())
         .expect("the session's command state");
-    let seen = log.clone();
+    let (seen, act, on_sending) = (log.clone(), command.clone(), RefCell::new(on_sending));
     watch(&session.outbound, move |fact| {
-        let kind = match fact {
-            WebSocketSessionOutbound::Queued { .. } => "queued",
-            WebSocketSessionOutbound::Sending { .. } => "sending",
-            WebSocketSessionOutbound::Sent { .. } => "sent",
-            WebSocketSessionOutbound::Canceled { .. } => "canceled",
-            WebSocketSessionOutbound::Rejected { .. } => "rejected",
+        let (kind, seq) = match fact {
+            WebSocketSessionOutbound::Queued { seq, .. } => ("queued", seq),
+            WebSocketSessionOutbound::Sending { seq, .. } => ("sending", seq),
+            WebSocketSessionOutbound::Sent { seq, .. } => ("sent", seq),
+            WebSocketSessionOutbound::Canceled { seq, .. } => ("canceled", seq),
+            WebSocketSessionOutbound::Rejected { seq, .. } => ("rejected", seq),
         };
-        seen.borrow_mut().push(kind.to_owned());
+        seen.borrow_mut().push(format!("{kind} {seq}"));
+        if kind == "sending" {
+            for command in on_sending.take() {
+                act.set(command);
+            }
+        }
     });
     let seen = log.clone();
     watch(&session.inbound, move |message| {
@@ -233,6 +249,11 @@ fn host(
     }
 }
 
+const CLOSE: WebSocketSessionCommand = WebSocketSessionCommand::Close {
+    code: Some(1000),
+    reason: None,
+};
+
 const BUFFER: WebSocketSessionSendPolicy = WebSocketSessionSendPolicy::Buffer { max_pending: 5 };
 const REJECT: WebSocketSessionSendPolicy = WebSocketSessionSendPolicy::Reject;
 
@@ -243,7 +264,7 @@ fn a_connection_that_opens_inside_connect_session_sends_its_queue() {
     host.send(WebSocketSessionCommand::Start);
     assert_eq!(
         host.take(),
-        ["queued", "connect1", "send1", "Open", "sending"]
+        ["queued 0", "connect1", "send1", "Open", "sending 0"]
     );
 }
 
@@ -255,7 +276,14 @@ fn a_send_made_on_the_open_notice_goes_out_on_the_connection_that_opened() {
         host.driver(1, close(1006));
         assert_eq!(
             host.take(),
-            ["connect1", "Closed", "connect2", "Open", "send2", "sending"]
+            [
+                "connect1",
+                "Closed",
+                "connect2",
+                "Open",
+                "send2",
+                "sending 0"
+            ]
         );
     }
 }
@@ -277,7 +305,14 @@ fn a_connection_that_ends_before_its_handle_is_never_open() {
     host.send(WebSocketSessionCommand::Start);
     assert_eq!(
         host.take(),
-        ["queued", "connect1", "cancel1", "got x", "Closed", "canceled"]
+        [
+            "queued 0",
+            "connect1",
+            "cancel1",
+            "got x",
+            "Closed",
+            "canceled 0"
+        ]
     );
 }
 
@@ -293,7 +328,7 @@ fn a_connection_that_ends_and_gives_no_handle_leaves_its_retry_alone() {
     host.send(message("a"));
     assert_eq!(
         host.take(),
-        ["connect1", "connect2", "Open", "send2", "sending"]
+        ["connect1", "connect2", "Open", "send2", "sending 0"]
     );
 }
 
@@ -312,15 +347,84 @@ fn a_connection_that_ends_inside_a_send_runs_the_cancel_the_send_returns() {
                 "send1",
                 "connect2",
                 "cancelSend1",
-                "sending",
-                "canceled",
+                "sending 0",
+                "canceled 0",
                 "Closed"
             ]
         );
-        host.send(WebSocketSessionCommand::Close {
-            code: Some(1000),
-            reason: None,
-        });
+        host.send(CLOSE);
         assert_eq!(host.take(), ["close2", "Closed"]);
     }
+}
+
+#[test]
+fn a_late_callback_of_a_closed_connection_is_not_the_next_ones() {
+    let host = host(vec![], Sends::Wait, REJECT, 0);
+    for command in [
+        WebSocketSessionCommand::Start,
+        CLOSE,
+        WebSocketSessionCommand::Start,
+    ] {
+        host.send(command);
+    }
+    assert_eq!(host.take(), ["connect1", "close1", "Closed", "connect2"]);
+    for event in [
+        OPEN,
+        text("late"),
+        close(1006),
+        WebSocketDriverEvent::Error(GraphError::from("late")),
+        WebSocketDriverEvent::Complete,
+    ] {
+        host.driver(1, event);
+    }
+    assert_eq!(host.take(), [""; 0]);
+    host.driver(2, OPEN);
+    host.driver(2, text("x"));
+    assert_eq!(host.take(), ["Open", "got x"]);
+}
+
+#[test]
+fn a_send_canceled_in_its_sending_notice_is_not_made() {
+    let host = host_acting(vec![], Sends::Wait, BUFFER, 0, vec![CLOSE]);
+    host.send(message("a"));
+    host.send(message("b"));
+    host.send(WebSocketSessionCommand::Start);
+    host.take();
+    host.driver(1, OPEN);
+    assert_eq!(
+        host.take(),
+        [
+            "Open",
+            "sending 0",
+            "close1",
+            "canceled 0",
+            "Closed",
+            "canceled 1"
+        ]
+    );
+}
+
+#[test]
+fn a_queue_is_not_sent_on_the_connection_after_its_own() {
+    let again = vec![CLOSE, WebSocketSessionCommand::Start];
+    let connects = vec![QUIET, inside(vec![OPEN])];
+    let host = host_acting(connects, Sends::Wait, BUFFER, 0, again);
+    host.send(message("a"));
+    host.send(message("b"));
+    host.send(WebSocketSessionCommand::Start);
+    host.take();
+    host.driver(1, OPEN);
+    assert_eq!(
+        host.take(),
+        [
+            "Open",
+            "sending 0",
+            "close1",
+            "connect2",
+            "canceled 0",
+            "Closed",
+            "Open",
+            "canceled 1"
+        ]
+    );
 }

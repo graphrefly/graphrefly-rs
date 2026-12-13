@@ -293,6 +293,8 @@ struct WebSocketSessionState {
     connected: bool,
     waiting_retry: bool,
     current_attempt: u32,
+    /// Counts connections: attempts start from 1 again after a close and a start.
+    connection: u64,
     current_session: Option<Rc<dyn LocalWebSocketSession>>,
     next_send_id: u64,
     next_outbound_seq: u64,
@@ -461,7 +463,7 @@ struct WebSocketSessionStart {
 }
 
 fn start_websocket_session_attempt(args: WebSocketSessionStart) {
-    {
+    let connection = {
         let mut state = args.state.0.borrow_mut();
         if !state.node_active
             || state.connected
@@ -471,7 +473,9 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
             return;
         }
         state.current_attempt = args.attempt;
-    }
+        state.connection += 1;
+        state.connection
+    };
     args.out.down(crate::protocol::data_wave([
         WebSocketSessionEvent::Attempt {
             attempt: args.attempt,
@@ -499,6 +503,7 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
         out: args.out.clone(),
         name: args.name.clone(),
         attempt: args.attempt,
+        connection,
         opened_early: Cell::new(false),
         early: RefCell::default(),
     });
@@ -626,13 +631,15 @@ struct WebSocketOpening {
     out: Rc<DeferredCtx>,
     name: String,
     attempt: u32,
+    connection: u64,
     opened_early: Cell<bool>,
     early: RefCell<VecDeque<WebSocketSessionInbound>>,
 }
 
 impl WebSocketOpening {
     fn is_current(&self) -> bool {
-        is_current_websocket_attempt(&self.state, self.attempt)
+        let state = self.state.0.borrow();
+        state.node_active && state.current_attempt != 0 && state.connection == self.connection
     }
 
     fn held(&self) -> Option<Rc<dyn LocalWebSocketSession>> {
@@ -652,7 +659,7 @@ impl WebSocketOpening {
         self.emit_early();
         // A close made in those notices has ended this connection, and taken its queue.
         if self.held().is_some_and(|held| Rc::ptr_eq(&held, &session)) {
-            flush_pending_websocket_outbound(&self.state, &self.out, &self.name);
+            flush_pending_websocket_outbound(&self.state, &self.out, &self.name, &session);
         }
     }
 
@@ -876,6 +883,10 @@ fn send_websocket_session_item(
             message: item.message.clone(),
         }),
     ]));
+    // A close made in that notice has canceled the send.
+    if !is_live_websocket_outbound(state, send_id) {
+        return;
+    }
     let answered = Rc::new(Cell::new(false));
     let answered_for_callback = answered.clone();
     let cancel = session.send(
@@ -925,19 +936,13 @@ fn send_websocket_session_item(
             }
         }),
     );
-    let mut state_ref = state.0.borrow_mut();
-    if state_ref
-        .live_outbound
-        .iter()
-        .any(|send| send.id == send_id)
-    {
-        state_ref.send_cancels.push(WebSocketSendCancel {
+    if is_live_websocket_outbound(state, send_id) {
+        state.0.borrow_mut().send_cancels.push(WebSocketSendCancel {
             id: send_id,
             slot: Rc::new(RefCell::new(Some(cancel))),
         });
         return;
     }
-    drop(state_ref);
     if !answered.get() {
         // Its connection ended during the call, before it gave this function.
         cancel();
@@ -1177,6 +1182,7 @@ fn init_websocket_session_state(ctx: &Ctx) -> WebSocketSessionStateCell {
         connected: false,
         waiting_retry: false,
         current_attempt: 0,
+        connection: 0,
         current_session: None,
         next_send_id: 0,
         next_outbound_seq: 0,
@@ -1187,11 +1193,6 @@ fn init_websocket_session_state(ctx: &Ctx) -> WebSocketSessionStateCell {
     })));
     ctx.state_set(state.clone());
     state
-}
-
-fn is_current_websocket_attempt(state: &WebSocketSessionStateCell, attempt: u32) -> bool {
-    let state = state.0.borrow();
-    state.node_active && state.current_attempt == attempt
 }
 
 fn next_websocket_outbound_item(
@@ -1208,10 +1209,13 @@ fn flush_pending_websocket_outbound(
     state: &WebSocketSessionStateCell,
     out: &Rc<DeferredCtx>,
     name: &str,
+    session: &Rc<dyn LocalWebSocketSession>,
 ) {
     let mut pending = drain_pending_websocket_outbound(state);
     while !pending.is_empty() {
-        if !state.0.borrow().connected || state.0.borrow().current_session.is_none() {
+        // The queue is this connection's: what it leaves unsent is canceled, not the next one's.
+        let held = state.0.borrow().current_session.clone();
+        if !held.is_some_and(|held| Rc::ptr_eq(&held, session)) {
             emit_outbound_canceled(out, pending, format!("{name}: session closed"));
             return;
         }
@@ -1224,6 +1228,11 @@ fn drain_pending_websocket_outbound(
     state: &WebSocketSessionStateCell,
 ) -> Vec<PendingWebSocketOutbound> {
     state.0.borrow_mut().pending_outbound.drain(..).collect()
+}
+
+fn is_live_websocket_outbound(state: &WebSocketSessionStateCell, send_id: u64) -> bool {
+    let state = state.0.borrow();
+    state.live_outbound.iter().any(|send| send.id == send_id)
 }
 
 fn remove_websocket_live_outbound(
