@@ -4,6 +4,7 @@
 //! expose attempt/status/error facts through declared graph deps.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -493,35 +494,41 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
     let request_for_callback = args.request.clone();
     let driver_for_callback = args.driver.clone();
     let async_for_callback = args.async_driver.clone();
+    let opening = Rc::new(WebSocketOpening {
+        state: args.state.clone(),
+        out: args.out.clone(),
+        name: args.name.clone(),
+        attempt: args.attempt,
+        opened_early: Cell::new(false),
+        early: RefCell::default(),
+    });
+    let opening_for_callback = opening.clone();
     let session = driver.connect_session(
         args.request.clone(),
         Rc::new(move |event| {
-            if !is_current_websocket_attempt(&state_for_callback, args.attempt) {
+            let opening = &opening_for_callback;
+            if !opening.is_current() {
                 return;
             }
-            match event {
-                WebSocketDriverEvent::Event(WebSocketEvent::Open) => {
-                    state_for_callback.0.borrow_mut().connected = true;
-                    out_for_callback.down(crate::protocol::data_wave([
-                        WebSocketSessionEvent::Open {
-                            attempt: args.attempt,
-                        },
-                    ]));
-                    flush_pending_websocket_outbound(
-                        &state_for_callback,
-                        &out_for_callback,
-                        &name_for_callback,
-                    );
+            if !matches!(event, WebSocketDriverEvent::Event(_))
+                || matches!(
+                    event,
+                    WebSocketDriverEvent::Event(WebSocketEvent::Close { .. })
+                )
+            {
+                // The connection ends: what it sent goes out first.
+                opening.emit_early();
+                if !opening.is_current() {
+                    return;
                 }
+            }
+            match event {
+                WebSocketDriverEvent::Event(WebSocketEvent::Open) => opening.open(),
                 WebSocketDriverEvent::Event(WebSocketEvent::Text(text)) => {
-                    out_for_callback.down(crate::protocol::data_wave([
-                        WebSocketSessionEvent::Message(WebSocketSessionInbound::Text(text)),
-                    ]));
+                    opening.message(WebSocketSessionInbound::Text(text));
                 }
                 WebSocketDriverEvent::Event(WebSocketEvent::Binary(bytes)) => {
-                    out_for_callback.down(crate::protocol::data_wave([
-                        WebSocketSessionEvent::Message(WebSocketSessionInbound::Binary(bytes)),
-                    ]));
+                    opening.message(WebSocketSessionInbound::Binary(bytes));
                 }
                 WebSocketDriverEvent::Event(WebSocketEvent::Close { code, reason }) => {
                     let normal_close = code == Some(1000);
@@ -587,20 +594,91 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
     );
     match session {
         Some(session) => {
-            if is_current_websocket_attempt(&args.state, args.attempt) {
+            if opening.is_current() {
                 args.state.0.borrow_mut().current_session = Some(session);
+                if opening.opened_early.get() {
+                    opening.open();
+                }
             } else {
                 session.cancel();
             }
         }
         None => {
-            exhaust_websocket_session(
-                &args.state,
-                &args.out,
-                args.attempt,
-                format!("{}: missing WebSocket session capability", args.name),
-            );
+            opening.emit_early();
+            // A connection that ended inside the call has been retried or exhausted already.
+            if opening.is_current() {
+                exhaust_websocket_session(
+                    &args.state,
+                    &args.out,
+                    args.attempt,
+                    format!("{}: missing WebSocket session capability", args.name),
+                );
+            }
         }
+    }
+}
+
+/// One connection's opening. One that opens inside `connect_session` is open for the session once
+/// the handle it sends through is held: its open, and the messages after it, wait here until then,
+/// and a send made meanwhile is one made before the open. One that ends first was never open.
+struct WebSocketOpening {
+    state: WebSocketSessionStateCell,
+    out: Rc<DeferredCtx>,
+    name: String,
+    attempt: u32,
+    opened_early: Cell<bool>,
+    early: RefCell<VecDeque<WebSocketSessionInbound>>,
+}
+
+impl WebSocketOpening {
+    fn is_current(&self) -> bool {
+        is_current_websocket_attempt(&self.state, self.attempt)
+    }
+
+    fn held(&self) -> Option<Rc<dyn LocalWebSocketSession>> {
+        self.state.0.borrow().current_session.clone()
+    }
+
+    fn open(&self) {
+        let Some(session) = self.held() else {
+            self.opened_early.set(true);
+            return;
+        };
+        self.state.0.borrow_mut().connected = true;
+        self.out
+            .down(crate::protocol::data_wave([WebSocketSessionEvent::Open {
+                attempt: self.attempt,
+            }]));
+        self.emit_early();
+        // A close made in those notices has ended this connection, and taken its queue.
+        if self.held().is_some_and(|held| Rc::ptr_eq(&held, &session)) {
+            flush_pending_websocket_outbound(&self.state, &self.out, &self.name);
+        }
+    }
+
+    fn message(&self, message: WebSocketSessionInbound) {
+        let waits =
+            !self.early.borrow().is_empty() || (self.opened_early.get() && self.held().is_none());
+        if waits {
+            self.early.borrow_mut().push_back(message);
+        } else {
+            self.emit_message(message);
+        }
+    }
+
+    fn emit_early(&self) {
+        while self.is_current() {
+            let Some(message) = self.early.borrow_mut().pop_front() else {
+                return;
+            };
+            self.emit_message(message);
+        }
+    }
+
+    fn emit_message(&self, message: WebSocketSessionInbound) {
+        self.out.down(crate::protocol::data_wave([
+            WebSocketSessionEvent::Message(message),
+        ]));
     }
 }
 
@@ -798,20 +876,21 @@ fn send_websocket_session_item(
             message: item.message.clone(),
         }),
     ]));
-    let send_active = Rc::new(Cell::new(true));
-    let send_active_for_callback = send_active.clone();
+    let answered = Rc::new(Cell::new(false));
+    let answered_for_callback = answered.clone();
     let cancel = session.send(
         item.message,
         Box::new(move |result| {
-            if !send_active_for_callback.get() || !state_for_callback.0.borrow().node_active {
+            if !state_for_callback.0.borrow().node_active {
                 return;
             }
-            send_active_for_callback.set(false);
-            remove_websocket_send_cancel(&state_for_callback, send_id);
+            // An answer after the connection's end is none: the send is still the driver's to cancel.
             let Some(live_item) = remove_websocket_live_outbound(&state_for_callback, send_id)
             else {
                 return;
             };
+            answered_for_callback.set(true);
+            remove_websocket_send_cancel(&state_for_callback, send_id);
             match result {
                 Ok(_) => {
                     out_for_callback.down(crate::protocol::data_wave([
@@ -846,19 +925,22 @@ fn send_websocket_session_item(
             }
         }),
     );
-    let send_active_for_cancel = send_active.clone();
-    let slot: CancelSlot = Rc::new(RefCell::new(Some(Box::new(move || {
-        send_active_for_cancel.set(false);
+    let mut state_ref = state.0.borrow_mut();
+    if state_ref
+        .live_outbound
+        .iter()
+        .any(|send| send.id == send_id)
+    {
+        state_ref.send_cancels.push(WebSocketSendCancel {
+            id: send_id,
+            slot: Rc::new(RefCell::new(Some(cancel))),
+        });
+        return;
+    }
+    drop(state_ref);
+    if !answered.get() {
+        // Its connection ended during the call, before it gave this function.
         cancel();
-    }))));
-    if send_active.get() && slot.borrow().is_some() {
-        state
-            .0
-            .borrow_mut()
-            .send_cancels
-            .push(WebSocketSendCancel { id: send_id, slot });
-    } else {
-        let _ = remove_websocket_live_outbound(state, send_id);
     }
 }
 

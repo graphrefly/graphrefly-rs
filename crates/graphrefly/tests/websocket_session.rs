@@ -1,0 +1,326 @@
+//! A WebSocket session whose driver calls back from inside its own calls (graphrefly-rs:D44).
+
+use graphrefly::{
+    graph_opts, websocket_session_with_options, DriverCancel, EnvironmentDrivers, Graph,
+    GraphError, GraphOptions, LocalWebSocketDriver, LocalWebSocketSession, Message, Node,
+    RetryPolicy, State, WebSocketDriverEvent, WebSocketEvent, WebSocketRequest, WebSocketSend,
+    WebSocketSendResult, WebSocketSessionCommand, WebSocketSessionInbound,
+    WebSocketSessionLifecycle, WebSocketSessionOptions, WebSocketSessionOutbound,
+    WebSocketSessionSendPolicy,
+};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+type Callback = Rc<dyn Fn(WebSocketDriverEvent)>;
+type Log = Rc<RefCell<Vec<String>>>;
+
+/// What a connection reports inside `connect_session`, and whether it gives a handle.
+struct Connect {
+    inside: Vec<WebSocketDriverEvent>,
+    handle: bool,
+}
+
+/// What a send does inside the call.
+#[derive(Clone, Copy, PartialEq)]
+enum Sends {
+    Wait,
+    Drop,
+    DropThenAnswer,
+}
+
+struct Driver {
+    log: Log,
+    connects: RefCell<VecDeque<Connect>>,
+    sends: Sends,
+    callbacks: Rc<RefCell<Vec<Callback>>>,
+}
+
+struct Session {
+    log: Log,
+    n: usize,
+    sends: Sends,
+    callback: Callback,
+}
+
+impl LocalWebSocketDriver for Driver {
+    fn connect(&self, _: WebSocketRequest, _: Callback) -> DriverCancel {
+        Box::new(|| {})
+    }
+
+    fn connect_session(
+        &self,
+        _: WebSocketRequest,
+        callback: Callback,
+    ) -> Option<Rc<dyn LocalWebSocketSession>> {
+        self.callbacks.borrow_mut().push(callback.clone());
+        let n = self.callbacks.borrow().len();
+        self.log.borrow_mut().push(format!("connect{n}"));
+        let connect = self.connects.borrow_mut().pop_front().unwrap_or(QUIET);
+        for event in connect.inside {
+            callback(event);
+        }
+        connect.handle.then(|| {
+            Rc::new(Session {
+                log: self.log.clone(),
+                n,
+                sends: self.sends,
+                callback,
+            }) as Rc<dyn LocalWebSocketSession>
+        })
+    }
+}
+
+impl LocalWebSocketSession for Session {
+    fn send(
+        &self,
+        _: WebSocketSend,
+        done: Box<dyn FnOnce(Result<WebSocketSendResult, GraphError>)>,
+    ) -> DriverCancel {
+        self.log.borrow_mut().push(format!("send{}", self.n));
+        if self.sends != Sends::Wait {
+            (self.callback)(close(1006));
+        }
+        if self.sends == Sends::DropThenAnswer {
+            done(Err(GraphError::from("late")));
+        }
+        let (log, n) = (self.log.clone(), self.n);
+        Box::new(move || log.borrow_mut().push(format!("cancelSend{n}")))
+    }
+
+    fn close(&self, _: Option<u16>, _: Option<String>) {
+        self.log.borrow_mut().push(format!("close{}", self.n));
+    }
+
+    fn cancel(&self) {
+        self.log.borrow_mut().push(format!("cancel{}", self.n));
+    }
+}
+
+const QUIET: Connect = Connect {
+    inside: Vec::new(),
+    handle: true,
+};
+
+const OPEN: WebSocketDriverEvent = WebSocketDriverEvent::Event(WebSocketEvent::Open);
+
+fn close(code: u16) -> WebSocketDriverEvent {
+    WebSocketDriverEvent::Event(WebSocketEvent::Close {
+        code: Some(code),
+        reason: None,
+    })
+}
+
+fn text(text: &str) -> WebSocketDriverEvent {
+    WebSocketDriverEvent::Event(WebSocketEvent::Text(text.to_owned()))
+}
+
+fn inside(events: Vec<WebSocketDriverEvent>) -> Connect {
+    Connect {
+        inside: events,
+        handle: true,
+    }
+}
+
+struct Host {
+    _graph: Graph,
+    command: State<WebSocketSessionCommand>,
+    log: Log,
+    callbacks: Rc<RefCell<Vec<Callback>>>,
+}
+
+impl Host {
+    fn send(&self, command: WebSocketSessionCommand) {
+        self.command.set(command);
+    }
+
+    fn driver(&self, connection: usize, event: WebSocketDriverEvent) {
+        let callback = self.callbacks.borrow()[connection - 1].clone();
+        callback(event);
+    }
+
+    fn take(&self) -> Vec<String> {
+        self.log.borrow_mut().drain(..).collect()
+    }
+}
+
+fn message(text: &str) -> WebSocketSessionCommand {
+    WebSocketSessionCommand::Send(WebSocketSend::text(text))
+}
+
+fn watch<T: 'static>(node: &Node<T>, each: impl Fn(&T) + 'static) {
+    let _ = node.subscribe(move |messages| {
+        for message in messages {
+            if let Message::Data(value) = message {
+                each(value.downcast_ref::<T>().expect("the node's own type"));
+            }
+        }
+    });
+}
+
+/// A session with its notices and its driver's calls in one log. A message is sent from the open
+/// notice of attempt `on_open_of`.
+fn host(
+    connects: Vec<Connect>,
+    sends: Sends,
+    send_policy: WebSocketSessionSendPolicy,
+    on_open_of: u32,
+) -> Host {
+    let log = Log::default();
+    let callbacks = Rc::default();
+    let driver = Rc::new(Driver {
+        log: log.clone(),
+        connects: RefCell::new(connects.into()),
+        sends,
+        callbacks: Rc::clone(&callbacks),
+    });
+    let g = graph_opts(GraphOptions {
+        environment: EnvironmentDrivers::new().with_websocket(driver),
+        ..GraphOptions::default()
+    });
+    let session = websocket_session_with_options(
+        &g,
+        WebSocketRequest::new("wss://example.invalid/"),
+        WebSocketSessionOptions {
+            name: Some("ws".to_owned()),
+            retry: RetryPolicy {
+                max_attempts: 3,
+                ..RetryPolicy::default()
+            },
+            send_policy,
+        },
+    );
+    let command = g
+        .find("ws/command")
+        .and_then(|node| node.as_state::<WebSocketSessionCommand>())
+        .expect("the session's command state");
+    let seen = log.clone();
+    watch(&session.outbound, move |fact| {
+        let kind = match fact {
+            WebSocketSessionOutbound::Queued { .. } => "queued",
+            WebSocketSessionOutbound::Sending { .. } => "sending",
+            WebSocketSessionOutbound::Sent { .. } => "sent",
+            WebSocketSessionOutbound::Canceled { .. } => "canceled",
+            WebSocketSessionOutbound::Rejected { .. } => "rejected",
+        };
+        seen.borrow_mut().push(kind.to_owned());
+    });
+    let seen = log.clone();
+    watch(&session.inbound, move |message| {
+        if let WebSocketSessionInbound::Text(text) = message {
+            seen.borrow_mut().push(format!("got {text}"));
+        }
+    });
+    let (seen, send) = (log.clone(), command.clone());
+    watch(&session.lifecycle, move |event| match event {
+        WebSocketSessionLifecycle::Open { attempt } => {
+            seen.borrow_mut().push("Open".to_owned());
+            if *attempt == on_open_of {
+                send.set(message("on open"));
+            }
+        }
+        WebSocketSessionLifecycle::Closed { .. } => seen.borrow_mut().push("Closed".to_owned()),
+        WebSocketSessionLifecycle::Exhausted { .. } => {
+            seen.borrow_mut().push("Exhausted".to_owned());
+        }
+        _ => {}
+    });
+    Host {
+        _graph: g,
+        command,
+        log,
+        callbacks,
+    }
+}
+
+const BUFFER: WebSocketSessionSendPolicy = WebSocketSessionSendPolicy::Buffer { max_pending: 5 };
+const REJECT: WebSocketSessionSendPolicy = WebSocketSessionSendPolicy::Reject;
+
+#[test]
+fn a_connection_that_opens_inside_connect_session_sends_its_queue() {
+    let host = host(vec![inside(vec![OPEN])], Sends::Wait, BUFFER, 0);
+    host.send(message("a"));
+    host.send(WebSocketSessionCommand::Start);
+    assert_eq!(
+        host.take(),
+        ["queued", "connect1", "send1", "Open", "sending"]
+    );
+}
+
+#[test]
+fn a_send_made_on_the_open_notice_goes_out_on_the_connection_that_opened() {
+    for policy in [REJECT, BUFFER] {
+        let host = host(vec![QUIET, inside(vec![OPEN])], Sends::Wait, policy, 2);
+        host.send(WebSocketSessionCommand::Start);
+        host.driver(1, close(1006));
+        assert_eq!(
+            host.take(),
+            ["connect1", "Closed", "connect2", "Open", "send2", "sending"]
+        );
+    }
+}
+
+#[test]
+fn messages_reported_before_the_handle_follow_the_open_notice() {
+    let connect = inside(vec![OPEN, text("x"), text("y")]);
+    let host = host(vec![connect], Sends::Wait, REJECT, 0);
+    host.send(WebSocketSessionCommand::Start);
+    host.driver(1, text("z"));
+    assert_eq!(host.take(), ["connect1", "Open", "got x", "got y", "got z"]);
+}
+
+#[test]
+fn a_connection_that_ends_before_its_handle_is_never_open() {
+    let connect = inside(vec![OPEN, text("x"), close(1000)]);
+    let host = host(vec![connect], Sends::Wait, BUFFER, 1);
+    host.send(message("a"));
+    host.send(WebSocketSessionCommand::Start);
+    assert_eq!(
+        host.take(),
+        ["queued", "connect1", "cancel1", "got x", "Closed", "canceled"]
+    );
+}
+
+#[test]
+fn a_connection_that_ends_and_gives_no_handle_leaves_its_retry_alone() {
+    let failed = Connect {
+        inside: vec![WebSocketDriverEvent::Error(GraphError::from("refused"))],
+        handle: false,
+    };
+    let host = host(vec![failed], Sends::Wait, REJECT, 0);
+    host.send(WebSocketSessionCommand::Start);
+    host.driver(2, OPEN);
+    host.send(message("a"));
+    assert_eq!(
+        host.take(),
+        ["connect1", "connect2", "Open", "send2", "sending"]
+    );
+}
+
+#[test]
+fn a_connection_that_ends_inside_a_send_runs_the_cancel_the_send_returns() {
+    for sends in [Sends::Drop, Sends::DropThenAnswer] {
+        let host = host(vec![], sends, REJECT, 0);
+        host.send(WebSocketSessionCommand::Start);
+        host.driver(1, OPEN);
+        host.send(message("a"));
+        assert_eq!(
+            host.take(),
+            [
+                "connect1",
+                "Open",
+                "send1",
+                "connect2",
+                "cancelSend1",
+                "sending",
+                "canceled",
+                "Closed"
+            ]
+        );
+        host.send(WebSocketSessionCommand::Close {
+            code: Some(1000),
+            reason: None,
+        });
+        assert_eq!(host.take(), ["close2", "Closed"]);
+    }
+}
