@@ -28,7 +28,7 @@
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
@@ -809,11 +809,6 @@ fn collection_base_id(id: &str, suffix: &str, ref_: &str) -> RestoreResult<Strin
             "restore_graph: '{ref_}' node '{id}' must end with '{suffix}'"
         )));
     };
-    if base.is_empty() {
-        return Err(GraphRestoreError::new(format!(
-            "restore_graph: '{ref_}' node '{id}' has no collection name"
-        )));
-    }
     Ok(base.to_owned())
 }
 
@@ -963,8 +958,8 @@ pub struct ReactiveMapSnapshotRestoreDescriptor;
 pub struct ReactiveIndexDeltaRestoreDescriptor;
 pub struct ReactiveIndexSnapshotRestoreDescriptor;
 
-/// Restores a collection's snapshot request state, which the collection's delta
-/// restore rebuilds with the collection (graphrefly-rs:D1 (1)).
+/// Restores a collection's snapshot request state, as the collection's delta planned it
+/// (graphrefly-rs:D1 (1)).
 struct CollectionSnapshotRequestRestoreDescriptor(&'static str);
 
 impl GraphRestoreDescriptor for CollectionSnapshotRequestRestoreDescriptor {
@@ -973,7 +968,7 @@ impl GraphRestoreDescriptor for CollectionSnapshotRequestRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
-        collection_existing_definition(ctx, self.0, "/snapshotRequest")
+        collection_member_definition(ctx, self.0, "/snapshotRequest")
     }
 }
 
@@ -1001,10 +996,11 @@ impl GraphRestoreDescriptor for ReactiveListDeltaRestoreDescriptor {
                 if let Some(max_size) = max_size {
                     options = options.max_size(max_size);
                 }
-                let collection = crate::data_structures::reactive_list::<GraphCheckpointJson>(
-                    graph, state, options,
-                );
-                Ok(collection.delta.erased())
+                Ok(
+                    crate::data_structures::ReactiveList::<GraphCheckpointJson>::restore(
+                        graph, state, options,
+                    ),
+                )
             },
         )
     }
@@ -1016,7 +1012,7 @@ impl GraphRestoreDescriptor for ReactiveListSnapshotRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
-        collection_existing_definition(ctx, "reactiveList.snapshot", "/snapshot")
+        collection_member_definition(ctx, "reactiveList.snapshot", "/snapshot")
     }
 }
 
@@ -1046,10 +1042,11 @@ impl GraphRestoreDescriptor for ReactiveLogDeltaRestoreDescriptor {
                 if let Some(max_size) = max_size {
                     options = options.max_size(max_size);
                 }
-                let collection = crate::data_structures::reactive_log::<GraphCheckpointJson>(
-                    graph, state, options,
-                );
-                Ok(collection.delta.erased())
+                Ok(
+                    crate::data_structures::ReactiveLog::<GraphCheckpointJson>::restore(
+                        graph, state, options,
+                    ),
+                )
             },
         )
     }
@@ -1061,7 +1058,7 @@ impl GraphRestoreDescriptor for ReactiveLogSnapshotRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
-        collection_existing_definition(ctx, "reactiveLog.snapshot", "/snapshot")
+        collection_member_definition(ctx, "reactiveLog.snapshot", "/snapshot")
     }
 }
 
@@ -1077,13 +1074,14 @@ impl GraphRestoreDescriptor for ReactiveMapDeltaRestoreDescriptor {
             "/delta",
             false,
             |graph: &Graph, base: String, node: &GraphCheckpointNode| {
-                let collection =
-                    crate::data_structures::reactive_map::<CheckpointJsonOrd, GraphCheckpointJson>(
-                        graph,
-                        map_entries(node, "reactiveMap.delta")?,
-                        crate::data_structures::ReactiveMapOptions::named(base),
-                    );
-                Ok(collection.delta.erased())
+                Ok(crate::data_structures::ReactiveMap::<
+                    CheckpointJsonOrd,
+                    GraphCheckpointJson,
+                >::restore(
+                    graph,
+                    map_entries(node, "reactiveMap.delta")?,
+                    crate::data_structures::ReactiveMapOptions::named(base),
+                ))
             },
         )
     }
@@ -1095,7 +1093,7 @@ impl GraphRestoreDescriptor for ReactiveMapSnapshotRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
-        collection_existing_definition(ctx, "reactiveMap.snapshot", "/snapshot")
+        collection_member_definition(ctx, "reactiveMap.snapshot", "/snapshot")
     }
 }
 
@@ -1111,16 +1109,15 @@ impl GraphRestoreDescriptor for ReactiveIndexDeltaRestoreDescriptor {
             "/delta",
             false,
             |graph: &Graph, base: String, node: &GraphCheckpointNode| {
-                let collection = crate::data_structures::reactive_index::<
+                Ok(crate::data_structures::ReactiveIndex::<
                     CheckpointJsonOrd,
                     CheckpointJsonOrd,
                     GraphCheckpointJson,
-                >(
+                >::restore(
                     graph,
                     index_rows(node, "reactiveIndex.delta")?,
                     crate::data_structures::ReactiveIndexOptions::named(base),
-                );
-                Ok(collection.delta.erased())
+                ))
             },
         )
     }
@@ -1132,7 +1129,7 @@ impl GraphRestoreDescriptor for ReactiveIndexSnapshotRestoreDescriptor {
     }
 
     fn define(&self, ctx: RestoreDefineCtx<'_>) -> RestoreResult<RestoreNodeDefinition> {
-        collection_existing_definition(ctx, "reactiveIndex.snapshot", "/snapshot")
+        collection_member_definition(ctx, "reactiveIndex.snapshot", "/snapshot")
     }
 }
 
@@ -1161,7 +1158,7 @@ fn collection_delta_definition(
     })
 }
 
-fn collection_existing_definition(
+fn collection_member_definition(
     ctx: RestoreDefineCtx<'_>,
     ref_: &'static str,
     suffix: &str,
@@ -1172,11 +1169,12 @@ fn collection_existing_definition(
     Ok(RestoreNodeDefinition {
         factory: ref_.to_owned(),
         kind: RestoreNodeKind::Custom(Rc::new(move |graph| {
-            graph.find(&id).map(|node| node.core()).ok_or_else(|| {
+            let build = graph.take_member(&id).ok_or_else(|| {
                 GraphRestoreError::new(format!(
                     "restore_graph: '{ref_}' node '{id}' was not restored with its collection"
                 ))
-            })
+            })?;
+            build(graph).ok_or_else(|| unbuilt_dependencies(&id))
         })),
         opts: restored_opts(ctx.checkpoint)?,
     })
@@ -1635,7 +1633,11 @@ fn dyn_to_json(value: &dyn std::any::Any, path: &str) -> RestoreResult<GraphChec
         validate_checkpoint_json(&out, path)?;
         return Ok(out);
     }
-    if let Some(v) = value.downcast_ref::<GraphCheckpointJson>() {
+    // A restored map's or index's keys are their JSON, with an order.
+    if let Some(v) = value
+        .downcast_ref::<GraphCheckpointJson>()
+        .or_else(|| Some(&value.downcast_ref::<CheckpointJsonOrd>()?.0))
+    {
         validate_checkpoint_json(v, path)?;
         return Ok(v.clone());
     }
@@ -1818,11 +1820,22 @@ fn prepare_checkpoint(
             return Err(not_restorable(&node.id, "missing received records"));
         }
     }
-    let mut visiting = BTreeSet::new();
-    let mut done = BTreeSet::new();
-    for id in nodes.keys() {
-        validate_dependency_order(id, &nodes, &mut visiting, &mut done)?;
-    }
+    // R-request-order: acyclicity covers declared and current lifetime edges together.
+    dependencies_first(
+        nodes.keys().map(String::as_str),
+        |id| {
+            let item = &nodes[id];
+            let lifetime = has_lifetime_records(&item.checkpoint)
+                .then_some(&item.checkpoint.lifetime_deps)
+                .and_then(Option::as_ref);
+            item.deps
+                .iter()
+                .chain(lifetime.into_iter().flatten())
+                .map(String::as_str)
+                .collect()
+        },
+        |_| Ok(()),
+    )?;
     let mut mount_paths = BTreeSet::new();
     let mut mounts = Vec::new();
     for mount in checkpoint.mounts.clone().unwrap_or_default() {
@@ -1856,27 +1869,38 @@ fn prepare_checkpoint(
     })
 }
 
-fn validate_dependency_order(
-    id: &str,
-    nodes: &BTreeMap<String, PreparedNode>,
-    visiting: &mut BTreeSet<String>,
-    done: &mut BTreeSet<String>,
+/// Visits each id after what it depends on, otherwise in the order given. On an explicit
+/// stack, so the call stack does not bound a chain's length.
+fn dependencies_first<'a>(
+    ids: impl Iterator<Item = &'a str>,
+    dependencies: impl Fn(&'a str) -> Vec<&'a str>,
+    mut visit: impl FnMut(&'a str) -> RestoreResult<()>,
 ) -> RestoreResult<()> {
-    if done.contains(id) {
-        return Ok(());
+    let mut visiting = HashSet::new();
+    let mut done = HashSet::new();
+    let mut stack: Vec<(&str, std::vec::IntoIter<&str>)> = Vec::new();
+    for root in ids {
+        let mut next = Some(root);
+        loop {
+            if let Some(id) = next.take().filter(|id| !done.contains(id)) {
+                if !visiting.insert(id) {
+                    return Err(not_restorable(id, "dependency cycle"));
+                }
+                stack.push((id, dependencies(id).into_iter()));
+            }
+            let Some((id, rest)) = stack.last_mut() else {
+                break;
+            };
+            next = rest.next();
+            if next.is_none() {
+                let id = *id;
+                visit(id)?;
+                stack.pop();
+                visiting.remove(id);
+                done.insert(id);
+            }
+        }
     }
-    if !visiting.insert(id.to_owned()) {
-        return Err(not_restorable(id, "dependency cycle"));
-    }
-    // R-request-order: acyclicity covers declared and current lifetime edges together.
-    let lifetime = has_lifetime_records(&nodes[id].checkpoint)
-        .then_some(&nodes[id].checkpoint.lifetime_deps)
-        .and_then(Option::as_ref);
-    for dep in nodes[id].deps.iter().chain(lifetime.into_iter().flatten()) {
-        validate_dependency_order(dep, nodes, visiting, done)?;
-    }
-    visiting.remove(id);
-    done.insert(id.to_owned());
     Ok(())
 }
 
@@ -1986,9 +2010,16 @@ fn construct_prepared(
     }
     let mut built = BTreeMap::<String, Core>::new();
     // Each node after its declared dependencies, and otherwise in checkpoint order.
-    for node in &prepared.checkpoint.nodes {
-        build_node(&node.id, prepared, &options.registry, &graph, &mut built)?;
-    }
+    dependencies_first(
+        prepared
+            .checkpoint
+            .nodes
+            .iter()
+            .map(|node| node.id.as_str()),
+        |id| prepared.nodes[id].deps.iter().map(String::as_str).collect(),
+        |id| build_node(id, prepared, &options.registry, &graph, &mut built),
+    )?;
+    graph.forget_members();
     for (at, child) in &prepared.mounts {
         graph.mount_restored(construct_prepared(child, options)?, at.clone());
     }
@@ -2001,17 +2032,9 @@ fn build_node(
     registry: &GraphRestoreRegistry,
     graph: &Graph,
     built: &mut BTreeMap<String, Core>,
-) -> RestoreResult<Core> {
-    if let Some(core) = built.get(id) {
-        return Ok(core.clone());
-    }
-    // Only admitted node ids reach construction; the declared graph is acyclic.
+) -> RestoreResult<()> {
     let item = &prepared.nodes[id];
-    let deps = item
-        .deps
-        .iter()
-        .map(|dep| build_node(dep, prepared, registry, graph, built))
-        .collect::<RestoreResult<Vec<_>>>()?;
+    let deps: Vec<Core> = item.deps.iter().map(|dep| built[dep].clone()).collect();
     let GraphCheckpointFactory::RegistryRef { config, .. } = &item.checkpoint.factory;
     let config = config.as_ref();
     let definition = item
@@ -2082,8 +2105,8 @@ fn build_node(
         // R-checkpoint@4: the shared reason, as for every other node so refused.
         return Err(unbuilt_dependencies(id));
     }
-    built.insert(id.to_owned(), core.clone());
-    Ok(core)
+    built.insert(id.to_owned(), core);
+    Ok(())
 }
 
 #[cfg(test)]

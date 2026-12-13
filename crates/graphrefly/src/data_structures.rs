@@ -17,7 +17,7 @@ use crate::checkpoint::{
     register_backend_state_contributor, register_collection_checkpoint_helper,
 };
 use crate::graph::{Graph, GraphNodeOpts, RestoreFactoryMeta, TopologyGroupOptions};
-use crate::node::{Node, NodeOpts, State};
+use crate::node::{Core, Node, NodeOpts, State};
 use crate::operators::Operator;
 use crate::protocol::Message;
 use crate::request::requested;
@@ -614,6 +614,38 @@ impl<T: Clone + 'static> ReactiveList<T> {
     }
 
     pub fn new(graph: &Graph, initial: Vec<T>, options: ReactiveListOptions) -> Self {
+        let (backend, id_prefix, restorable, delta) = Self::start(graph, initial, &options);
+        let snapshot_request = make_snapshot_request_node(
+            graph,
+            &id_prefix,
+            "reactiveList.snapshotRequest",
+            restorable,
+        );
+        let snapshot = make_snapshot_node(
+            graph,
+            &id_prefix,
+            vec![delta.erased(), snapshot_request.erased()],
+            &backend,
+            restorable,
+        );
+        Self {
+            delta,
+            snapshot,
+            snapshot_request,
+            backend,
+            max_size: options.max_size,
+            graph: graph.clone(),
+            id_prefix,
+            disposers: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// What a collection starts with, built by its host or by a restore.
+    fn start(
+        graph: &Graph,
+        initial: Vec<T>,
+        options: &ReactiveListOptions,
+    ) -> Started<ListBackend<T>, ListChange<T>> {
         if matches!(options.max_size, Some(0)) {
             panic!("reactive_list: max_size must be a positive integer");
         }
@@ -631,30 +663,21 @@ impl<T: Clone + 'static> ReactiveList<T> {
                 vec_to_checkpoint_json(backend_for_checkpoint.snapshot())
             });
         }
-        let snapshot_request = make_snapshot_request_node(
+        (backend, id_prefix, restorable, delta)
+    }
+
+    /// Builds the delta of a restored collection; its other nodes wait for their own turn.
+    pub(crate) fn restore(graph: &Graph, initial: Vec<T>, options: ReactiveListOptions) -> Core {
+        let (backend, id_prefix, _, delta) = Self::start(graph, initial, &options);
+        plan_snapshot(
             graph,
             &id_prefix,
             "reactiveList.snapshotRequest",
-            restorable,
+            move |graph, id_prefix, deps| {
+                make_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
+            },
         );
-        let snapshot = make_snapshot_node(
-            graph,
-            &id_prefix,
-            &delta,
-            &backend,
-            &snapshot_request,
-            restorable,
-        );
-        Self {
-            delta,
-            snapshot,
-            snapshot_request,
-            backend,
-            max_size: options.max_size,
-            graph: graph.clone(),
-            id_prefix,
-            disposers: Rc::new(RefCell::new(Vec::new())),
-        }
+        delta.erased()
     }
 
     pub fn len(&self) -> usize {
@@ -848,6 +871,37 @@ where
         initial: Vec<IndexRow<K, S, V>>,
         options: ReactiveIndexOptions,
     ) -> Self {
+        let (backend, id_prefix, restorable, delta) = Self::start(graph, initial, &options);
+        let snapshot_request = make_snapshot_request_node(
+            graph,
+            &id_prefix,
+            "reactiveIndex.snapshotRequest",
+            restorable,
+        );
+        let snapshot = make_index_snapshot_node(
+            graph,
+            &id_prefix,
+            vec![delta.erased(), snapshot_request.erased()],
+            &backend,
+            restorable,
+        );
+        Self {
+            delta,
+            snapshot,
+            snapshot_request,
+            backend,
+            graph: graph.clone(),
+            id_prefix,
+            range_memo: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// What a collection starts with, built by its host or by a restore.
+    fn start(
+        graph: &Graph,
+        initial: Vec<IndexRow<K, S, V>>,
+        options: &ReactiveIndexOptions,
+    ) -> Started<IndexBackend<K, S, V>, IndexChange<K, S, V>> {
         let backend = IndexBackend::new(initial);
         let id_prefix = options
             .name
@@ -862,29 +916,25 @@ where
                 index_rows_to_checkpoint_json(backend_for_checkpoint.snapshot())
             });
         }
-        let snapshot_request = make_snapshot_request_node(
+        (backend, id_prefix, restorable, delta)
+    }
+
+    /// Builds the delta of a restored collection; its other nodes wait for their own turn.
+    pub(crate) fn restore(
+        graph: &Graph,
+        initial: Vec<IndexRow<K, S, V>>,
+        options: ReactiveIndexOptions,
+    ) -> Core {
+        let (backend, id_prefix, _, delta) = Self::start(graph, initial, &options);
+        plan_snapshot(
             graph,
             &id_prefix,
             "reactiveIndex.snapshotRequest",
-            restorable,
+            move |graph, id_prefix, deps| {
+                make_index_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
+            },
         );
-        let snapshot = make_index_snapshot_node(
-            graph,
-            &id_prefix,
-            &delta,
-            &backend,
-            &snapshot_request,
-            restorable,
-        );
-        Self {
-            delta,
-            snapshot,
-            snapshot_request,
-            backend,
-            graph: graph.clone(),
-            id_prefix,
-            range_memo: Rc::new(RefCell::new(Vec::new())),
-        }
+        delta.erased()
     }
 
     pub fn len(&self) -> usize {
@@ -1010,6 +1060,37 @@ where
     }
 
     pub fn new(graph: &Graph, initial: Vec<(K, V)>, options: ReactiveMapOptions) -> Self {
+        let (backend, id_prefix, restorable, delta) = Self::start(graph, initial, &options);
+        let snapshot_request = make_snapshot_request_node(
+            graph,
+            &id_prefix,
+            "reactiveMap.snapshotRequest",
+            restorable,
+        );
+        let snapshot = make_map_snapshot_node(
+            graph,
+            &id_prefix,
+            vec![delta.erased(), snapshot_request.erased()],
+            &backend,
+            restorable,
+        );
+        Self {
+            delta,
+            snapshot,
+            snapshot_request,
+            backend,
+            graph: graph.clone(),
+            id_prefix,
+            select_memo: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// What a collection starts with, built by its host or by a restore.
+    fn start(
+        graph: &Graph,
+        initial: Vec<(K, V)>,
+        options: &ReactiveMapOptions,
+    ) -> Started<MapBackend<K, V>, MapChange<K, V>> {
         let backend = MapBackend::new(initial);
         let id_prefix = options
             .name
@@ -1024,29 +1105,25 @@ where
                 map_entries_to_checkpoint_json(backend_for_checkpoint.entries_snapshot())
             });
         }
-        let snapshot_request = make_snapshot_request_node(
+        (backend, id_prefix, restorable, delta)
+    }
+
+    /// Builds the delta of a restored collection; its other nodes wait for their own turn.
+    pub(crate) fn restore(
+        graph: &Graph,
+        initial: Vec<(K, V)>,
+        options: ReactiveMapOptions,
+    ) -> Core {
+        let (backend, id_prefix, _, delta) = Self::start(graph, initial, &options);
+        plan_snapshot(
             graph,
             &id_prefix,
             "reactiveMap.snapshotRequest",
-            restorable,
+            move |graph, id_prefix, deps| {
+                make_map_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
+            },
         );
-        let snapshot = make_map_snapshot_node(
-            graph,
-            &id_prefix,
-            &delta,
-            &backend,
-            &snapshot_request,
-            restorable,
-        );
-        Self {
-            delta,
-            snapshot,
-            snapshot_request,
-            backend,
-            graph: graph.clone(),
-            id_prefix,
-            select_memo: Rc::new(RefCell::new(Vec::new())),
-        }
+        delta.erased()
     }
 
     pub fn len(&self) -> usize {
@@ -1200,6 +1277,38 @@ impl<T: Clone + 'static> ReactiveLog<T> {
     }
 
     pub fn new(graph: &Graph, initial: Vec<T>, options: ReactiveLogOptions) -> Self {
+        let (backend, id_prefix, restorable, delta) = Self::start(graph, initial, &options);
+        let snapshot_request = make_snapshot_request_node(
+            graph,
+            &id_prefix,
+            "reactiveLog.snapshotRequest",
+            restorable,
+        );
+        let snapshot = make_log_snapshot_node(
+            graph,
+            &id_prefix,
+            vec![delta.erased(), snapshot_request.erased()],
+            &backend,
+            restorable,
+        );
+        Self {
+            delta,
+            snapshot,
+            snapshot_request,
+            backend,
+            graph: graph.clone(),
+            id_prefix,
+            page_memo: Rc::new(RefCell::new(Vec::new())),
+            disposers: Rc::new(RefCell::new(Vec::new())),
+        }
+    }
+
+    /// What a collection starts with, built by its host or by a restore.
+    fn start(
+        graph: &Graph,
+        initial: Vec<T>,
+        options: &ReactiveLogOptions,
+    ) -> Started<LogBackend<T>, LogChange<T>> {
         if matches!(options.max_size, Some(0)) {
             panic!("reactive_log: max_size must be a positive integer");
         }
@@ -1217,30 +1326,21 @@ impl<T: Clone + 'static> ReactiveLog<T> {
                 vec_to_checkpoint_json(backend_for_checkpoint.snapshot())
             });
         }
-        let snapshot_request = make_snapshot_request_node(
+        (backend, id_prefix, restorable, delta)
+    }
+
+    /// Builds the delta of a restored collection; its other nodes wait for their own turn.
+    pub(crate) fn restore(graph: &Graph, initial: Vec<T>, options: ReactiveLogOptions) -> Core {
+        let (backend, id_prefix, _, delta) = Self::start(graph, initial, &options);
+        plan_snapshot(
             graph,
             &id_prefix,
             "reactiveLog.snapshotRequest",
-            restorable,
+            move |graph, id_prefix, deps| {
+                make_log_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
+            },
         );
-        let snapshot = make_log_snapshot_node(
-            graph,
-            &id_prefix,
-            &delta,
-            &backend,
-            &snapshot_request,
-            restorable,
-        );
-        Self {
-            delta,
-            snapshot,
-            snapshot_request,
-            backend,
-            graph: graph.clone(),
-            id_prefix,
-            page_memo: Rc::new(RefCell::new(Vec::new())),
-            disposers: Rc::new(RefCell::new(Vec::new())),
-        }
+        delta.erased()
     }
 
     pub fn len(&self) -> usize {
@@ -1695,9 +1795,8 @@ fn make_map_delta_node<K: Clone + Ord + 'static, V: Clone + 'static>(
 fn make_snapshot_node<T: Clone + 'static>(
     graph: &Graph,
     id_prefix: &str,
-    delta: &Node<ListChange<T>>,
+    deps: Vec<Core>,
     backend: &ListBackend<T>,
-    request: &State<()>,
     restorable: bool,
 ) -> Node<Vec<T>> {
     let backend = backend.clone();
@@ -1722,7 +1821,7 @@ fn make_snapshot_node<T: Clone + 'static>(
     );
     checkpoint_helper(graph.init_node(
         op,
-        vec![delta.erased(), request.erased()],
+        deps,
         collection_node_opts(
             id_prefix,
             "snapshot",
@@ -1736,9 +1835,8 @@ fn make_snapshot_node<T: Clone + 'static>(
 fn make_log_snapshot_node<T: Clone + 'static>(
     graph: &Graph,
     id_prefix: &str,
-    delta: &Node<LogChange<T>>,
+    deps: Vec<Core>,
     backend: &LogBackend<T>,
-    request: &State<()>,
     restorable: bool,
 ) -> Node<Vec<T>> {
     let backend = backend.clone();
@@ -1763,7 +1861,7 @@ fn make_log_snapshot_node<T: Clone + 'static>(
     );
     checkpoint_helper(graph.init_node(
         op,
-        vec![delta.erased(), request.erased()],
+        deps,
         collection_node_opts(
             id_prefix,
             "snapshot",
@@ -1781,9 +1879,8 @@ fn make_index_snapshot_node<
 >(
     graph: &Graph,
     id_prefix: &str,
-    delta: &Node<IndexChange<K, S, V>>,
+    deps: Vec<Core>,
     backend: &IndexBackend<K, S, V>,
-    request: &State<()>,
     restorable: bool,
 ) -> Node<Vec<IndexRow<K, S, V>>> {
     let backend = backend.clone();
@@ -1808,7 +1905,7 @@ fn make_index_snapshot_node<
     );
     checkpoint_helper(graph.init_node(
         op,
-        vec![delta.erased(), request.erased()],
+        deps,
         collection_node_opts(
             id_prefix,
             "snapshot",
@@ -1822,9 +1919,8 @@ fn make_index_snapshot_node<
 fn make_map_snapshot_node<K: Clone + Ord + 'static, V: Clone + 'static>(
     graph: &Graph,
     id_prefix: &str,
-    delta: &Node<MapChange<K, V>>,
+    deps: Vec<Core>,
     backend: &MapBackend<K, V>,
-    request: &State<()>,
     restorable: bool,
 ) -> Node<BTreeMap<K, V>> {
     let backend = backend.clone();
@@ -1849,7 +1945,7 @@ fn make_map_snapshot_node<K: Clone + Ord + 'static, V: Clone + 'static>(
     );
     checkpoint_helper(graph.init_node(
         op,
-        vec![delta.erased(), request.erased()],
+        deps,
         collection_node_opts(
             id_prefix,
             "snapshot",
@@ -1881,6 +1977,36 @@ fn make_snapshot_request_node(
     ));
     register_collection_checkpoint_helper(&request.erased());
     request
+}
+
+/// What a collection starts with: its backend, its name, whether it has recipes, its delta.
+type Started<B, C> = (B, String, bool, Node<C>);
+
+/// Gives a restore how to build a collection's request and snapshot, each when its turn
+/// in the checkpoint's order comes: a snapshot replaced by another definition is then
+/// built by that one's recipe alone.
+fn plan_snapshot(
+    graph: &Graph,
+    id_prefix: &str,
+    request_ref: &'static str,
+    snapshot: impl FnOnce(&Graph, &str, Vec<Core>) -> Core + 'static,
+) {
+    let prefix = id_prefix.to_owned();
+    graph.plan_member(
+        node_name(id_prefix, "snapshotRequest"),
+        Box::new(move |graph| {
+            Some(make_snapshot_request_node(graph, &prefix, request_ref, true).erased())
+        }),
+    );
+    let prefix = id_prefix.to_owned();
+    graph.plan_member(
+        node_name(id_prefix, "snapshot"),
+        Box::new(move |graph| {
+            let at = |member| Some(graph.find(&node_name(&prefix, member))?.core());
+            let deps = vec![at("delta")?, at("snapshotRequest")?];
+            Some(snapshot(graph, &prefix, deps))
+        }),
+    );
 }
 
 fn checkpoint_helper<T: 'static>(node: Node<T>) -> Node<T> {

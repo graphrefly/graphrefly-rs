@@ -121,6 +121,9 @@ fn profiled(
     })
 }
 
+/// Builds a collection's node in a restore; none when a node it depends on is not built.
+pub(crate) type BuildMember = Box<dyn FnOnce(&Graph) -> Option<Core>>;
+
 /// What a restore gives one node it is about to build (R-checkpoint).
 pub(crate) struct RestorePlan {
     pub(crate) policies: (
@@ -249,6 +252,8 @@ struct GraphInner {
     /// What a restore gives the nodes it is about to build, by id: taken when the node
     /// is made (graphrefly-rs:D15 (5)).
     restore_plans: RefCell<HashMap<String, RestorePlan>>,
+    /// How a restore builds a collection's nodes after its first, by id, until each is built.
+    member_plans: RefCell<HashMap<String, BuildMember>>,
     entries: RefCell<Vec<Entry>>,
     by_id: RefCell<HashMap<String, Core>>,
     retired_ids: RefCell<HashSet<String>>,
@@ -466,6 +471,7 @@ impl Graph {
                 profile_enabled: Rc::new(Cell::new(opts.profile)),
                 profile_stats: Rc::new(RefCell::new(HashMap::new())),
                 restore_plans: RefCell::new(HashMap::new()),
+                member_plans: RefCell::new(HashMap::new()),
                 entries: RefCell::new(Vec::new()),
                 by_id: RefCell::new(HashMap::new()),
                 retired_ids: RefCell::new(HashSet::new()),
@@ -899,6 +905,19 @@ impl Graph {
     /// Gives the node `id` this graph is about to build its saved policies and seed.
     pub(crate) fn plan_restore(&self, id: String, plan: RestorePlan) {
         self.inner.restore_plans.borrow_mut().insert(id, plan);
+    }
+
+    pub(crate) fn plan_member(&self, id: String, build: BuildMember) {
+        self.inner.member_plans.borrow_mut().insert(id, build);
+    }
+
+    pub(crate) fn take_member(&self, id: &str) -> Option<BuildMember> {
+        self.inner.member_plans.borrow_mut().remove(id)
+    }
+
+    /// Drops the plans no node took: those of members replaced by another definition.
+    pub(crate) fn forget_members(&self) {
+        self.inner.member_plans.borrow_mut().clear();
     }
 
     pub(crate) fn mount_restored(&self, child: Graph, at: String) {
