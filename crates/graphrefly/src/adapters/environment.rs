@@ -566,9 +566,11 @@ fn start_websocket_session_attempt(args: WebSocketSessionStart) {
                         return;
                     }
                     // Taken before the notice: what is sent in it is not this connection's.
-                    let pending = normal_close
-                        .then(|| drain_pending_websocket_outbound(&state_for_callback))
-                        .unwrap_or_default();
+                    let pending = if normal_close {
+                        drain_pending_websocket_outbound(&state_for_callback)
+                    } else {
+                        Vec::new()
+                    };
                     out_for_callback.down(crate::protocol::data_wave([
                         WebSocketSessionEvent::Closed { code, reason },
                     ]));
