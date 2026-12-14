@@ -2017,6 +2017,7 @@ fn construct_prepared(
             },
         );
     }
+    plan_requests(prepared, &graph);
     let mut built = BTreeMap::<String, Core>::new();
     // Each node after its declared dependencies, and otherwise in checkpoint order.
     dependencies_first(
@@ -2033,6 +2034,27 @@ fn construct_prepared(
         graph.mount_restored(construct_prepared(child, options)?, at.clone());
     }
     Ok(graph)
+}
+
+/// Plans each collection's request, which another node may need before the collection is built;
+/// none where the checkpoint has no such collection.
+fn plan_requests(prepared: &PreparedCheckpoint, graph: &Graph) {
+    let recorded = |id: &str, recipe: &str| {
+        prepared.nodes.get(id).is_some_and(|item| {
+            let GraphCheckpointFactory::RegistryRef { ref_, .. } = &item.checkpoint.factory;
+            ref_ == recipe
+        })
+    };
+    for id in prepared.nodes.keys() {
+        let Some(base) = id.strip_suffix("/snapshotRequest") else {
+            continue;
+        };
+        for [request, delta] in crate::data_structures::REQUEST_AND_DELTA_REFS {
+            if recorded(id, request) && recorded(&format!("{base}/delta"), delta) {
+                crate::data_structures::plan_request(graph, base, request);
+            }
+        }
+    }
 }
 
 fn build_node(

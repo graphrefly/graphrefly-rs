@@ -1982,6 +1982,29 @@ fn make_snapshot_request_node(
 /// What a collection starts with: its backend, its name, whether it has recipes, its delta.
 type Started<B, C> = (B, String, bool, Node<C>);
 
+/// Each collection's recipes of its request and of its delta, whose turn builds the collection.
+pub(crate) const REQUEST_AND_DELTA_REFS: [[&str; 2]; 4] = [
+    ["reactiveList.snapshotRequest", "reactiveList.delta"],
+    ["reactiveLog.snapshotRequest", "reactiveLog.delta"],
+    ["reactiveMap.snapshotRequest", "reactiveMap.delta"],
+    ["reactiveIndex.snapshotRequest", "reactiveIndex.delta"],
+];
+
+/// Gives a restore how to build a collection's request. It holds nothing of the collection's
+/// backend, so its turn may come before the collection's.
+pub(crate) fn plan_request(graph: &Graph, id_prefix: &str, ref_: &'static str) {
+    let prefix = id_prefix.to_owned();
+    graph.plan_member(
+        node_name(id_prefix, "snapshotRequest"),
+        MemberPlan {
+            ref_,
+            build: Rc::new(move |graph| {
+                Some(make_snapshot_request_node(graph, &prefix, ref_, true).erased())
+            }),
+        },
+    );
+}
+
 /// Gives a restore how to build a collection's request and snapshot, each when its turn
 /// in the checkpoint's order comes: a snapshot replaced by another definition is then
 /// built by that one's recipe alone.
@@ -1991,16 +2014,7 @@ fn plan_snapshot(
     [request_ref, snapshot_ref]: [&'static str; 2],
     snapshot: impl Fn(&Graph, &str, Vec<Core>) -> Core + 'static,
 ) {
-    let prefix = id_prefix.to_owned();
-    graph.plan_member(
-        node_name(id_prefix, "snapshotRequest"),
-        MemberPlan {
-            ref_: request_ref,
-            build: Rc::new(move |graph| {
-                Some(make_snapshot_request_node(graph, &prefix, request_ref, true).erased())
-            }),
-        },
-    );
+    plan_request(graph, id_prefix, request_ref);
     let prefix = id_prefix.to_owned();
     graph.plan_member(
         node_name(id_prefix, "snapshot"),

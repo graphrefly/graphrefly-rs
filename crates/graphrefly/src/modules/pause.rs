@@ -19,9 +19,9 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Once;
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use super::{arrays_from_json, arrays_json, core_named, data_of, recipe, terminal_msg};
+use super::{arrays_from_json, arrays_json, core_named, data_of, terminal_msg};
 use crate::checkpoint::{
     register_checkpoint_json_encoder, restored_opts, value_json, GraphRestoreDescriptor,
     GraphRestoreResult, RestoreDefineCtx, RestoreNodeDefinition, RestoreNodeKind,
@@ -318,7 +318,7 @@ pub fn pausable<T: 'static>(g: &Graph, input: &Node<T>, opts: PausableOpts) -> P
         vec![input.erased(), control.locks.erased()],
         pausable_fn(),
         GraphNodeOpts::named(id).with_node(NodeOpts {
-            recipe: Some(recipe(PAUSABLE_REF, Value::Null)),
+            recipe: Some(json!({ "ref": PAUSABLE_REF })),
             ..pausable_policies()
         }),
         None,
@@ -391,8 +391,6 @@ impl GraphRestoreDescriptor for PausableRestoreDescriptor {
 mod tests {
     use std::cell::RefCell;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    use serde_json::json;
 
     use super::*;
     use crate::checkpoint::{default_restore_registry, restore_graph, RestoreGraphOptions};
@@ -1016,7 +1014,7 @@ mod tests {
         let p = pausable(&g, &s, PausableOpts::named("p"));
         assert_eq!(
             p.node.definition().recipe,
-            Some(json!({ "ref": "pause.pausable", "config": null }))
+            Some(json!({ "ref": "pause.pausable" }))
         );
         let _k = p.node.subscribe(|_| {});
         let cp = g.checkpoint().unwrap();

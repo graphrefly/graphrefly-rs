@@ -652,20 +652,31 @@ fn every_built_in_recipe_is_in_a_case() {
     assert!(missing.is_empty(), "{missing:?}");
 }
 
-/// Known to fail, found by these tests and left as it is: a pausable's recipe is captured with a
-/// `config` of null the first time and with none the second.
+/// A pausable's recipe holds no config; a checkpoint that holds it as null, as one written before
+/// did, is restored the same.
 #[test]
-#[should_panic(expected = "the two captures differ")]
-fn a_recipes_null_config_is_captured_again() {
+fn a_pausables_recipe_is_captured_again() {
     let g = graph_opts(stopped());
     let a = g.state_opts(json!(1), GraphNodeOpts::named("a"));
     pausable(&g, &a, PausableOpts::named("op"));
     let (first, second) = round_trip(&g, default_restore_registry()).expect("restored");
-    assert!(first == second, "the two captures differ");
+    assert_eq!(second, first);
+
+    let mut before = first.clone();
+    let nodes = before["nodes"].as_array_mut().expect("nodes");
+    let op = nodes.iter_mut().find(|n| n["id"] == "op").expect("op");
+    op["factory"]["config"] = Value::Null;
+    assert_ne!(before, first);
+    let mut options = RestoreGraphOptions::new(default_restore_registry());
+    options.graph = stopped();
+    let saved = serde_json::from_value(before).expect("a checkpoint");
+    let restored = restore_graph(saved, options).expect("restored");
+    let again = restored.checkpoint().expect("captured");
+    assert_eq!(serde_json::to_value(&again).expect("JSON"), first);
 }
 
-/// A list `c` and, made before it, a node `x` replaced onto its member `member`.
-fn replaced_onto(member: &str, live: bool) -> Result<(Value, Value), String> {
+/// A collection `c` and, made before it, a node `x` replaced onto its member `member`.
+fn replaced_onto(kind: &str, member: &str, live: bool) -> Result<(Value, Value), String> {
     let g = graph_opts(stopped());
     g.state_opts(json!(1), GraphNodeOpts::named("a"));
     g.init_node(
@@ -673,7 +684,7 @@ fn replaced_onto(member: &str, live: bool) -> Result<(Value, Value), String> {
         inputs(&g, 1),
         GraphNodeOpts::named("x"),
     );
-    collection(&g, "reactive_list", "c");
+    collection(&g, kind, "c");
     replace_by_pairwise(&g, "x", vec![find(&g, member).erased()]);
     if live {
         std::mem::forget(find(&g, "x").subscribe(|_| {}));
@@ -683,24 +694,61 @@ fn replaced_onto(member: &str, live: bool) -> Result<(Value, Value), String> {
 
 #[test]
 fn a_node_replaced_onto_a_collections_member_made_after_it() {
-    for member in ["c/delta", "c/snapshot"] {
-        for live in [false, true] {
-            if live && member == "c/delta" {
-                continue; // It received list changes, which are no JSON: capture refuses it.
+    let mut failures = Vec::new();
+    for kind in COLLECTIONS {
+        for member in ["c/delta", "c/snapshot", "c/snapshotRequest"] {
+            for live in [false, true] {
+                if live && member == "c/delta" {
+                    continue; // It received changes, which are no JSON: capture refuses it.
+                }
+                match replaced_onto(kind, member, live) {
+                    Ok((first, second)) if by_id(&second) == by_id(&first) => {}
+                    other => failures.push(format!("{kind} {member}, live {live}: {other:?}")),
+                }
             }
-            let (first, second) = replaced_onto(member, live)
-                .unwrap_or_else(|e| panic!("{member}, live {live}: {e}"));
-            assert_eq!(by_id(&second), by_id(&first), "{member}, live {live}");
         }
     }
+    assert_eq!(failures, Vec::<String>::new());
 }
 
-/// Known to fail, found by these tests and left as it is: the request is built before `c/delta`,
-/// which builds the list.
+/// The request is built just before the node over it, and its collection in its own turn.
 #[test]
-#[should_panic(expected = "was not restored with its collection")]
-fn a_node_replaced_onto_a_collections_request_made_after_it() {
-    replaced_onto("c/snapshotRequest", false).unwrap();
+fn a_request_another_node_is_over_is_built_in_its_turn() {
+    let (_, second) = replaced_onto("reactive_list", "c/snapshotRequest", false).unwrap();
+    let nodes = second["nodes"].as_array().expect("nodes");
+    let ids: Vec<_> = nodes.iter().map(|n| n["id"].as_str()).collect();
+    let order = [
+        "a",
+        "c/snapshotRequest",
+        "x",
+        "c/delta",
+        "c/snapshot",
+        "own",
+    ];
+    assert_eq!(ids, order.map(Some));
+}
+
+#[test]
+fn a_request_without_its_collection_is_refused() {
+    let g = graph_opts(stopped());
+    collection(&g, "reactive_list", "c");
+    let first = serde_json::to_value(g.checkpoint().expect("captured")).expect("JSON");
+    let nodes = first["nodes"].as_array().expect("nodes");
+    let request = nodes.iter().find(|n| n["id"] == "c/snapshotRequest");
+    let request = request.expect("the request").clone();
+    let mut delta = request.clone();
+    delta["id"] = json!("c/delta");
+    delta["name"] = json!("c/delta");
+    delta["factory"]["ref"] = json!("state");
+    for nodes in [vec![request.clone()], vec![delta, request]] {
+        let mut edited = first.clone();
+        edited["nodes"] = json!(nodes);
+        let saved = serde_json::from_value(edited).expect("a checkpoint");
+        let options = RestoreGraphOptions::new(default_restore_registry());
+        let refused = restore_graph(saved, options).err().expect("refused");
+        let reason = "'c/snapshotRequest' was not restored with its collection";
+        assert!(refused.to_string().ends_with(reason), "{refused}");
+    }
 }
 
 /// A recipe of the host's that builds or looks up the node itself: given the graph, the node's id and
