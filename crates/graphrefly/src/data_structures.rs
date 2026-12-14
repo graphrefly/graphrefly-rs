@@ -1968,6 +1968,10 @@ fn make_snapshot_request_node(
     restore_ref: &str,
     restorable: bool,
 ) -> State<()> {
+    // A host's recipe may build the whole collection after a restore has built its request.
+    if let Some(built) = graph.built_member(&node_name(id_prefix, "snapshotRequest")) {
+        return State::from_node(Node::from_core(built));
+    }
     let request = graph.state_empty_opts(collection_node_opts(
         id_prefix,
         "snapshotRequest",

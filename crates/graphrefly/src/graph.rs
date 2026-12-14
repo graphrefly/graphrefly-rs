@@ -925,6 +925,17 @@ impl Graph {
         Some(plans.get(id)?.build.clone())
     }
 
+    /// A collection's node this restore has built before the collection.
+    pub(crate) fn built_member(&self, id: &str) -> Option<Core> {
+        let planned = self.inner.member_plans.borrow().contains_key(id);
+        self.inner
+            .by_id
+            .borrow()
+            .get(id)
+            .filter(|_| planned)
+            .cloned()
+    }
+
     /// Builds a collection's node when a restore first looks it up, as a host's recipe may,
     /// unless the checkpoint records it with another recipe, which then builds it.
     fn member_at(&self, id: &str) -> Option<Core> {

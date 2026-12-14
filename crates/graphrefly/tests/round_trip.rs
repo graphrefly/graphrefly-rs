@@ -675,8 +675,8 @@ fn a_pausables_recipe_is_captured_again() {
     assert_eq!(serde_json::to_value(&again).expect("JSON"), first);
 }
 
-/// A collection `c` and, made before it, a node `x` replaced onto its member `member`.
-fn replaced_onto(kind: &str, member: &str, live: bool) -> Result<(Value, Value), String> {
+/// A collection `c` and, made before it, a node `x` replaced onto `over`, such as a member of it.
+fn over_a_collections_member(kind: &str, over: &str) -> Graph {
     let g = graph_opts(stopped());
     g.state_opts(json!(1), GraphNodeOpts::named("a"));
     g.init_node(
@@ -685,7 +685,12 @@ fn replaced_onto(kind: &str, member: &str, live: bool) -> Result<(Value, Value),
         GraphNodeOpts::named("x"),
     );
     collection(&g, kind, "c");
-    replace_by_pairwise(&g, "x", vec![find(&g, member).erased()]);
+    replace_by_pairwise(&g, "x", vec![find(&g, over).erased()]);
+    g
+}
+
+fn replaced_onto(kind: &str, member: &str, live: bool) -> Result<(Value, Value), String> {
+    let g = over_a_collections_member(kind, member);
     if live {
         std::mem::forget(find(&g, "x").subscribe(|_| {}));
     }
@@ -824,7 +829,8 @@ fn a_hosts_registry_of_the_public_recipes_looks_the_request_up() {
     }
 }
 
-/// The host's recipe of the delta builds the whole list; the others find their nodes.
+/// The host's recipe of the delta builds the whole list; the others find their nodes. A node made
+/// before the list and replaced onto its request has the request built first.
 #[test]
 fn a_hosts_delta_recipe_builds_the_list_beside_the_public_snapshot_recipe() {
     let whole = |g: &Graph, id: &str, items: Vec<Value>| {
@@ -832,16 +838,18 @@ fn a_hosts_delta_recipe_builds_the_list_beside_the_public_snapshot_recipe() {
         let list = reactive_list(g, items, ReactiveListOptions::named(name));
         Some(list.delta.erased())
     };
-    let g = graph_opts(stopped());
-    collection(&g, "reactive_list", "c");
-    let registry = GraphRestoreRegistry::new([
-        GraphRestoreEntry::descriptor(StateRestoreDescriptor),
-        GraphRestoreEntry::descriptor(HostBuilt("reactiveList.delta", whole)),
-        GraphRestoreEntry::descriptor(HostBuilt("reactiveList.snapshotRequest", looked_up)),
-        GraphRestoreEntry::descriptor(ReactiveListSnapshotRestoreDescriptor),
-    ]);
-    let (first, second) = round_trip(&g, registry).expect("restored");
-    assert_eq!(second, first);
+    for over in ["a", "c/delta", "c/snapshotRequest", "c/snapshot"] {
+        let g = over_a_collections_member("reactive_list", over);
+        let registry = GraphRestoreRegistry::new([
+            GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+            GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("pairwise")),
+            GraphRestoreEntry::descriptor(HostBuilt("reactiveList.delta", whole)),
+            GraphRestoreEntry::descriptor(HostBuilt("reactiveList.snapshotRequest", looked_up)),
+            GraphRestoreEntry::descriptor(ReactiveListSnapshotRestoreDescriptor),
+        ]);
+        let (first, second) = round_trip(&g, registry).unwrap_or_else(|e| panic!("{over}: {e}"));
+        assert_eq!(by_id(&second), by_id(&first), "{over}");
+    }
 }
 
 /// A lookup before the node's turn builds no snapshot where the checkpoint has another definition.
