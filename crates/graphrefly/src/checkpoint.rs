@@ -1169,7 +1169,12 @@ fn collection_member_definition(
     Ok(RestoreNodeDefinition {
         factory: ref_.to_owned(),
         kind: RestoreNodeKind::Custom(Rc::new(move |graph| {
-            let build = graph.take_member(&id).ok_or_else(|| {
+            // The lookup builds it as its collection planned, unless a host's recipe has built it.
+            if let Some(node) = graph.find(&id) {
+                return Ok(node.core());
+            }
+            // Recorded with another collection's recipe, or over a node that is not built.
+            let build = graph.planned_member(&id).ok_or_else(|| {
                 GraphRestoreError::new(format!(
                     "restore_graph: '{ref_}' node '{id}' was not restored with its collection"
                 ))
@@ -1980,6 +1985,10 @@ fn construct_prepared(
         graph.plan_restore(
             node.id.clone(),
             crate::graph::RestorePlan {
+                ref_: {
+                    let GraphCheckpointFactory::RegistryRef { ref_, .. } = &node.factory;
+                    ref_.clone()
+                },
                 policies: (
                     policies.quiet,
                     policies.complete,

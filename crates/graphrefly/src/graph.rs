@@ -121,11 +121,20 @@ fn profiled(
     })
 }
 
-/// Builds a collection's node in a restore; none when a node it depends on is not built.
-pub(crate) type BuildMember = Box<dyn FnOnce(&Graph) -> Option<Core>>;
+/// How a restore builds a collection's node after its first.
+pub(crate) struct MemberPlan {
+    /// The collection's own recipe for the node.
+    pub(crate) ref_: &'static str,
+    /// Builds it; none when a node it depends on is not built.
+    pub(crate) build: Rc<BuildMember>,
+}
+
+pub(crate) type BuildMember = dyn Fn(&Graph) -> Option<Core>;
 
 /// What a restore gives one node it is about to build (R-checkpoint).
 pub(crate) struct RestorePlan {
+    /// The recipe the checkpoint records it with.
+    pub(crate) ref_: String,
     pub(crate) policies: (
         bool,
         crate::node::Policy,
@@ -252,8 +261,8 @@ struct GraphInner {
     /// What a restore gives the nodes it is about to build, by id: taken when the node
     /// is made (graphrefly-rs:D15 (5)).
     restore_plans: RefCell<HashMap<String, RestorePlan>>,
-    /// How a restore builds a collection's nodes after its first, by id, until each is built.
-    member_plans: RefCell<HashMap<String, BuildMember>>,
+    /// How a restore builds a collection's nodes after its first, by id.
+    member_plans: RefCell<HashMap<String, MemberPlan>>,
     entries: RefCell<Vec<Entry>>,
     by_id: RefCell<HashMap<String, Core>>,
     retired_ids: RefCell<HashSet<String>>,
@@ -907,15 +916,26 @@ impl Graph {
         self.inner.restore_plans.borrow_mut().insert(id, plan);
     }
 
-    pub(crate) fn plan_member(&self, id: String, build: BuildMember) {
-        self.inner.member_plans.borrow_mut().insert(id, build);
+    pub(crate) fn plan_member(&self, id: String, plan: MemberPlan) {
+        self.inner.member_plans.borrow_mut().insert(id, plan);
     }
 
-    pub(crate) fn take_member(&self, id: &str) -> Option<BuildMember> {
-        self.inner.member_plans.borrow_mut().remove(id)
+    pub(crate) fn planned_member(&self, id: &str) -> Option<Rc<BuildMember>> {
+        let plans = self.inner.member_plans.borrow();
+        Some(plans.get(id)?.build.clone())
     }
 
-    /// Drops the plans no node took: those of members replaced by another definition.
+    /// Builds a collection's node when a restore first looks it up, as a host's recipe may,
+    /// unless the checkpoint records it with another recipe, which then builds it.
+    fn member_at(&self, id: &str) -> Option<Core> {
+        let own = self.inner.member_plans.borrow().get(id)?.ref_;
+        if self.inner.restore_plans.borrow().get(id)?.ref_ != own {
+            return None;
+        }
+        self.planned_member(id)?(self)
+    }
+
+    /// Drops the plans once the restore has built every node.
     pub(crate) fn forget_members(&self) {
         self.inner.member_plans.borrow_mut().clear();
     }
@@ -1160,6 +1180,9 @@ impl Graph {
     /// `mount::id` path (mounting is this package's own).
     fn core_at(&self, id: &str) -> Option<Core> {
         if let Some(core) = self.inner.by_id.borrow().get(id).cloned() {
+            return Some(core);
+        }
+        if let Some(core) = self.member_at(id) {
             return Some(core);
         }
         // Dynamic inner nodes share describe's identity without a second registry.

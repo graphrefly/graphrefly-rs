@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::checkpoint::{
     register_backend_state_contributor, register_collection_checkpoint_helper,
 };
-use crate::graph::{Graph, GraphNodeOpts, RestoreFactoryMeta, TopologyGroupOptions};
+use crate::graph::{Graph, GraphNodeOpts, MemberPlan, RestoreFactoryMeta, TopologyGroupOptions};
 use crate::node::{Core, Node, NodeOpts, State};
 use crate::operators::Operator;
 use crate::protocol::Message;
@@ -672,7 +672,7 @@ impl<T: Clone + 'static> ReactiveList<T> {
         plan_snapshot(
             graph,
             &id_prefix,
-            "reactiveList.snapshotRequest",
+            ["reactiveList.snapshotRequest", "reactiveList.snapshot"],
             move |graph, id_prefix, deps| {
                 make_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
             },
@@ -929,7 +929,7 @@ where
         plan_snapshot(
             graph,
             &id_prefix,
-            "reactiveIndex.snapshotRequest",
+            ["reactiveIndex.snapshotRequest", "reactiveIndex.snapshot"],
             move |graph, id_prefix, deps| {
                 make_index_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
             },
@@ -1118,7 +1118,7 @@ where
         plan_snapshot(
             graph,
             &id_prefix,
-            "reactiveMap.snapshotRequest",
+            ["reactiveMap.snapshotRequest", "reactiveMap.snapshot"],
             move |graph, id_prefix, deps| {
                 make_map_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
             },
@@ -1335,7 +1335,7 @@ impl<T: Clone + 'static> ReactiveLog<T> {
         plan_snapshot(
             graph,
             &id_prefix,
-            "reactiveLog.snapshotRequest",
+            ["reactiveLog.snapshotRequest", "reactiveLog.snapshot"],
             move |graph, id_prefix, deps| {
                 make_log_snapshot_node(graph, id_prefix, deps, &backend, true).erased()
             },
@@ -1988,24 +1988,30 @@ type Started<B, C> = (B, String, bool, Node<C>);
 fn plan_snapshot(
     graph: &Graph,
     id_prefix: &str,
-    request_ref: &'static str,
-    snapshot: impl FnOnce(&Graph, &str, Vec<Core>) -> Core + 'static,
+    [request_ref, snapshot_ref]: [&'static str; 2],
+    snapshot: impl Fn(&Graph, &str, Vec<Core>) -> Core + 'static,
 ) {
     let prefix = id_prefix.to_owned();
     graph.plan_member(
         node_name(id_prefix, "snapshotRequest"),
-        Box::new(move |graph| {
-            Some(make_snapshot_request_node(graph, &prefix, request_ref, true).erased())
-        }),
+        MemberPlan {
+            ref_: request_ref,
+            build: Rc::new(move |graph| {
+                Some(make_snapshot_request_node(graph, &prefix, request_ref, true).erased())
+            }),
+        },
     );
     let prefix = id_prefix.to_owned();
     graph.plan_member(
         node_name(id_prefix, "snapshot"),
-        Box::new(move |graph| {
-            let at = |member| Some(graph.find(&node_name(&prefix, member))?.core());
-            let deps = vec![at("delta")?, at("snapshotRequest")?];
-            Some(snapshot(graph, &prefix, deps))
-        }),
+        MemberPlan {
+            ref_: snapshot_ref,
+            build: Rc::new(move |graph| {
+                let at = |member| Some(graph.find(&node_name(&prefix, member))?.core());
+                let deps = vec![at("delta")?, at("snapshotRequest")?];
+                Some(snapshot(graph, &prefix, deps))
+            }),
+        },
     );
 }
 

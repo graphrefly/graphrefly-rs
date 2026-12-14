@@ -18,7 +18,11 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use graphrefly::checkpoint::{
-    MapJsonRestoreDescriptor, OperatorRestoreDescriptor, StateRestoreDescriptor,
+    MapJsonRestoreDescriptor, OperatorRestoreDescriptor, ReactiveIndexDeltaRestoreDescriptor,
+    ReactiveIndexSnapshotRestoreDescriptor, ReactiveListDeltaRestoreDescriptor,
+    ReactiveListSnapshotRestoreDescriptor, ReactiveLogDeltaRestoreDescriptor,
+    ReactiveLogSnapshotRestoreDescriptor, ReactiveMapDeltaRestoreDescriptor,
+    ReactiveMapSnapshotRestoreDescriptor, StateRestoreDescriptor,
 };
 use graphrefly::environment::EnvironmentDrivers;
 use graphrefly::graph::topology;
@@ -34,10 +38,10 @@ use graphrefly::{
     skip, switch_map, take, take_until, take_while, tap, throw_error, timer, valve,
     with_latest_from, zip, Core, Ctx, DriverCancel, Graph, GraphCheckpointFactory, GraphNodeOpts,
     GraphOptions, GraphRestoreDefinition, GraphRestoreDescriptor, GraphRestoreEntry,
-    GraphRestoreRegistry, GraphRestoreResult, HistoryOpts, IndexRow, LocalAsyncDriver,
-    MergeMapOptions, Message, Node, Operator, PausableOpts, PullableOpts, ReactiveIndexOptions,
-    ReactiveListOptions, ReactiveLogOptions, ReactiveMapOptions, RepeatOpts, ReplaceOpts,
-    RestartableOpts, RestoreDefineCtx, RestoreFactoryMeta, RestoreGraphOptions,
+    GraphRestoreError, GraphRestoreRegistry, GraphRestoreResult, HistoryOpts, IndexRow,
+    LocalAsyncDriver, MergeMapOptions, Message, Node, Operator, PausableOpts, PullableOpts,
+    ReactiveIndexOptions, ReactiveListOptions, ReactiveLogOptions, ReactiveMapOptions, RepeatOpts,
+    ReplaceOpts, RestartableOpts, RestoreDefineCtx, RestoreFactoryMeta, RestoreGraphOptions,
     RestoreNodeDefinition, RestoreNodeKind, RetryOpts, Setup, State, Values,
 };
 use serde_json::{json, Value};
@@ -697,6 +701,120 @@ fn a_node_replaced_onto_a_collections_member_made_after_it() {
 #[should_panic(expected = "was not restored with its collection")]
 fn a_node_replaced_onto_a_collections_request_made_after_it() {
     replaced_onto("c/snapshotRequest", false).unwrap();
+}
+
+/// A recipe of the host's that builds or looks up the node itself: given the graph, the node's id and
+/// the collection's saved items.
+struct HostBuilt(&'static str, fn(&Graph, &str, Vec<Value>) -> Option<Core>);
+
+impl GraphRestoreDescriptor for HostBuilt {
+    fn ref_(&self) -> &str {
+        self.0
+    }
+    fn define(&self, ctx: RestoreDefineCtx<'_>) -> GraphRestoreResult<RestoreNodeDefinition> {
+        let (id, build) = (ctx.id.to_owned(), self.1);
+        let saved = ctx.checkpoint.private_state.clone();
+        let items = saved.and_then(|items| items.as_array().cloned());
+        Ok(RestoreNodeDefinition {
+            factory: self.0.to_owned(),
+            kind: RestoreNodeKind::Custom(Rc::new(move |g: &Graph| {
+                let built = build(g, &id, items.clone().unwrap_or_default());
+                built.ok_or_else(|| GraphRestoreError::new(format!("the host has no {id}")))
+            })),
+            opts: restored_opts(ctx.checkpoint)?,
+        })
+    }
+}
+
+fn looked_up(g: &Graph, id: &str, _: Vec<Value>) -> Option<Core> {
+    Some(g.find(id)?.core())
+}
+
+fn public_recipes(kind: &str) -> [GraphRestoreEntry; 2] {
+    use GraphRestoreEntry as Entry;
+    match kind {
+        "reactive_list" => [
+            Entry::descriptor(ReactiveListDeltaRestoreDescriptor),
+            Entry::descriptor(ReactiveListSnapshotRestoreDescriptor),
+        ],
+        "reactive_log" => [
+            Entry::descriptor(ReactiveLogDeltaRestoreDescriptor),
+            Entry::descriptor(ReactiveLogSnapshotRestoreDescriptor),
+        ],
+        "reactive_map" => [
+            Entry::descriptor(ReactiveMapDeltaRestoreDescriptor),
+            Entry::descriptor(ReactiveMapSnapshotRestoreDescriptor),
+        ],
+        "reactive_index" => [
+            Entry::descriptor(ReactiveIndexDeltaRestoreDescriptor),
+            Entry::descriptor(ReactiveIndexSnapshotRestoreDescriptor),
+        ],
+        other => panic!("no collection {other}"),
+    }
+}
+
+/// The request's recipe is not public, so a host with its own registry looks the request up.
+#[test]
+fn a_hosts_registry_of_the_public_recipes_looks_the_request_up() {
+    let requests = [
+        "reactiveList.snapshotRequest",
+        "reactiveLog.snapshotRequest",
+        "reactiveMap.snapshotRequest",
+        "reactiveIndex.snapshotRequest",
+    ];
+    for (kind, request) in COLLECTIONS.into_iter().zip(requests) {
+        let g = graph_opts(stopped());
+        collection(&g, kind, "c");
+        let mut entries = vec![
+            GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+            GraphRestoreEntry::descriptor(HostBuilt(request, looked_up)),
+        ];
+        entries.extend(public_recipes(kind));
+        let (first, second) = round_trip(&g, GraphRestoreRegistry::new(entries))
+            .unwrap_or_else(|e| panic!("{kind}: {e}"));
+        assert_eq!(second, first, "{kind}");
+    }
+}
+
+/// The host's recipe of the delta builds the whole list; the others find their nodes.
+#[test]
+fn a_hosts_delta_recipe_builds_the_list_beside_the_public_snapshot_recipe() {
+    let whole = |g: &Graph, id: &str, items: Vec<Value>| {
+        let name = id.strip_suffix("/delta")?;
+        let list = reactive_list(g, items, ReactiveListOptions::named(name));
+        Some(list.delta.erased())
+    };
+    let g = graph_opts(stopped());
+    collection(&g, "reactive_list", "c");
+    let registry = GraphRestoreRegistry::new([
+        GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+        GraphRestoreEntry::descriptor(HostBuilt("reactiveList.delta", whole)),
+        GraphRestoreEntry::descriptor(HostBuilt("reactiveList.snapshotRequest", looked_up)),
+        GraphRestoreEntry::descriptor(ReactiveListSnapshotRestoreDescriptor),
+    ]);
+    let (first, second) = round_trip(&g, registry).expect("restored");
+    assert_eq!(second, first);
+}
+
+/// A lookup before the node's turn builds no snapshot where the checkpoint has another definition.
+#[test]
+fn a_replaced_snapshot_looked_up_before_its_turn_is_not_the_lists() {
+    let early = |g: &Graph, id: &str, items: Vec<Value>| {
+        assert!(g.find("c/snapshot").is_none());
+        looked_up(g, id, items)
+    };
+    let g = graph_opts(stopped());
+    g.state_opts(json!(1), GraphNodeOpts::named("a"));
+    collection(&g, "reactive_list", "c");
+    replace_by_pairwise(&g, "c/snapshot", inputs(&g, 1));
+    let mut entries = vec![
+        GraphRestoreEntry::descriptor(StateRestoreDescriptor),
+        GraphRestoreEntry::descriptor(OperatorRestoreDescriptor("pairwise")),
+        GraphRestoreEntry::descriptor(HostBuilt("reactiveList.snapshotRequest", early)),
+    ];
+    entries.extend(public_recipes("reactive_list"));
+    let (first, second) = round_trip(&g, GraphRestoreRegistry::new(entries)).expect("restored");
+    assert_eq!(second, first);
 }
 
 #[test]
